@@ -167,7 +167,8 @@ class ImageRightComponent extends BaseComponent {
       animationPlan: [
         { targetId: "img-right-body-text", effect: "fade" },
         { targetId: "img-right-visual", effect: "zoom" }
-      ]
+      ],
+      layoutProvider: rowContainer.layoutProvider
     };
   }
 }

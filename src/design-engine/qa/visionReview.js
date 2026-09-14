@@ -80,19 +80,65 @@ class DesignFixTranslator {
 
   static applyRecommendation(slideModel, recommendation, grade = 1) {
     const translated = this.translateAction(recommendation);
-    // Inject the synthetic issue into slide so AutoFix can handle it deterministically
-    const syntheticIssue = {
-      type: translated.type,
-      severity: "warning",
-      elementId: recommendation.target || "visual"
-    };
+    const modifiedSlide = JSON.parse(JSON.stringify(slideModel));
+    const targetId = recommendation?.target || "";
+    let applied = false;
 
-    const dummyQa = {
-      passed: false,
-      issues: [syntheticIssue]
-    };
+    if (translated.action === "INCREASE_VISUAL_EMPHASIS") {
+      const visualEl = modifiedSlide.elements.find(e => (targetId && e.id === targetId) || e.type === "image" || e.type === "svg");
+      if (visualEl && visualEl.box) {
+        if (visualEl.box.width <= 5.0 && visualEl.box.x + visualEl.box.width * 1.05 <= 9.8) {
+          visualEl.box.width = Number((visualEl.box.width * 1.05).toFixed(3));
+          visualEl.box.height = Number((Math.min(5.0, visualEl.box.height * 1.05)).toFixed(3));
+        }
+        if (!visualEl.style) visualEl.style = {};
+        visualEl.style.strokeWidth = Math.max(2, (visualEl.style.strokeWidth || 0) + 1);
+        applied = true;
+      }
+    } else if (translated.action === "REDUCE_TEXT_DENSITY") {
+      const textEls = targetId
+        ? modifiedSlide.elements.filter(e => e.id === targetId)
+        : modifiedSlide.elements.filter(e => e.type === "text");
+      for (const el of textEls) {
+        if (el.style) {
+          if (el.style.margin && el.style.margin > 0) el.style.margin = 0;
+          if (el.style.lineSpacing && el.style.lineSpacing > 1.0) {
+            el.style.lineSpacing = Math.max(1.0, el.style.lineSpacing - 0.1);
+          }
+          if (el.style.fontSize && el.style.fontSize > 20) {
+            el.style.fontSize = Math.max(20, el.style.fontSize - 2);
+          }
+          applied = true;
+        }
+      }
+    } else if (translated.action === "ENLARGE_FONT") {
+      const textEls = targetId
+        ? modifiedSlide.elements.filter(e => e.id === targetId)
+        : modifiedSlide.elements.filter(e => e.type === "text");
+      for (const el of textEls) {
+        if (el.style && el.style.fontSize) {
+          el.style.fontSize = Math.min(48, el.style.fontSize + 2);
+          applied = true;
+        }
+      }
+    } else if (translated.action === "ADJUST_CONTRAST") {
+      const textEls = targetId
+        ? modifiedSlide.elements.filter(e => e.id === targetId)
+        : modifiedSlide.elements.filter(e => e.type === "text");
+      for (const el of textEls) {
+        if (el.style) {
+          el.style.fontColor = "0F172A";
+          applied = true;
+        }
+      }
+    }
 
-    return autoFixSlide(slideModel, grade, 1);
+    const finalFix = autoFixSlide(modifiedSlide, grade, 1);
+    return {
+      fixedSlide: finalFix.fixedSlide || modifiedSlide,
+      applied,
+      action: translated.action
+    };
   }
 }
 
@@ -160,20 +206,42 @@ class VisionReviewService {
       };
     }
 
-    const reviewedSlides = [];
-    let renderResults = { images: [] };
+    let validImages = [];
 
     if (asposeClient && typeof asposeClient.renderSlides === "function") {
-      renderResults = await asposeClient.renderSlides({
+      const renderResults = await asposeClient.renderSlides({
         pptxPath,
         slideIndexes: slides.map((_, i) => i)
       });
+
+      const fs = require("fs");
+      validImages = (renderResults?.images || []).filter(img => img && img.path && typeof img.path === "string" && fs.existsSync(img.path));
+
+      if (!renderResults?.available || validImages.length === 0) {
+        logger.info("vision.review.skipped", {
+          reason: "NO_REAL_RENDERED_IMAGES",
+          message: "Production vision loop skipped because no real PNG slide render is available on disk."
+        });
+        return {
+          pipelineExecuted: false,
+          skipped: true,
+          reason: "NO_REAL_RENDERED_IMAGES",
+          slides
+        };
+      }
     }
 
+    const reviewedSlides = [];
     for (let idx = 0; idx < slides.length; idx++) {
       const slide = slides[idx];
-      const imgInfo = renderResults.images.find(img => img.slideIndex === idx);
-      const review = await this.reviewSlideImage(imgInfo?.path || null, {
+      const imgInfo = validImages.find(img => img.slideIndex === idx);
+      if (asposeClient && (!imgInfo || !imgInfo.path)) {
+        reviewedSlides.push({ slide, review: null });
+        continue;
+      }
+
+      const imgPath = imgInfo ? imgInfo.path : null;
+      const review = await this.reviewSlideImage(imgPath, {
         slideNumber: idx + 1,
         grade,
         subject
@@ -181,7 +249,7 @@ class VisionReviewService {
 
       let finalSlide = slide;
       // If recommendations exist, apply them deterministically via DesignFixTranslator
-      if (review.recommendations && review.recommendations.length > 0) {
+      if (review && review.recommendations && review.recommendations.length > 0) {
         for (const rec of review.recommendations) {
           const fixResult = DesignFixTranslator.applyRecommendation(finalSlide, rec, grade);
           finalSlide = fixResult.fixedSlide;
@@ -197,7 +265,7 @@ class VisionReviewService {
     return {
       pipelineExecuted: true,
       slides: reviewedSlides.map(s => s.slide),
-      reviews: reviewedSlides.map(s => s.review)
+      reviews: reviewedSlides.map(s => s.review).filter(Boolean)
     };
   }
 }

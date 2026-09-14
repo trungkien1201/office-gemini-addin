@@ -6,7 +6,7 @@ const { componentRegistry } = require("../components/registry");
 const { themeRegistry } = require("../theme/themeRegistry");
 const { visualEngine: defaultVisualEngine, createVisualEngine } = require("../visuals/visualEngine");
 const { animationPlanner } = require("../animation/animationPlanner");
-const { resolveAndValidateSlideIntent } = require("../schema/componentContentSchemas");
+const { resolveAndValidateSlideIntent, paginateDeckIntent } = require("../schema/componentContentSchemas");
 
 /**
  * Builds a neutral PowerPointModel from a DeckIntent or array of SlideDesigns
@@ -24,7 +24,10 @@ async function buildPowerPointModel({
     throw new Error("Invalid deckIntent passed to buildPowerPointModel");
   }
 
-  const activeTheme = theme ? themeRegistry.get(theme) : themeRegistry.get(deckIntent.theme || "PRIMARY_PLAYFUL");
+  // Ensure items exceeding visual thresholds are paginated across slides without data loss
+  const paginatedDeck = paginateDeckIntent(deckIntent);
+
+  const activeTheme = theme ? themeRegistry.get(theme) : themeRegistry.get(paginatedDeck.theme || "PRIMARY_PLAYFUL");
   const activeVisualEngine = visualEngine || (storage || db || aiService
     ? createVisualEngine({ storage, db, aiService })
     : defaultVisualEngine);
@@ -33,19 +36,30 @@ async function buildPowerPointModel({
   const previousVariants = [];
   const slides = [];
 
-  for (let idx = 0; idx < deckIntent.slides.length; idx++) {
-    const rawSlideIntent = deckIntent.slides[idx];
+  for (let idx = 0; idx < paginatedDeck.slides.length; idx++) {
+    const rawSlideIntent = paginatedDeck.slides[idx];
     const slideNumber = rawSlideIntent.slideNumber || (idx + 1);
     const slideId = rawSlideIntent.slideId || `slide-${slideNumber}`;
 
     // 1. Resolve and Validate Slide Intent (strict Component Contract + Variant Selection)
     const validated = resolveAndValidateSlideIntent(rawSlideIntent, {
-      grade: deckIntent.grade || (rawSlideIntent.audience && rawSlideIntent.audience.grade) || 1,
-      subject: deckIntent.subject || (rawSlideIntent.audience && rawSlideIntent.audience.subject) || "Bài học",
+      grade: paginatedDeck.grade || (rawSlideIntent.audience && rawSlideIntent.audience.grade) || 1,
+      subject: paginatedDeck.subject || (rawSlideIntent.audience && rawSlideIntent.audience.subject) || "Bài học",
       purpose: rawSlideIntent.purpose || "general",
       previousComponents: [...previousComponents],
       previousVariants: [...previousVariants]
     });
+
+    // Production wiring: INVALID content must block render and fail clearly
+    if (validated.validationStatus === "INVALID") {
+      const errorMsg = `[ComponentContentValidationError] Slide ${slideId} (${validated.resolvedComponentId}) has INVALID content and cannot be rendered: ${validated.validationErrors.join("; ")}`;
+      const err = new Error(errorMsg);
+      err.code = "INVALID_COMPONENT_CONTENT";
+      err.slideId = slideId;
+      err.componentId = validated.resolvedComponentId;
+      err.validationErrors = validated.validationErrors;
+      throw err;
+    }
 
     const sIntent = validated.slideIntent;
     const resolvedCompId = validated.resolvedComponentId;
@@ -59,7 +73,7 @@ async function buildPowerPointModel({
     const visuals = [];
     if (sIntent.visualIntent && sIntent.visualIntent.type !== "none") {
       const resolvedVis = await activeVisualEngine.resolveVisual(sIntent.visualIntent, {
-        projectId: deckIntent.deckId,
+        projectId: paginatedDeck.deckId,
         sourceId: sIntent.metadata && sIntent.metadata.sourceId,
         sourcePage: sIntent.metadata && sIntent.metadata.sourcePage,
         grade: sIntent.audience && sIntent.audience.grade,
@@ -87,6 +101,37 @@ async function buildPowerPointModel({
       speakerNotes: sIntent.speakerNotes
     }, layoutContext);
 
+    // Production wiring: prepareVisualAsset runs after final image box is calculated by layout
+    if (activeVisualEngine && typeof activeVisualEngine.prepareVisualAsset === "function") {
+      for (const el of layoutResult.elements) {
+        if (el.type === "image" && (el.imagePath || el.imageUrl)) {
+          const targetWidth = Math.max(100, Math.round((el.box?.width || 4.0) * 150));
+          const targetHeight = Math.max(100, Math.round((el.box?.height || 3.0) * 150));
+          const fit = (el.style && el.style.fit) || "cover";
+          const radius = (el.style && el.style.radius) || 0;
+
+          if (!el.sourcePath && el.imagePath) {
+            el.sourcePath = el.imagePath;
+          }
+
+          const prepared = await activeVisualEngine.prepareVisualAsset({
+            path: el.imagePath,
+            imageUrl: el.imageUrl
+          }, {
+            targetWidth,
+            targetHeight,
+            fit,
+            radius
+          });
+
+          if (prepared && prepared.path) {
+            el.imagePath = prepared.path;
+            el.prepared = true;
+          }
+        }
+      }
+    }
+
     // 4. Resolve Transition
     let transition = { type: "fade", durationMs: 500, morphOption: "byObject" };
     if (sIntent.animationIntent === "BUILD_WORD" || sIntent.animationIntent === "TRANSFORM") {
@@ -96,12 +141,14 @@ async function buildPowerPointModel({
     const slideModel = {
       id: slideId,
       slideNumber,
+      component: resolvedCompId,
+      variant: resolvedVariant,
       background: { color: activeTheme.colors.background.replace("#", "") },
       elements: layoutResult.elements,
       animationPlan: layoutResult.animationPlan || [],
       transition,
       notes: layoutResult.notes || sIntent.speakerNotes || "",
-      layoutProvider: layoutResult.layoutProvider || "yoga"
+      layoutProvider: layoutResult.layoutProvider || "legacy"
     };
 
     const planned = animationPlanner.planSlideAnimations(slideModel, sIntent.animationIntent || "REVEAL");

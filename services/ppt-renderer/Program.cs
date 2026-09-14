@@ -40,6 +40,7 @@ app.MapPost("/enhance", async (EnhanceRequest request) =>
         return Results.Ok(new EnhanceResponse
         {
             Success = true,
+            Enhanced = false,
             OutputPath = outputPath,
             Warnings = warnings.ToArray(),
             PreviewImages = Array.Empty<string>()
@@ -114,12 +115,12 @@ app.MapPost("/render", async (RenderRequest request) =>
     }
 
     // Honest reporting: Aspose library is not licensed or available for rasterization in this container
-    return Results.Ok(new
+    return Results.Ok(new RenderResponse
     {
-        available = false,
-        reason = "ASPOSE_NOT_AVAILABLE",
-        message = "Real slide rasterization requires licensed Aspose.Slides or LibreOffice environment.",
-        images = Array.Empty<RenderedImage>()
+        Available = false,
+        Reason = "ASPOSE_NOT_AVAILABLE",
+        Message = "Real slide rasterization requires licensed Aspose.Slides or LibreOffice environment.",
+        Images = Array.Empty<RenderedImage>()
     });
 });
 
@@ -136,6 +137,7 @@ public record EnhanceRequest(
 public record EnhanceResponse
 {
     [JsonPropertyName("success")] public bool Success { get; init; }
+    [JsonPropertyName("enhanced")] public bool Enhanced { get; init; } = false;
     [JsonPropertyName("outputPath")] public string? OutputPath { get; init; }
     [JsonPropertyName("warnings")] public string[] Warnings { get; init; } = Array.Empty<string>();
     [JsonPropertyName("previewImages")] public string[] PreviewImages { get; init; } = Array.Empty<string>();
@@ -158,10 +160,14 @@ public record RenderRequest(
 
 public record RenderedImage(
     [property: JsonPropertyName("slideIndex")] int SlideIndex,
-    [property: JsonPropertyName("path")] string Path
+    [property: JsonPropertyName("path")] string? Path
 );
 
-public record RenderResponse(
-    [property: JsonPropertyName("images")] RenderedImage[] Images
-);
+public record RenderResponse
+{
+    [JsonPropertyName("available")] public bool Available { get; init; } = false;
+    [JsonPropertyName("reason")] public string? Reason { get; init; }
+    [JsonPropertyName("message")] public string? Message { get; init; }
+    [JsonPropertyName("images")] public RenderedImage[] Images { get; init; } = Array.Empty<RenderedImage>();
+}
 

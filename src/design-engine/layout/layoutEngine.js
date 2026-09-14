@@ -59,9 +59,7 @@ class LayoutEngine {
       };
     });
 
-    const activeProvider = layoutResult.layoutProvider || (
-      isYogaAvailable() && process.env.USE_REAL_YOGA !== "false" ? "yoga" : "legacy"
-    );
+    const activeProvider = layoutResult.layoutProvider || "legacy";
 
     return {
       elements: clampedElements,

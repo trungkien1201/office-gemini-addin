@@ -173,7 +173,8 @@ class ThreeCardsComponent extends BaseComponent {
         { targetId: "three-card-0-bg", effect: "fade" },
         { targetId: "three-card-1-bg", effect: "fade" },
         { targetId: "three-card-2-bg", effect: "fade" }
-      ]
+      ],
+      layoutProvider: rowContainer.layoutProvider
     };
   }
 }

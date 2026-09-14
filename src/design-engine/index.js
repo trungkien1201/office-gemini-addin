@@ -63,7 +63,7 @@ const { asposeClient, AsposeClient } = require("./powerpoint/asposeClient");
 
 const { designQa, DesignQaEngine } = require("./qa/designQa");
 const { autoFixSlide, autoFixDeck } = require("./qa/autoFix");
-const { visionReview, VisionReviewService } = require("./qa/visionReview");
+const { visionReview, VisionReviewService, DesignFixTranslator } = require("./qa/visionReview");
 
 const adapter = require("./adapter");
 
@@ -159,6 +159,8 @@ module.exports = {
   sanitizeAndValidateDeckIntent: designResponseParser.sanitizeAndValidateDeckIntent,
   resolveAndValidateSlideIntent: componentContentSchemas.resolveAndValidateSlideIntent,
   paginateComponentContent: componentContentSchemas.paginateComponentContent,
+  paginateDeckIntent: componentContentSchemas.paginateDeckIntent,
+  repairComponentContent: componentContentSchemas.repairComponentContent,
 
   // Animation & Morph
   getStableId,
@@ -179,6 +181,7 @@ module.exports = {
   autoFixDeck,
   visionReview,
   VisionReviewService,
+  DesignFixTranslator,
 
   // Adapter
   adapter,

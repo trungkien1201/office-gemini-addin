@@ -51,6 +51,8 @@ const PptElementSchema = z.object({
   content: z.any().optional(),
   imageUrl: z.string().optional(),
   imagePath: z.string().optional(),
+  sourcePath: z.string().optional(),
+  prepared: z.boolean().optional(),
   svgContent: z.string().optional(),
   shapeType: z.enum(["rect", "roundRect", "circle", "ellipse", "arrow", "triangle", "card"]).default("rect"),
   tableData: z.array(z.array(z.string())).optional(),
@@ -73,6 +75,8 @@ const TransitionSchema = z.object({
 const SlideModelSchema = z.object({
   id: z.string(),
   slideNumber: z.number().int().positive(),
+  component: z.string().optional(),
+  variant: z.string().optional(),
   background: z.object({
     color: z.string().default("FFFFFF"),
     imagePath: z.string().optional()

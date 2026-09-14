@@ -275,28 +275,23 @@ class GeminiImageProvider extends ImageGenerationProvider {
           model: this.model
         });
         if (genRes && (genRes.buffer || genRes.localPath)) {
-          if (genRes.buffer) {
-            const savedPath = this.cache.set(cacheKey, genRes.buffer, "png");
-            return {
-              assetId: `gen-${cacheKey.slice(0, 8)}`,
-              type: "illustration",
-              path: savedPath,
-              width: 800,
-              height: 600,
-              aspectRatio: aspectRatio === "16:9" ? 1.777 : 1.333,
-              source: "generated",
-              realAi: true
-            };
-          }
+          const isFallback = genRes.fallback === true || genRes.realAi === false || (typeof genRes.mimeType === "string" && genRes.mimeType.includes("svg"));
+          const isRealAi = !isFallback;
+          const finalPath = genRes.buffer
+            ? this.cache.set(cacheKey, genRes.buffer, isFallback ? "svg" : "png")
+            : genRes.localPath;
+
           return {
             assetId: `gen-${cacheKey.slice(0, 8)}`,
             type: "illustration",
-            path: genRes.localPath,
-            width: 800,
-            height: 600,
+            path: finalPath,
+            width: genRes.width || 800,
+            height: genRes.height || 600,
             aspectRatio: aspectRatio === "16:9" ? 1.777 : 1.333,
             source: "generated",
-            realAi: true
+            realAi: isRealAi,
+            fallback: isFallback,
+            mimeType: genRes.mimeType
           };
         }
       } catch (_) {}

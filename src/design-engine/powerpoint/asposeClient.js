@@ -46,7 +46,7 @@ class AsposeClient {
         const data = await res.json();
         return {
           ...data,
-          enhanced: true
+          enhanced: Boolean(data && data.enhanced)
         };
       }
     } catch (err) {

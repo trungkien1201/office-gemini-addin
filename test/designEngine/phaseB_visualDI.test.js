@@ -113,7 +113,7 @@ test("Phase B & C: buildPowerPointModel uses injected visualEngine to resolve re
   const slide = model.slides[0];
   const imageElement = slide.elements.find(e => e.type === "image");
   assert.ok(imageElement, "Slide must contain an image element");
-  assert.equal(imageElement.imagePath, page45Path, "Must resolve exact textbook page image from storage, not SVG fallback");
+  assert.ok(imageElement.imagePath === page45Path || imageElement.sourcePath === page45Path, "Must resolve exact textbook page image from storage, not SVG fallback");
 
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });

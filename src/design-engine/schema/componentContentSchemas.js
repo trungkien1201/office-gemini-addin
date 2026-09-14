@@ -120,7 +120,10 @@ const Quiz4OptionsContentSchema = z.object({
 });
 
 function normalizeQuiz4OptionsContent(raw) {
-  if (!raw || typeof raw !== "object") raw = {};
+  if (!raw || typeof raw !== "object") return {};
+  if (!raw.question && !raw.prompt && !Array.isArray(raw.answers) && !Array.isArray(raw.options)) {
+    return raw;
+  }
   const question = String(raw.question || raw.prompt || "Em hãy quan sát và chọn đáp án đúng nhất:").trim();
   const explanation = raw.explanation ? String(raw.explanation).trim() : undefined;
 
@@ -489,16 +492,23 @@ function paginateComponentContent(componentId, content = {}, context = {}) {
 
   if (comp === "VOCABULARY") {
     const items = Array.isArray(content.items) ? content.items : (Array.isArray(content.words) ? content.words : []);
-    if (items.length > maxItems) {
+    if (items.length > 4) {
+      const maxItems = (grade <= 2) ? 3 : 4;
       const pages = [];
       for (let i = 0; i < items.length; i += maxItems) {
         pages.push({
-          items: items.slice(i, i + maxItems),
-          pageIndex: Math.floor(i / maxItems) + 1,
-          totalPages: Math.ceil(items.length / maxItems)
+          items: items.slice(i, i + maxItems)
         });
       }
-      return pages;
+      if (pages.length > 1 && pages[pages.length - 1].items.length === 1) {
+        const borrowed = pages[pages.length - 2].items.pop();
+        pages[pages.length - 1].items.unshift(borrowed);
+      }
+      return pages.map((p, idx) => ({
+        ...p,
+        pageIndex: idx + 1,
+        totalPages: pages.length
+      }));
     }
   }
 
@@ -518,6 +528,109 @@ function paginateComponentContent(componentId, content = {}, context = {}) {
   }
 
   return [content];
+}
+
+/**
+ * Attempts deterministic repair for common recoverable schema violations in component content.
+ * Returns repaired content object if repair was possible, or null if content is irreparable.
+ */
+function repairComponentContent(componentId, content = {}, error = null) {
+  const compId = String(componentId || "").toUpperCase();
+  if (!content || typeof content !== "object") return null;
+  const c = { ...content };
+
+  if (compId === "QUIZ_4_OPTIONS") {
+    if (!c.question && !c.prompt) return null;
+    let options = Array.isArray(c.options) ? [...c.options] : [];
+    const labels = ["A", "B", "C", "D"];
+    while (options.length < 4) {
+      options.push(`Lựa chọn ${labels[options.length]}`);
+    }
+    if (options.length > 4) options = options.slice(0, 4);
+    c.options = options;
+    if (typeof c.correctIndex !== "number" || c.correctIndex < 0 || c.correctIndex > 3) {
+      c.correctIndex = 0;
+    }
+    return c;
+  }
+
+  if (compId === "VOCABULARY") {
+    let items = Array.isArray(c.items) ? [...c.items] : (Array.isArray(c.words) ? [...c.words] : []);
+    if (items.length === 0) return null;
+    items = items.map((it, i) => {
+      if (typeof it === "string") return { word: it };
+      if (it && typeof it === "object") return { word: it.word || it.term || `Từ ${i + 1}`, ...it };
+      return { word: `Từ ${i + 1}` };
+    });
+    c.items = items;
+    return c;
+  }
+
+  if (compId === "PROCESS_3_STEP") {
+    let steps = Array.isArray(c.steps) ? [...c.steps] : [];
+    if (steps.length === 0) return null;
+    while (steps.length < 3) {
+      steps.push({ title: `Bước ${steps.length + 1}`, description: "Nội dung bước tiếp theo." });
+    }
+    c.steps = steps.slice(0, 3);
+    return c;
+  }
+
+  if (compId === "THREE_CARDS") {
+    let cards = Array.isArray(c.cards) ? [...c.cards] : [];
+    if (cards.length === 0) return null;
+    while (cards.length < 3) {
+      cards.push({ title: `Thẻ ${cards.length + 1}`, text: "Nội dung bổ sung." });
+    }
+    c.cards = cards.slice(0, 3);
+    return c;
+  }
+
+  if (compId === "SUMMARY") {
+    let takeaways = Array.isArray(c.takeaways) ? [...c.takeaways] : (Array.isArray(c.points) ? [...c.points] : []);
+    if (takeaways.length === 0 && typeof c.text === "string" && c.text.trim()) {
+      takeaways = c.text.split("\n").map(s => s.replace(/^[-•*]\s*/, "").trim()).filter(Boolean);
+    }
+    if (takeaways.length === 0) return null;
+    c.takeaways = takeaways;
+    return c;
+  }
+
+  return null;
+}
+
+/**
+ * Paginates all slides in a DeckIntent using paginateComponentContent,
+ * ensuring no Vocabulary or Summary items are dropped when exceeding visual capacity.
+ */
+function paginateDeckIntent(deckIntent = {}) {
+  if (!deckIntent || !Array.isArray(deckIntent.slides)) return deckIntent;
+  const grade = deckIntent.grade || 1;
+  const newSlides = [];
+
+  for (let idx = 0; idx < deckIntent.slides.length; idx++) {
+    const s = deckIntent.slides[idx];
+    const compId = (s.designIntent && s.designIntent.component) || s.component;
+    const pages = paginateComponentContent(compId, s.content || {}, { grade });
+    if (pages && pages.length > 1) {
+      pages.forEach((chunk, pIdx) => {
+        newSlides.push({
+          ...s,
+          slideId: `${s.slideId || `slide-${idx + 1}`}-p${pIdx + 1}`,
+          title: pIdx === 0 ? s.title : `${s.title} (Phần ${chunk.pageIndex}/${chunk.totalPages})`,
+          content: chunk,
+          pagination: { pageIndex: chunk.pageIndex, totalPages: chunk.totalPages }
+        });
+      });
+    } else {
+      newSlides.push(s);
+    }
+  }
+
+  return {
+    ...deckIntent,
+    slides: newSlides
+  };
 }
 
 /**
@@ -565,18 +678,23 @@ function resolveAndValidateSlideIntent(slideIntent, context = {}) {
     const parseResult = comp.contentSchema.safeParse(normalizedContent);
     if (!parseResult.success) {
       validationErrors = parseResult.error.issues.map(i => `${i.path.join(".")}: ${i.message}`);
+      let repaired = null;
       if (typeof comp.repairContent === "function") {
         try {
-          const repaired = comp.repairContent(normalizedContent, parseResult.error);
-          const retest = comp.contentSchema.safeParse(repaired);
-          if (retest.success) {
-            normalizedContent = retest.data;
-            validationStatus = "REPAIRED";
-            wasRepaired = true;
-          } else {
-            validationStatus = "INVALID";
-          }
-        } catch (_) {
+          repaired = comp.repairContent(normalizedContent, parseResult.error);
+        } catch (_) {}
+      }
+      if (!repaired) {
+        repaired = repairComponentContent(comp.id, normalizedContent, parseResult.error);
+      }
+
+      if (repaired) {
+        const retest = comp.contentSchema.safeParse(repaired);
+        if (retest.success) {
+          normalizedContent = retest.data;
+          validationStatus = "REPAIRED";
+          wasRepaired = true;
+        } else {
           validationStatus = "INVALID";
         }
       } else {
@@ -660,5 +778,7 @@ module.exports = {
   HomeworkContentSchema,
   normalizeHomeworkContent,
   paginateComponentContent,
+  paginateDeckIntent,
+  repairComponentContent,
   resolveAndValidateSlideIntent
 };

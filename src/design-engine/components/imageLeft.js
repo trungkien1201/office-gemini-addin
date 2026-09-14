@@ -168,7 +168,8 @@ class ImageLeftComponent extends BaseComponent {
       animationPlan: [
         { targetId: "img-left-visual", effect: "fade" },
         { targetId: "img-left-body-text", effect: "flyIn" }
-      ]
+      ],
+      layoutProvider: rowContainer.layoutProvider
     };
   }
 }

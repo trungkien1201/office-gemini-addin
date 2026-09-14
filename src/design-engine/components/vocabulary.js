@@ -183,7 +183,8 @@ class VocabularyComponent extends BaseComponent {
       animationPlan: [
         { targetId: "vocab-word-0", effect: "zoom" },
         { targetId: "vocab-word-1", effect: "zoom" }
-      ]
+      ],
+      layoutProvider: rowContainer.layoutProvider
     };
   }
 }

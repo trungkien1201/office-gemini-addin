@@ -3,6 +3,7 @@
 const { BaseComponent } = require("./baseComponent");
 const { getHeaderBodyZones } = require("../layout/safeArea");
 const { cleanHex } = require("../utils/color");
+const { createFlexNode } = require("../layout/yogaAdapter");
 
 const { HeroImageContentSchema, normalizeHeroImageContent } = require("../schema/componentContentSchemas");
 
@@ -27,6 +28,14 @@ class HeroImageComponent extends BaseComponent {
   renderLayout(props, context) {
     const { theme } = context;
     const { header, body } = getHeaderBodyZones(0.8, 0.2);
+
+    const flexContainer = createFlexNode({
+      flexDirection: "column",
+      alignItems: "center",
+      width: body.width,
+      height: body.height
+    });
+    flexContainer.calculateLayout(body.width, body.height, body.x, body.y);
 
     const titleText = props.title || "Hình ảnh bài học";
     const visual = (props.visuals && props.visuals[0]) || {};
@@ -199,7 +208,8 @@ class HeroImageComponent extends BaseComponent {
 
       return {
         elements: this.postProcessElements(elements),
-        animationPlan: [{ targetId: "hero-img-element", effect: "fade" }]
+        animationPlan: [{ targetId: "hero-img-element", effect: "fade" }],
+        layoutProvider: flexContainer.layoutProvider
       };
     }
 
@@ -295,7 +305,8 @@ class HeroImageComponent extends BaseComponent {
 
       return {
         elements: this.postProcessElements(elements),
-        animationPlan: [{ targetId: "hero-img-element", effect: "fade" }]
+        animationPlan: [{ targetId: "hero-img-element", effect: "fade" }],
+        layoutProvider: flexContainer.layoutProvider
       };
     }
 
@@ -398,7 +409,8 @@ class HeroImageComponent extends BaseComponent {
       elements: this.postProcessElements(elements),
       animationPlan: [
         { targetId: "hero-img-element", effect: "fade" }
-      ]
+      ],
+      layoutProvider: flexContainer.layoutProvider
     };
   }
 }

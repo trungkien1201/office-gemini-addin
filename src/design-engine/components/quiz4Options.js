@@ -43,10 +43,10 @@ class Quiz4OptionsComponent extends BaseComponent {
     const { header, body } = getHeaderBodyZones(0.7, 0.15);
 
     const titleText = props.title || "Câu hỏi tương tác";
-    const norm = normalizeQuiz4OptionsContent(props.content);
+    const norm = normalizeQuiz4OptionsContent(props.content || this.defaultContent);
 
-    const questionText = norm.question;
-    const answers = norm.answers;
+    const questionText = norm.question || this.defaultContent.question;
+    const answers = Array.isArray(norm.answers) && norm.answers.length === 4 ? norm.answers : this.defaultContent.answers;
     const options = answers.map(a => a.text);
     const correctIndex = answers.findIndex(a => a.correct);
     const variant = props.variant || "grid_2x2";
@@ -123,8 +123,10 @@ class Quiz4OptionsComponent extends BaseComponent {
 
     const labels = ["A", "B", "C", "D"];
     const optBoxes = [];
+    const isVerticalList = variant === "vertical_list";
+    let activeContainer = null;
 
-    if (variant === "vertical_list") {
+    if (isVerticalList) {
       const vGap = 0.12;
       const listH = Number((body.y + body.height - (body.y + qHeight + 0.18)).toFixed(3));
       const listY = Number((body.y + qHeight + 0.18).toFixed(3));
@@ -144,6 +146,7 @@ class Quiz4OptionsComponent extends BaseComponent {
       });
 
       vContainer.calculateLayout(body.width, listH, body.x, listY);
+      activeContainer = vContainer;
       optBoxes.push(...optNodes.map(n => n.computedLayout));
     } else {
       // 2x2 Grid via FlexNode
@@ -176,6 +179,7 @@ class Quiz4OptionsComponent extends BaseComponent {
       gridContainer.appendChild(row1);
       gridContainer.appendChild(row2);
       gridContainer.calculateLayout(body.width, gridH, body.x, gridY);
+      activeContainer = gridContainer;
 
       optBoxes.push(n0.computedLayout, n1.computedLayout, n2.computedLayout, n3.computedLayout);
     }
@@ -253,7 +257,8 @@ class Quiz4OptionsComponent extends BaseComponent {
         { targetId: "quiz-opt-1-bg", effect: "fade" },
         { targetId: "quiz-opt-2-bg", effect: "fade" },
         { targetId: "quiz-opt-3-bg", effect: "fade" }
-      ]
+      ],
+      layoutProvider: activeContainer ? activeContainer.layoutProvider : "legacy"
     };
   }
 }
