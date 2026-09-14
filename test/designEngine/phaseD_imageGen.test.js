@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 
 const os = require("os");
 const fs = require("fs");
+const path = require("path");
 const {
   buildEducationalImagePrompt,
   GeminiImageProvider
