@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const { assetCache } = require("./assetCache");
 
 class BaseImageProvider {
@@ -245,28 +246,38 @@ class GeminiImageProvider extends ImageGenerationProvider {
     }
 
     // 8.2 Cache: hash(model + prompt + aspectRatio + style)
+    const promptHash = crypto.createHash("sha256").update(String(prompt)).digest("hex").slice(0, 16);
     const cacheKey = this.cache.computeKey({
-      sourceHash: `${this.model}_${prompt}_${aspectRatio}_${style}`,
+      sourceHash: `${this.model}_${promptHash}_${aspectRatio}_${style}`,
       width: 800,
       height: 600
     });
 
     const cached = this.cache.get(cacheKey);
     if (cached) {
+      const meta = cached.metadata || {};
+      const fallback = meta.fallback === true || meta.realAi === false || !meta.realAi;
+      const realAi = meta.provenanceKnown === false ? false : Boolean(meta.realAi && !fallback);
+
       return {
         assetId: `gen-${cacheKey.slice(0, 8)}`,
         type: "illustration",
         path: cached.path,
-        width: 800,
-        height: 600,
-        aspectRatio: aspectRatio === "16:9" ? 1.777 : 1.333,
+        width: meta.width || 800,
+        height: meta.height || 600,
+        aspectRatio: meta.aspectRatio || (aspectRatio === "16:9" ? 1.777 : 1.333),
         source: "generated",
-        cached: true
+        cached: true,
+        realAi,
+        fallback,
+        provider: meta.provider || (fallback ? "fallback_svg" : "gemini"),
+        model: meta.model || this.model,
+        mimeType: meta.mimeType || (fallback ? "image/svg+xml" : "image/png"),
+        provenanceKnown: meta.provenanceKnown !== false
       };
     }
 
     // 8.3 Attempt real AI image generation via aiService if method is available
-    let generatedBuffer = null;
     if (this.aiService && typeof this.aiService.generateImage === "function") {
       try {
         const genRes = await this.aiService.generateImage({
@@ -276,10 +287,27 @@ class GeminiImageProvider extends ImageGenerationProvider {
         });
         if (genRes && (genRes.buffer || genRes.localPath)) {
           const isFallback = genRes.fallback === true || genRes.realAi === false || (typeof genRes.mimeType === "string" && genRes.mimeType.includes("svg"));
-          const isRealAi = !isFallback;
-          const finalPath = genRes.buffer
-            ? this.cache.set(cacheKey, genRes.buffer, isFallback ? "svg" : "png")
-            : genRes.localPath;
+          const isRealAi = !isFallback && genRes.realAi !== false;
+          const provider = genRes.provider || (isFallback ? "fallback_svg" : "gemini");
+          const metadata = {
+            source: "generated",
+            provider,
+            model: this.model,
+            mimeType: genRes.mimeType || (isFallback ? "image/svg+xml" : "image/png"),
+            realAi: isRealAi,
+            fallback: isFallback,
+            width: genRes.width || 800,
+            height: genRes.height || 600,
+            aspectRatio: aspectRatio === "16:9" ? 1.777 : 1.333,
+            promptHash
+          };
+
+          let finalPath = genRes.localPath;
+          if (genRes.buffer) {
+            finalPath = this.cache.set(cacheKey, genRes.buffer, isFallback ? "svg" : "png", metadata);
+          } else if (finalPath) {
+            this.cache.setMetadata(cacheKey, metadata);
+          }
 
           return {
             assetId: `gen-${cacheKey.slice(0, 8)}`,
@@ -291,7 +319,10 @@ class GeminiImageProvider extends ImageGenerationProvider {
             source: "generated",
             realAi: isRealAi,
             fallback: isFallback,
-            mimeType: genRes.mimeType
+            provider,
+            model: this.model,
+            mimeType: metadata.mimeType,
+            provenanceKnown: true
           };
         }
       } catch (_) {}
@@ -319,7 +350,20 @@ class GeminiImageProvider extends ImageGenerationProvider {
   </text>
 </svg>`.trim();
 
-    const savedPath = this.cache.set(cacheKey, svg, "svg");
+    const metadata = {
+      source: "generated",
+      provider: "fallback_svg",
+      model: this.model,
+      mimeType: "image/svg+xml",
+      realAi: false,
+      fallback: true,
+      width: 800,
+      height: 600,
+      aspectRatio: 1.333,
+      promptHash
+    };
+
+    const savedPath = this.cache.set(cacheKey, svg, "svg", metadata);
     return {
       assetId: `gen-${cacheKey.slice(0, 8)}`,
       type: "illustration",
@@ -329,7 +373,12 @@ class GeminiImageProvider extends ImageGenerationProvider {
       aspectRatio: 1.333,
       source: "generated",
       svgContent: svg,
-      fallback: true
+      realAi: false,
+      fallback: true,
+      provider: "fallback_svg",
+      model: this.model,
+      mimeType: "image/svg+xml",
+      provenanceKnown: true
     };
   }
 }

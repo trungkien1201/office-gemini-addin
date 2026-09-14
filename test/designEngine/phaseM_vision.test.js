@@ -54,7 +54,19 @@ test("Phase M: Vision Review Pipeline, Structured Schema & DesignFixTranslator",
   assert.ok(fixRes.fixedSlide.elements[0].box.x + fixRes.fixedSlide.elements[0].box.width <= 10.0);
 
   // 3. Test Integrated Vision Pipeline
-  const visionService = new VisionReviewService();
+  const mockAiService = {
+    callAi: async () => JSON.stringify({
+      score: 8.5,
+      readability: 9,
+      hierarchy: 8.5,
+      balance: 8.5,
+      visualQuality: 8.5,
+      ageAppropriateness: 9,
+      issues: [],
+      recommendations: []
+    })
+  };
+  const visionService = new VisionReviewService(mockAiService);
 
   // Flag disabled: pipeline skipped gracefully
   process.env.ENABLE_VISION_QA = "false";

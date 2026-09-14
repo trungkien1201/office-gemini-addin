@@ -1,6 +1,7 @@
 "use strict";
 
 const { z } = require("zod");
+const { DESIGN_ENGINE_REVISION, DESIGN_ENGINE_MODEL_VERSION } = require("../version");
 
 /**
  * Neutral PowerPoint Model Schema
@@ -89,7 +90,8 @@ const SlideModelSchema = z.object({
 });
 
 const PowerPointModelSchema = z.object({
-  version: z.literal("2.0").default("2.0"),
+  version: z.literal(DESIGN_ENGINE_MODEL_VERSION).default(DESIGN_ENGINE_MODEL_VERSION),
+  engineRevision: z.number().int().default(DESIGN_ENGINE_REVISION),
   deckId: z.string(),
   aspectRatio: z.literal("16:9").default("16:9"),
   dimensions: z.object({

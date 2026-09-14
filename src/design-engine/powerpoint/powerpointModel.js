@@ -1,6 +1,7 @@
 "use strict";
 
 const { PowerPointModelSchema } = require("../schema/powerpointModelSchema");
+const { DESIGN_ENGINE_MODEL_VERSION, DESIGN_ENGINE_REVISION } = require("../version");
 const { layoutEngine } = require("../layout/layoutEngine");
 const { componentRegistry } = require("../components/registry");
 const { themeRegistry } = require("../theme/themeRegistry");
@@ -160,7 +161,8 @@ async function buildPowerPointModel({
   }
 
   const model = {
-    version: "2.0",
+    version: DESIGN_ENGINE_MODEL_VERSION,
+    engineRevision: DESIGN_ENGINE_REVISION,
     deckId: deckIntent.deckId || "deck-1",
     aspectRatio: "16:9",
     dimensions: { width: 10.0, height: 5.625 },
@@ -170,6 +172,12 @@ async function buildPowerPointModel({
   return PowerPointModelSchema.parse(model);
 }
 
+function isReusableV2Model(model) {
+  if (!model || typeof model !== "object") return false;
+  return model.version === DESIGN_ENGINE_MODEL_VERSION && model.engineRevision === DESIGN_ENGINE_REVISION;
+}
+
 module.exports = {
-  buildPowerPointModel
+  buildPowerPointModel,
+  isReusableV2Model
 };

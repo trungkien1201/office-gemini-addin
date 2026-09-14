@@ -149,17 +149,12 @@ class VisionReviewService {
 
   async reviewSlideImage(imageBufferOrPath, slideMeta = {}) {
     if (!this.aiService || typeof this.aiService.callAi !== "function") {
-      // Deterministic default review
       return {
-        score: 9.0,
-        readability: 9.0,
-        hierarchy: 9.0,
-        balance: 9.0,
-        visualQuality: 9.0,
-        ageAppropriateness: 9.0,
+        executed: false,
+        reason: "VISION_AI_UNAVAILABLE",
+        score: null,
         issues: [],
-        recommendations: [],
-        deterministic: true
+        recommendations: []
       };
     }
 
@@ -176,17 +171,19 @@ class VisionReviewService {
       else if (clean.includes("```")) clean = clean.split("```")[1].split("```")[0].trim();
 
       const parsed = JSON.parse(clean);
-      return VisionReviewSchema.parse(parsed);
+      const parsedReview = VisionReviewSchema.parse(parsed);
+      return {
+        executed: true,
+        ...parsedReview
+      };
     } catch (err) {
       logger.warn("vision.review.failed", { error: err.message });
       return {
-        score: 8.0,
-        readability: 8.0,
-        hierarchy: 8.0,
-        balance: 8.0,
-        visualQuality: 8.0,
-        ageAppropriateness: 8.0,
-        issues: [{ type: "TIMEOUT", severity: "warning", description: "Vision review skipped due to service response" }],
+        executed: false,
+        reason: "VISION_AI_ERROR",
+        score: null,
+        error: err.message,
+        issues: [],
         recommendations: []
       };
     }

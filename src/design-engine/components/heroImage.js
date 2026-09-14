@@ -48,18 +48,42 @@ class HeroImageComponent extends BaseComponent {
     if (variant === "image_left" || variant === "image_right") {
       const isLeft = variant === "image_left";
       const colGap = 0.4;
-      const imgWidth = Number(((body.width - colGap) * 0.55).toFixed(3));
-      const textWidth = Number(((body.width - colGap) * 0.45).toFixed(3));
+      const imgFlexWidth = Number(((body.width - colGap) * 0.55).toFixed(3));
+      const textFlexWidth = Number(((body.width - colGap) * 0.45).toFixed(3));
 
-      const imgX = isLeft ? body.x : Number((body.x + textWidth + colGap).toFixed(3));
-      const textX = isLeft ? Number((body.x + imgWidth + colGap).toFixed(3)) : body.x;
+      const rowContainer = createFlexNode({
+        flexDirection: isLeft ? "row" : "row-reverse",
+        gap: colGap,
+        width: body.width,
+        height: body.height
+      });
+      const imgFlexNode = createFlexNode({
+        width: imgFlexWidth,
+        height: body.height
+      });
+      const textFlexNode = createFlexNode({
+        width: textFlexWidth,
+        height: body.height
+      });
+
+      if (isLeft) {
+        rowContainer.appendChild(imgFlexNode);
+        rowContainer.appendChild(textFlexNode);
+      } else {
+        rowContainer.appendChild(textFlexNode);
+        rowContainer.appendChild(imgFlexNode);
+      }
+
+      rowContainer.calculateLayout(body.width, body.height, body.x, body.y);
+      const imgBox = imgFlexNode.computedLayout;
+      const textBox = textFlexNode.computedLayout;
 
       // Title & caption side
       elements.push({
         id: "hero-img-title",
         stableId: "!!hero-title",
         type: "text",
-        box: { x: textX, y: body.y + 0.2, width: textWidth, height: 1.0 },
+        box: { x: textBox.x, y: textBox.y + 0.2, width: textBox.width, height: 1.0 },
         style: {
           fontFace: theme.typography.headingFont,
           fontSize: 30,
@@ -75,7 +99,7 @@ class HeroImageComponent extends BaseComponent {
         elements.push({
           id: "hero-img-caption",
           type: "text",
-          box: { x: textX, y: body.y + 1.3, width: textWidth, height: Number((body.height - 1.4).toFixed(3)) },
+          box: { x: textBox.x, y: textBox.y + 1.3, width: textBox.width, height: Number((textBox.height - 1.4).toFixed(3)) },
           style: {
             fontFace: theme.typography.bodyFont,
             fontSize: 22,
@@ -88,7 +112,6 @@ class HeroImageComponent extends BaseComponent {
         });
       }
 
-      const imgBox = { x: imgX, y: body.y, width: imgWidth, height: body.height };
       if (visual.path || visual.imageUrl) {
         elements.push({
           id: "hero-img-element",
@@ -129,7 +152,8 @@ class HeroImageComponent extends BaseComponent {
 
       return {
         elements: this.postProcessElements(elements),
-        animationPlan: [{ targetId: "hero-img-element", effect: "fade" }]
+        animationPlan: [{ targetId: "hero-img-element", effect: "fade" }],
+        layoutProvider: rowContainer.layoutProvider
       };
     }
 
@@ -209,7 +233,7 @@ class HeroImageComponent extends BaseComponent {
       return {
         elements: this.postProcessElements(elements),
         animationPlan: [{ targetId: "hero-img-element", effect: "fade" }],
-        layoutProvider: flexContainer.layoutProvider
+        layoutProvider: "legacy"
       };
     }
 
@@ -306,7 +330,7 @@ class HeroImageComponent extends BaseComponent {
       return {
         elements: this.postProcessElements(elements),
         animationPlan: [{ targetId: "hero-img-element", effect: "fade" }],
-        layoutProvider: flexContainer.layoutProvider
+        layoutProvider: "legacy"
       };
     }
 
@@ -329,10 +353,40 @@ class HeroImageComponent extends BaseComponent {
     });
 
     const isCentered = variant === "centered_object";
+    const isContained = variant === "contained" || variant === "default" || !variant;
+    let colContainer = null;
+    let computedImgBox = null;
+    let computedCapBox = null;
+
+    if (isContained) {
+      colContainer = createFlexNode({
+        width: body.width,
+        height: body.height,
+        flexDirection: "column",
+        gap: 0.15
+      });
+      const imgNode = createFlexNode({
+        width: body.width,
+        height: captionText ? Number((body.height - 0.7).toFixed(3)) : body.height
+      });
+      colContainer.appendChild(imgNode);
+      let capNode = null;
+      if (captionText) {
+        capNode = createFlexNode({
+          width: body.width,
+          height: 0.55
+        });
+        colContainer.appendChild(capNode);
+      }
+      colContainer.calculateLayout(body.width, body.height, body.x, body.y);
+      computedImgBox = imgNode.computedLayout;
+      if (capNode) computedCapBox = capNode.computedLayout;
+    }
+
     const imgWidth = isCentered ? 6.2 : body.width;
     const imgX = isCentered ? Number((body.x + (body.width - 6.2) / 2).toFixed(3)) : body.x;
     const imgHeight = captionText ? Number((body.height - 0.7).toFixed(3)) : body.height;
-    const imgBox = {
+    const imgBox = computedImgBox || {
       x: imgX,
       y: body.y,
       width: imgWidth,
@@ -381,17 +435,16 @@ class HeroImageComponent extends BaseComponent {
 
     // Caption Card below image
     if (captionText) {
-      const capY = Number((body.y + imgHeight + 0.15).toFixed(3));
-      const capH = Number((body.y + body.height - capY).toFixed(3));
+      const capBox = computedCapBox || {
+        x: body.x,
+        y: Number((body.y + imgHeight + 0.15).toFixed(3)),
+        width: body.width,
+        height: Math.max(0.4, Number((body.y + body.height - (body.y + imgHeight + 0.15)).toFixed(3)))
+      };
       elements.push({
         id: "hero-img-caption",
         type: "text",
-        box: {
-          x: body.x,
-          y: capY,
-          width: body.width,
-          height: Math.max(0.4, capH)
-        },
+        box: capBox,
         style: {
           fontFace: theme.typography.bodyFont,
           fontSize: 20,
@@ -410,7 +463,7 @@ class HeroImageComponent extends BaseComponent {
       animationPlan: [
         { targetId: "hero-img-element", effect: "fade" }
       ],
-      layoutProvider: flexContainer.layoutProvider
+      layoutProvider: (isContained && colContainer) ? colContainer.layoutProvider : "legacy"
     };
   }
 }

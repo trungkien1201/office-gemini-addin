@@ -34,7 +34,23 @@ function setDesignEngineV2Override(value) {
   }
 }
 
+function isDesignEngineV2FallbackEnabled() {
+  const envVal = process.env.DESIGN_ENGINE_V2_FALLBACK;
+  if (envVal !== undefined) {
+    return envVal === "true" || envVal === "1";
+  }
+  try {
+    const { readSharedConfig } = require("../sharedConfig");
+    const shared = readSharedConfig();
+    if (shared.designEngineV2Fallback !== undefined) {
+      return Boolean(shared.designEngineV2Fallback);
+    }
+  } catch (_) {}
+  return true;
+}
+
 module.exports = {
   isDesignEngineV2Enabled,
-  setDesignEngineV2Override
+  setDesignEngineV2Override,
+  isDesignEngineV2FallbackEnabled
 };

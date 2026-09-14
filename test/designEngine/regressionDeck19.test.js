@@ -255,11 +255,11 @@ test("Phase 10: Tiếng Việt 1 Bài 19 (n - nh) - Complete 11-Slide Deck Gener
 
   // 1. Build PowerPoint Model
   const model = await buildPowerPointModel({ deckIntent });
-  assert.equal(model.slides.length, 11, "Must generate exactly 11 slides");
+  assert.equal(model.slides.length, 12, "Must generate exactly 12 slides (including Grade 1 vocabulary pagination)");
 
   // 2. AutoFix Engine
   const { fixedModel, overallPassed } = autoFixDeck(model, 1);
-  assert.equal(overallPassed, true, "All 11 slides must pass QA after AutoFix");
+  assert.equal(overallPassed, true, "All 12 slides must pass QA after AutoFix");
 
   // Verify element bounding box safety and typography grade minimums
   for (let sIdx = 0; sIdx < fixedModel.slides.length; sIdx++) {
@@ -282,12 +282,12 @@ test("Phase 10: Tiếng Việt 1 Bài 19 (n - nh) - Complete 11-Slide Deck Gener
   // 3. Render to PPTX Buffer & OpenXML inspection
   const renderRes = await renderPowerPointModelToPptx(fixedModel);
   assert.ok(renderRes.buffer && Buffer.isBuffer(renderRes.buffer), "Must return PPTX buffer");
-  assert.equal(renderRes.slideCount, 11);
+  assert.equal(renderRes.slideCount, 12);
 
   const zip = await jszip.loadAsync(renderRes.buffer);
 
-  // Verify all 11 slide XML files exist
-  for (let i = 1; i <= 11; i++) {
+  // Verify all 12 slide XML files exist
+  for (let i = 1; i <= 12; i++) {
     const slideFile = zip.file(`ppt/slides/slide${i}.xml`);
     assert.ok(slideFile, `ppt/slides/slide${i}.xml must exist in PPTX archive`);
   }
@@ -321,7 +321,7 @@ test("Phase 10: Tiếng Việt 1 Bài 19 (n - nh) - Complete 11-Slide Deck Gener
   legacyDeck.v2Model = fixedModel;
 
   const parsedLegacy = SlideDeckSchema.parse(legacyDeck);
-  assert.equal(parsedLegacy.slides.length, 11);
+  assert.equal(parsedLegacy.slides.length, 12);
   db.saveSlideDeck(project.id, 1, parsedLegacy);
 
   // Test Export with DESIGN_ENGINE_V2 = false (Legacy fallback export)

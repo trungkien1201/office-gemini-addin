@@ -54,14 +54,14 @@ test("Wiring Fix 1: INVALID component content blocks render with clear error, wh
     "Must throw INVALID_COMPONENT_CONTENT when content cannot be repaired"
   );
 
-  // 2. Repairable content: QUIZ_4_OPTIONS with only 2 options - repair should pad to 4 options
-  const repairableDeck = {
-    deckId: "test-repaired-deck",
+  // 2. Incomplete content: QUIZ_4_OPTIONS with only 2 options MUST fail without fabricating options
+  const incompleteQuizDeck = {
+    deckId: "test-incomplete-quiz-deck",
     grade: 1,
     subject: "Tiếng Việt",
     slides: [
       {
-        slideId: "slide-repairable-quiz",
+        slideId: "slide-incomplete-quiz",
         title: "Câu hỏi trắc nghiệm",
         designIntent: { component: "QUIZ_4_OPTIONS" },
         content: {
@@ -73,11 +73,35 @@ test("Wiring Fix 1: INVALID component content blocks render with clear error, wh
     ]
   };
 
-  const model = await buildPowerPointModel({ deckIntent: repairableDeck });
+  await assert.rejects(
+    async () => {
+      await buildPowerPointModel({ deckIntent: incompleteQuizDeck });
+    },
+    (err) => {
+      assert.equal(err.code, "INVALID_COMPONENT_CONTENT");
+      return true;
+    }
+  );
+
+  // 3. Genuine non-fabricating repair: VOCABULARY with raw string items
+  const validRepairedDeck = {
+    deckId: "test-repaired-vocab-deck",
+    grade: 1,
+    subject: "Tiếng Việt",
+    slides: [
+      {
+        slideId: "slide-repaired-vocab",
+        title: "Từ vựng",
+        designIntent: { component: "VOCABULARY" },
+        content: {
+          items: ["nơ", "ca nô"]
+        }
+      }
+    ]
+  };
+  const model = await buildPowerPointModel({ deckIntent: validRepairedDeck });
   assert.ok(model);
   assert.equal(model.slides.length, 1);
-  const optBgs = model.slides[0].elements.filter(e => e.id && /^quiz-opt-\d+-bg$/.test(e.id));
-  assert.equal(optBgs.length, 4, "Repaired quiz must have 4 complete options rendered");
 });
 
 test("Wiring Fix 2: paginateComponentContent integrates into buildPowerPointModel without losing items", async (t) => {
@@ -312,7 +336,7 @@ test("Wiring Fix 7: SlideModel includes component and variant, enabling accurate
       { slideId: "s1", designIntent: { component: "HERO_IMAGE", variant: "full_bleed" }, content: { caption: "Khởi động" } },
       { slideId: "s2", designIntent: { component: "THREE_CARDS", variant: "elevated_center" }, content: { cards: [{ title: "A" }, { title: "B" }, { title: "C" }] } },
       { slideId: "s3", designIntent: { component: "VOCABULARY", variant: "grid_2col" }, content: { items: [{ word: "nơ" }, { word: "nhà" }] } },
-      { slideId: "s4", designIntent: { component: "QUIZ_4_OPTIONS", variant: "vertical_list" }, content: { question: "Chọn âm?", options: ["n", "nh", "m", "p"] } }
+      { slideId: "s4", designIntent: { component: "QUIZ_4_OPTIONS", variant: "vertical_list" }, content: { question: "Chọn âm?", options: ["n", "nh", "m", "p"], correctIndex: 0 } }
     ]
   };
 

@@ -1,6 +1,7 @@
 "use strict";
 
 const config = require("./config");
+const versionModule = require("./version");
 const slideMetrics = require("./layout/slideMetrics");
 const colorUtils = require("./utils/color");
 const geometryUtils = require("./utils/geometry");
@@ -56,7 +57,7 @@ const designResponseParser = require("./ai/designResponseParser");
 const { getStableId } = require("./animation/stableId");
 const { animationPlanner, AnimationPlanner } = require("./animation/animationPlanner");
 
-const { buildPowerPointModel } = require("./powerpoint/powerpointModel");
+const { buildPowerPointModel, isReusableV2Model } = require("./powerpoint/powerpointModel");
 const { renderPowerPointModelToPptx } = require("./powerpoint/pptxGenRenderer");
 const { formatPresenterNotes } = require("./powerpoint/notesRenderer");
 const { asposeClient, AsposeClient } = require("./powerpoint/asposeClient");
@@ -71,6 +72,7 @@ module.exports = {
   // Config & Flag
   isDesignEngineV2Enabled: config.isDesignEngineV2Enabled,
   setDesignEngineV2Override: config.setDesignEngineV2Override,
+  isDesignEngineV2FallbackEnabled: config.isDesignEngineV2FallbackEnabled,
 
   // Layout & Metrics
   SLIDE_METRICS: slideMetrics.SLIDE_METRICS,
@@ -158,6 +160,7 @@ module.exports = {
   extractJsonBlock: designResponseParser.extractJsonBlock,
   sanitizeAndValidateDeckIntent: designResponseParser.sanitizeAndValidateDeckIntent,
   resolveAndValidateSlideIntent: componentContentSchemas.resolveAndValidateSlideIntent,
+  getComponentPageCapacity: componentContentSchemas.getComponentPageCapacity,
   paginateComponentContent: componentContentSchemas.paginateComponentContent,
   paginateDeckIntent: componentContentSchemas.paginateDeckIntent,
   repairComponentContent: componentContentSchemas.repairComponentContent,
@@ -169,6 +172,7 @@ module.exports = {
 
   // PowerPoint Model & Rendering
   buildPowerPointModel,
+  isReusableV2Model,
   renderPowerPointModelToPptx,
   formatPresenterNotes,
   asposeClient,
@@ -187,6 +191,10 @@ module.exports = {
   adapter,
   legacySlideDeckToSlideIntents: adapter.legacySlideDeckToSlideIntents,
   powerPointModelToLegacySlideDeck: adapter.powerPointModelToLegacySlideDeck,
+
+  // Version
+  DESIGN_ENGINE_MODEL_VERSION: versionModule.DESIGN_ENGINE_MODEL_VERSION,
+  DESIGN_ENGINE_REVISION: versionModule.DESIGN_ENGINE_REVISION,
 
   // Utilities
   colorUtils,

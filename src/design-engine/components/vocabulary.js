@@ -38,10 +38,16 @@ class VocabularyComponent extends BaseComponent {
     const { header, body } = getHeaderBodyZones(0.75, 0.2);
 
     const titleText = props.title || "Từ vựng trọng tâm";
-    const norm = normalizeVocabularyContent(props.content);
+    const hasItems = props.content && (
+      (Array.isArray(props.content.items) && props.content.items.length > 0) ||
+      (Array.isArray(props.content.words) && props.content.words.length > 0) ||
+      (Array.isArray(props.content.vocabulary) && props.content.vocabulary.length > 0)
+    );
+    const content = hasItems ? props.content : (props.content === undefined ? this.defaultContent : props.content);
+    const norm = normalizeVocabularyContent(content);
     const rawItems = norm.items;
 
-    const count = Math.min(3, Math.max(2, rawItems.length));
+    const count = Math.min(3, Math.max(1, rawItems.length));
     const items = rawItems.slice(0, count);
     const colGap = 0.35;
     const colW = Number(((body.width - colGap * (count - 1)) / count).toFixed(3));
@@ -81,7 +87,7 @@ class VocabularyComponent extends BaseComponent {
 
     for (let i = 0; i < count; i++) {
       const col = columns[i];
-      const item = items[i];
+      const item = items[i] || {};
       const wordText = item.word || `Từ vựng ${i + 1}`;
       const meaningText = item.meaning || item.definition || "Giải nghĩa từ.";
       const exampleText = item.example || "";

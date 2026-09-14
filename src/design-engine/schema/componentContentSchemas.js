@@ -20,16 +20,18 @@ function normalizeVocabularyContent(raw) {
     ? raw.items
     : (Array.isArray(raw.words) ? raw.words : []);
 
-  let items = rawList.map((item, idx) => {
+  let items = rawList.map((item) => {
     if (typeof item === "string") {
-      return { word: item.trim(), meaning: "", example: "", visualQuery: item.trim() };
+      const clean = item.trim();
+      return clean ? { word: clean, meaning: "", example: "", visualQuery: clean } : null;
     }
-    const word = String(item.word || item.term || item.keyword || `Từ ${idx + 1}`).trim();
+    const word = String(item.word || item.term || item.keyword || "").trim();
+    if (!word) return null;
     const meaning = String(item.meaning || item.definition || item.desc || "").trim();
     const example = String(item.example || item.pinyin || item.exampleSentence || "").trim();
     const visualQuery = item.visualQuery || word;
     return { word, meaning, example, visualQuery };
-  });
+  }).filter(Boolean);
 
   if (items.length === 0) {
     if (raw.rawText) {
@@ -37,12 +39,14 @@ function normalizeVocabularyContent(raw) {
       items = lines.map(l => ({ word: l, meaning: "", example: "", visualQuery: l }));
     } else if (raw.word || raw.term || raw.keyword) {
       const word = String(raw.word || raw.term || raw.keyword).trim();
-      items.push({
-        word,
-        meaning: String(raw.meaning || raw.definition || "").trim(),
-        example: String(raw.example || "").trim(),
-        visualQuery: word
-      });
+      if (word) {
+        items.push({
+          word,
+          meaning: String(raw.meaning || raw.definition || "").trim(),
+          example: String(raw.example || "").trim(),
+          visualQuery: word
+        });
+      }
     }
   }
 
@@ -67,40 +71,26 @@ function normalizeProcess3StepContent(raw) {
 
   // Check legacy step1Title, step1Desc format
   if (raw.step1Title || raw.step2Title || raw.step3Title) {
-    steps = [
-      {
-        title: String(raw.step1Title || "Bước 1").trim(),
-        description: String(raw.step1Desc || raw.step1Description || "").trim(),
-        visualQuery: raw.step1Title
-      },
-      {
-        title: String(raw.step2Title || "Bước 2").trim(),
-        description: String(raw.step2Desc || raw.step2Description || "").trim(),
-        visualQuery: raw.step2Title
-      },
-      {
-        title: String(raw.step3Title || "Bước 3").trim(),
-        description: String(raw.step3Desc || raw.step3Description || "").trim(),
-        visualQuery: raw.step3Title
-      }
-    ];
+    const s1 = raw.step1Title ? String(raw.step1Title).trim() : "";
+    const s2 = raw.step2Title ? String(raw.step2Title).trim() : "";
+    const s3 = raw.step3Title ? String(raw.step3Title).trim() : "";
+    if (s1) steps.push({ title: s1, description: String(raw.step1Desc || raw.step1Description || "").trim(), visualQuery: s1 });
+    if (s2) steps.push({ title: s2, description: String(raw.step2Desc || raw.step2Description || "").trim(), visualQuery: s2 });
+    if (s3) steps.push({ title: s3, description: String(raw.step3Desc || raw.step3Description || "").trim(), visualQuery: s3 });
   } else if (Array.isArray(raw.steps)) {
-    steps = raw.steps.map((s, idx) => {
-      if (typeof s === "string") return { title: s.trim(), description: "", visualQuery: s.trim() };
+    steps = raw.steps.map((s) => {
+      if (typeof s === "string") {
+        const clean = s.trim();
+        return clean ? { title: clean, description: "", visualQuery: clean } : null;
+      }
+      const title = String(s.title || s.name || "").trim();
+      if (!title) return null;
       return {
-        title: String(s.title || s.name || `Bước ${idx + 1}`).trim(),
+        title,
         description: String(s.description || s.desc || "").trim(),
-        visualQuery: s.visualQuery || s.title
+        visualQuery: s.visualQuery || title
       };
-    });
-  }
-
-  if (steps.length === 0 && (raw.title || raw.name)) {
-    steps.push({
-      title: String(raw.title || raw.name).trim(),
-      description: String(raw.description || raw.desc || "").trim(),
-      visualQuery: String(raw.title || raw.name).trim()
-    });
+    }).filter(Boolean);
   }
 
   return { steps: steps.slice(0, 3) };
@@ -117,14 +107,15 @@ const Quiz4OptionsContentSchema = z.object({
     })
   ).length(4),
   explanation: z.string().optional()
+}).refine(data => data.answers.some(a => a.correct === true), {
+  message: "QUIZ_MISSING_CORRECT_ANSWER: Trắc nghiệm phải có ít nhất một đáp án đúng."
+}).refine(data => data.answers.filter(a => a.correct === true).length === 1, {
+  message: "QUIZ_MULTIPLE_CORRECT_ANSWERS: Trắc nghiệm đơn lựa chọn chỉ được có đúng một đáp án đúng."
 });
 
 function normalizeQuiz4OptionsContent(raw) {
   if (!raw || typeof raw !== "object") return {};
-  if (!raw.question && !raw.prompt && !Array.isArray(raw.answers) && !Array.isArray(raw.options)) {
-    return raw;
-  }
-  const question = String(raw.question || raw.prompt || "Em hãy quan sát và chọn đáp án đúng nhất:").trim();
+  const question = String(raw.question || raw.prompt || "").trim();
   const explanation = raw.explanation ? String(raw.explanation).trim() : undefined;
 
   let answers = [];
@@ -133,18 +124,24 @@ function normalizeQuiz4OptionsContent(raw) {
     answers = raw.answers.map((a, i) => {
       const id = a.id || String.fromCharCode(65 + i);
       if (typeof a === "string") {
-        return { id, text: a.trim(), correct: i === 0 };
+        return { id, text: a.trim(), correct: false };
       }
       return {
         id,
-        text: String(a.text || a.option || `Đáp án ${id}`).trim(),
+        text: String(a.text || a.option || "").trim(),
         correct: Boolean(a.correct)
       };
     });
   } else if (Array.isArray(raw.options)) {
-    const correctIdx = raw.correctAnswerIndex !== undefined
-      ? Number(raw.correctAnswerIndex)
-      : (typeof raw.correctAnswer === "string" ? ["a", "b", "c", "d"].indexOf(raw.correctAnswer.toLowerCase().charAt(0)) : 0);
+    let correctIdx = -1;
+    if (raw.correctAnswerIndex !== undefined && raw.correctAnswerIndex !== null && raw.correctAnswerIndex !== "") {
+      correctIdx = Number(raw.correctAnswerIndex);
+    } else if (raw.correctIndex !== undefined && raw.correctIndex !== null && raw.correctIndex !== "") {
+      correctIdx = Number(raw.correctIndex);
+    } else if (typeof raw.correctAnswer === "string" && raw.correctAnswer.trim()) {
+      const cLower = raw.correctAnswer.toLowerCase().trim();
+      correctIdx = ["a", "b", "c", "d"].indexOf(cLower.charAt(0));
+    }
 
     answers = raw.options.map((opt, i) => ({
       id: String.fromCharCode(65 + i),
@@ -153,14 +150,9 @@ function normalizeQuiz4OptionsContent(raw) {
     }));
   }
 
-  while (answers.length < 4) {
-    const id = String.fromCharCode(65 + answers.length);
-    answers.push({ id, text: `Lựa chọn ${id}`, correct: false });
-  }
-
   return {
     question,
-    answers: answers.slice(0, 4),
+    answers,
     explanation
   };
 }
@@ -177,10 +169,10 @@ const LetterDiscoveryContentSchema = z.object({
 
 function normalizeLetterDiscoveryContent(raw) {
   if (!raw || typeof raw !== "object") raw = {};
-  const letter = String(raw.letter || raw.keyword || "n").trim();
+  const letter = String(raw.letter || raw.keyword || "").trim();
   const keyword = String(raw.example || raw.keyword || raw.exampleWord || letter).trim();
-  const uppercaseLetter = String(raw.uppercaseLetter || letter.toUpperCase()).trim();
-  const composition = raw.composition || raw.supportingText || raw.formula || (keyword !== letter ? `${letter} + ơ = ${keyword}` : undefined);
+  const uppercaseLetter = String(raw.uppercaseLetter || (letter ? letter.toUpperCase() : "")).trim();
+  const composition = raw.composition || raw.supportingText || raw.formula;
   const pronunciationHint = raw.pronunciationHint ? String(raw.pronunciationHint).trim() : undefined;
   const visualQuery = raw.visualQuery || keyword;
 
@@ -207,14 +199,12 @@ function normalizeWordBuildContent(raw) {
   let parts = [];
 
   if (Array.isArray(raw.parts) && raw.parts.length >= 2) {
-    parts = raw.parts.map(p => String(p).trim());
-  } else if (raw.initial || raw.rhyme) {
-    parts = [String(raw.initial || "n").trim(), String(raw.rhyme || "ơ").trim()];
-  } else {
-    parts = ["n", "ơ"];
+    parts = raw.parts.map(p => String(p).trim()).filter(Boolean);
+  } else if (raw.initial && raw.rhyme) {
+    parts = [String(raw.initial).trim(), String(raw.rhyme).trim()].filter(Boolean);
   }
 
-  const result = String(raw.result || raw.word || parts.join("")).trim();
+  const result = String(raw.result || raw.word || (parts.length > 0 ? parts.join("") : "")).trim();
   const annotation = raw.annotation || raw.meaning || raw.exampleSentence || undefined;
   const visualQuery = raw.visualQuery || result;
 
@@ -242,11 +232,15 @@ function normalizeThreeCardsContent(raw) {
   let cards = [];
 
   if (Array.isArray(raw.cards) && raw.cards.length > 0) {
-    cards = raw.cards.map((c, idx) => ({
-      title: String(c.title || `Mục ${idx + 1}`).trim(),
-      desc: String(c.desc || c.text || "").trim(),
-      icon: c.icon
-    }));
+    cards = raw.cards.map((c) => {
+      const title = String(c.title || "").trim();
+      if (!title) return null;
+      return {
+        title,
+        desc: String(c.desc || c.text || "").trim(),
+        icon: c.icon
+      };
+    }).filter(Boolean);
   } else if (raw.objectives) {
     if (Array.isArray(raw.objectives)) {
       const defaultTitles = ["Kiến thức", "Kỹ năng", "Phẩm chất", "Mục tiêu bổ sung"];
@@ -254,7 +248,7 @@ function normalizeThreeCardsContent(raw) {
         title: defaultTitles[idx] || `Mục tiêu ${idx + 1}`,
         desc: String(obj).trim(),
         icon: idx === 0 ? "book-open" : (idx === 1 ? "check-circle" : "star")
-      }));
+      })).filter(c => c.desc);
     } else if (typeof raw.objectives === "object") {
       const { knowledge, skills, qualities } = raw.objectives;
       if (knowledge) {
@@ -279,14 +273,6 @@ function normalizeThreeCardsContent(raw) {
         });
       }
     }
-  }
-
-  if (cards.length === 0) {
-    cards = [
-      { title: "Kiến thức", desc: "Nắm vững nội dung trọng tâm bài học.", icon: "book-open" },
-      { title: "Kỹ năng", desc: "Thực hành giải bài tập và vận dụng linh hoạt.", icon: "check-circle" },
-      { title: "Phẩm chất", desc: "Chăm chỉ, tích cực tham gia các hoạt động học tập.", icon: "star" }
-    ];
   }
 
   return { cards: cards.slice(0, 4) };
@@ -485,43 +471,89 @@ function normalizeHomeworkContent(raw) {
  * Paginates component content into multiple slide-sized chunks when content exceeds
  * visual limits, preventing silent truncation or dropping of curriculum data.
  */
+/**
+ * Single source of truth for component visual page capacity
+ */
+function getComponentPageCapacity(componentId, { grade = 1, variant = "default" } = {}) {
+  const comp = String(componentId || "").toUpperCase();
+  if (comp === "VOCABULARY") {
+    return grade <= 2 ? 3 : 4;
+  }
+  if (comp === "SUMMARY") {
+    return 4;
+  }
+  if (comp === "IMAGE_GRID") {
+    return 4;
+  }
+  return Infinity;
+}
+
+/**
+ * Paginates component content into multiple slide-sized chunks when content exceeds
+ * visual limits, preventing silent truncation or dropping of curriculum data.
+ */
 function paginateComponentContent(componentId, content = {}, context = {}) {
   const comp = String(componentId || "").toUpperCase();
-  const grade = (context && context.grade) || 1;
-  const maxItems = (grade <= 2) ? 3 : 4;
+  const maxItems = getComponentPageCapacity(comp, context);
 
   if (comp === "VOCABULARY") {
     const items = Array.isArray(content.items) ? content.items : (Array.isArray(content.words) ? content.words : []);
-    if (items.length > 4) {
-      const maxItems = (grade <= 2) ? 3 : 4;
+    if (items.length > maxItems) {
+      const totalPages = Math.ceil(items.length / maxItems);
       const pages = [];
-      for (let i = 0; i < items.length; i += maxItems) {
+      let remaining = items.slice();
+
+      for (let p = 0; p < totalPages; p++) {
+        const pagesLeft = totalPages - p;
+        const take = Math.ceil(remaining.length / pagesLeft);
         pages.push({
-          items: items.slice(i, i + maxItems)
+          items: remaining.slice(0, take),
+          pageIndex: p + 1,
+          totalPages
         });
+        remaining = remaining.slice(take);
       }
-      if (pages.length > 1 && pages[pages.length - 1].items.length === 1) {
-        const borrowed = pages[pages.length - 2].items.pop();
-        pages[pages.length - 1].items.unshift(borrowed);
-      }
-      return pages.map((p, idx) => ({
-        ...p,
-        pageIndex: idx + 1,
-        totalPages: pages.length
-      }));
+      return pages;
     }
   }
 
   if (comp === "SUMMARY") {
     const takeaways = Array.isArray(content.takeaways) ? content.takeaways : (Array.isArray(content.points) ? content.points : []);
-    if (takeaways.length > 5) {
+    if (takeaways.length > maxItems) {
+      const totalPages = Math.ceil(takeaways.length / maxItems);
       const pages = [];
-      for (let i = 0; i < takeaways.length; i += 4) {
+      let remaining = takeaways.slice();
+
+      for (let p = 0; p < totalPages; p++) {
+        const pagesLeft = totalPages - p;
+        const take = Math.ceil(remaining.length / pagesLeft);
         pages.push({
-          takeaways: takeaways.slice(i, i + 4),
-          pageIndex: Math.floor(i / 4) + 1,
-          totalPages: Math.ceil(takeaways.length / 4)
+          takeaways: remaining.slice(0, take),
+          pageIndex: p + 1,
+          totalPages
         });
+        remaining = remaining.slice(take);
+      }
+      return pages;
+    }
+  }
+
+  if (comp === "IMAGE_GRID") {
+    const images = Array.isArray(content.images) ? content.images : [];
+    if (images.length > maxItems) {
+      const totalPages = Math.ceil(images.length / maxItems);
+      const pages = [];
+      let remaining = images.slice();
+
+      for (let p = 0; p < totalPages; p++) {
+        const pagesLeft = totalPages - p;
+        const take = Math.ceil(remaining.length / pagesLeft);
+        pages.push({
+          images: remaining.slice(0, take),
+          pageIndex: p + 1,
+          totalPages
+        });
+        remaining = remaining.slice(take);
       }
       return pages;
     }
@@ -533,6 +565,7 @@ function paginateComponentContent(componentId, content = {}, context = {}) {
 /**
  * Attempts deterministic repair for common recoverable schema violations in component content.
  * Returns repaired content object if repair was possible, or null if content is irreparable.
+ * NEVER invents semantic/educational content (e.g. fake answers, fake cards, fake steps).
  */
 function repairComponentContent(componentId, content = {}, error = null) {
   const compId = String(componentId || "").toUpperCase();
@@ -541,49 +574,75 @@ function repairComponentContent(componentId, content = {}, error = null) {
 
   if (compId === "QUIZ_4_OPTIONS") {
     if (!c.question && !c.prompt) return null;
-    let options = Array.isArray(c.options) ? [...c.options] : [];
-    const labels = ["A", "B", "C", "D"];
-    while (options.length < 4) {
-      options.push(`Lựa chọn ${labels[options.length]}`);
+    if (Array.isArray(c.options) && c.options.length === 4) {
+      let correctIdx = -1;
+      if (typeof c.correctAnswerIndex === "number" && c.correctAnswerIndex >= 0 && c.correctAnswerIndex < 4) {
+        correctIdx = c.correctAnswerIndex;
+      } else if (typeof c.correctIndex === "number" && c.correctIndex >= 0 && c.correctIndex < 4) {
+        correctIdx = c.correctIndex;
+      } else if (typeof c.correctAnswer === "string" && c.correctAnswer.trim()) {
+        correctIdx = ["a", "b", "c", "d"].indexOf(c.correctAnswer.toLowerCase().trim().charAt(0));
+      }
+      if (correctIdx < 0 || correctIdx > 3) return null;
+
+      const answers = c.options.map((opt, i) => ({
+        id: String.fromCharCode(65 + i),
+        text: String(opt).trim(),
+        correct: i === correctIdx
+      }));
+      return {
+        question: String(c.question || c.prompt).trim(),
+        answers,
+        explanation: c.explanation
+      };
     }
-    if (options.length > 4) options = options.slice(0, 4);
-    c.options = options;
-    if (typeof c.correctIndex !== "number" || c.correctIndex < 0 || c.correctIndex > 3) {
-      c.correctIndex = 0;
-    }
-    return c;
+    return null;
   }
 
   if (compId === "VOCABULARY") {
     let items = Array.isArray(c.items) ? [...c.items] : (Array.isArray(c.words) ? [...c.words] : []);
-    if (items.length === 0) return null;
-    items = items.map((it, i) => {
-      if (typeof it === "string") return { word: it };
-      if (it && typeof it === "object") return { word: it.word || it.term || `Từ ${i + 1}`, ...it };
-      return { word: `Từ ${i + 1}` };
-    });
-    c.items = items;
-    return c;
+    if (items.length < 2) return null;
+    const repairedItems = items.map((it) => {
+      if (typeof it === "string" && it.trim()) return { word: it.trim() };
+      if (it && typeof it === "object") {
+        const word = String(it.word || it.term || it.keyword || "").trim();
+        if (word) return { ...it, word };
+      }
+      return null;
+    }).filter(Boolean);
+
+    if (repairedItems.length < 2) return null;
+    return { ...c, items: repairedItems };
   }
 
   if (compId === "PROCESS_3_STEP") {
-    let steps = Array.isArray(c.steps) ? [...c.steps] : [];
-    if (steps.length === 0) return null;
-    while (steps.length < 3) {
-      steps.push({ title: `Bước ${steps.length + 1}`, description: "Nội dung bước tiếp theo." });
+    if (c.step1Title && c.step2Title && c.step3Title) {
+      return {
+        steps: [
+          { title: String(c.step1Title).trim(), description: String(c.step1Desc || "").trim() },
+          { title: String(c.step2Title).trim(), description: String(c.step2Desc || "").trim() },
+          { title: String(c.step3Title).trim(), description: String(c.step3Desc || "").trim() }
+        ]
+      };
     }
-    c.steps = steps.slice(0, 3);
-    return c;
+    return null;
   }
 
   if (compId === "THREE_CARDS") {
     let cards = Array.isArray(c.cards) ? [...c.cards] : [];
     if (cards.length === 0) return null;
-    while (cards.length < 3) {
-      cards.push({ title: `Thẻ ${cards.length + 1}`, text: "Nội dung bổ sung." });
-    }
-    c.cards = cards.slice(0, 3);
-    return c;
+    const validCards = cards.map(cd => {
+      if (!cd || typeof cd !== "object") return null;
+      const title = String(cd.title || cd.name || "").trim();
+      if (!title) return null;
+      return {
+        title,
+        desc: String(cd.desc || cd.text || cd.description || "").trim(),
+        icon: cd.icon
+      };
+    }).filter(Boolean);
+    if (validCards.length === 0) return null;
+    return { ...c, cards: validCards.slice(0, 4) };
   }
 
   if (compId === "SUMMARY") {
@@ -602,6 +661,7 @@ function repairComponentContent(componentId, content = {}, error = null) {
 /**
  * Paginates all slides in a DeckIntent using paginateComponentContent,
  * ensuring no Vocabulary or Summary items are dropped when exceeding visual capacity.
+ * Renumbers the ENTIRE deck sequentially and guarantees unique slide IDs.
  */
 function paginateDeckIntent(deckIntent = {}) {
   if (!deckIntent || !Array.isArray(deckIntent.slides)) return deckIntent;
@@ -610,22 +670,29 @@ function paginateDeckIntent(deckIntent = {}) {
 
   for (let idx = 0; idx < deckIntent.slides.length; idx++) {
     const s = deckIntent.slides[idx];
-    const compId = (s.designIntent && s.designIntent.component) || s.component;
+    const compId = (s.designIntent && s.designIntent.component) || s.component || s.componentId;
     const pages = paginateComponentContent(compId, s.content || {}, { grade });
+
     if (pages && pages.length > 1) {
       pages.forEach((chunk, pIdx) => {
+        const baseId = s.slideId || `slide-${idx + 1}`;
         newSlides.push({
           ...s,
-          slideId: `${s.slideId || `slide-${idx + 1}`}-p${pIdx + 1}`,
+          slideId: `${baseId}-p${pIdx + 1}`,
           title: pIdx === 0 ? s.title : `${s.title} (Phần ${chunk.pageIndex}/${chunk.totalPages})`,
           content: chunk,
           pagination: { pageIndex: chunk.pageIndex, totalPages: chunk.totalPages }
         });
       });
     } else {
-      newSlides.push(s);
+      newSlides.push({ ...s });
     }
   }
+
+  // Renumber the ENTIRE deck sequentially so all slide numbers are distinct
+  newSlides.forEach((slide, index) => {
+    slide.slideNumber = index + 1;
+  });
 
   return {
     ...deckIntent,
@@ -648,11 +715,11 @@ function resolveAndValidateSlideIntent(slideIntent, context = {}) {
   const grade = context.grade || (slideIntent.audience && slideIntent.audience.grade) || 1;
   const subject = context.subject || (slideIntent.audience && slideIntent.audience.subject) || "Bài học";
   const purpose = slideIntent.purpose || "general";
-  const suggestedComp = slideIntent.designIntent && slideIntent.designIntent.component;
+  const suggestedComp = (slideIntent.designIntent && slideIntent.designIntent.component) || slideIntent.component || slideIntent.componentId;
 
   // 1. Resolve Component
   let comp = null;
-  if (suggestedComp && componentRegistry.has(suggestedComp)) {
+  if (suggestedComp && typeof componentRegistry.has === "function" && componentRegistry.has(suggestedComp)) {
     comp = componentRegistry.get(suggestedComp);
   } else {
     comp = componentRegistry.selectComponent({
@@ -777,6 +844,7 @@ module.exports = {
   normalizeSummaryContent,
   HomeworkContentSchema,
   normalizeHomeworkContent,
+  getComponentPageCapacity,
   paginateComponentContent,
   paginateDeckIntent,
   repairComponentContent,

@@ -54,7 +54,9 @@ function legacySlideDeckToSlideIntents(slideDeck, project = {}) {
   const subject = project.subject || "Tiếng Việt";
 
   return slideDeck.slides.map((s, idx) => {
-    const { purpose, component } = mapLegacyLayoutToPurpose(s.layout, s.title, s.elements || []);
+    const detected = mapLegacyLayoutToPurpose(s.layout, s.title, s.elements || []);
+    const purpose = s.purpose || detected.purpose;
+    const component = s.component || s.componentId || detected.component;
 
     const textElements = (s.elements || []).filter(e => e.type === "text" && e.text);
     const imageElements = (s.elements || []).filter(e => e.type === "image" || e.imageUrl);
@@ -63,26 +65,26 @@ function legacySlideDeckToSlideIntents(slideDeck, project = {}) {
     const visualUrl = imageElements.length > 0 ? imageElements[0].imageUrl : undefined;
 
     const rawIntent = {
-      slideId: s.id || `sld-${idx + 1}`,
+      slideId: s.id || s.slideId || `sld-${idx + 1}`,
       slideNumber: s.slideNumber || (idx + 1),
       purpose,
       audience: { grade, subject },
       title: s.title || `Slide ${idx + 1}`,
-      content: {
+      content: s.content || {
         rawText: mainText,
         items: textElements.map(e => ({ text: e.text, fontSize: e.fontSize, bold: e.fontWeight === "bold" }))
       },
-      visualIntent: {
+      visualIntent: s.visualIntent || {
         type: visualUrl ? "illustration" : "none",
         subject: s.title || "Minh họa bài học",
         suggestedIcon: component === "QUIZ_4_OPTIONS" ? "help-circle" : "book-open"
       },
       designIntent: {
         component,
-        variant: "default"
+        variant: s.variant || "default"
       },
-      animationIntent: s.transition && s.transition.type === "morph" ? "TRANSFORM" : "REVEAL",
-      speakerNotes: s.notes || ""
+      animationIntent: s.animationIntent || (s.transition && s.transition.type === "morph" ? "TRANSFORM" : "REVEAL"),
+      speakerNotes: s.notes || s.speakerNotes || ""
     };
 
     return SlideIntentSchema.parse(rawIntent);

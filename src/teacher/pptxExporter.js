@@ -322,23 +322,56 @@ function buildAnimationNode(spid, effect, timeIdStart, trigger = "onClick") {
   return { xml, nextTimeId: tId };
 }
 
-async function exportSlideDeckPptx(projectId, options = {}) {
+async function exportSlideDeckPptx(projectId, optionsOrDeckRecord = {}, maybeStorage = null, maybeDb = null) {
+  let options = {};
+  let directDeckRecord = null;
+  if (optionsOrDeckRecord && optionsOrDeckRecord.content) {
+    directDeckRecord = optionsOrDeckRecord;
+    options = { storage: maybeStorage, db: maybeDb };
+  } else {
+    options = optionsOrDeckRecord || {};
+  }
   const db = options.db || getTeacherDatabase();
   const storage = options.storage || getTeacherStorage();
 
-  const deckRecord = db.getSlideDeck(projectId);
+  const deckRecord = directDeckRecord || options.deckRecord || (typeof db.getSlideDeck === "function" ? db.getSlideDeck(projectId) : null);
   if (!deckRecord || !deckRecord.content || !Array.isArray(deckRecord.content.slides)) {
     throw new Error("Không có dữ liệu bài giảng slide để xuất PowerPoint.");
   }
 
   // Feature Flag: DESIGN_ENGINE_V2 (Section XXXIII)
   try {
-    const { isDesignEngineV2Enabled, legacySlideDeckToSlideIntents, buildPowerPointModel, autoFixDeck, renderPowerPointModelToPptx, designQa } = require("../design-engine");
+    const {
+      isDesignEngineV2Enabled,
+      isDesignEngineV2FallbackEnabled,
+      isReusableV2Model,
+      legacySlideDeckToSlideIntents,
+      buildPowerPointModel,
+      autoFixDeck,
+      renderPowerPointModelToPptx,
+      designQa,
+      visionReview,
+      DESIGN_ENGINE_REVISION
+    } = require("../design-engine");
+
     if (isDesignEngineV2Enabled()) {
       const { getTeacherAiService } = require("./aiService");
       const aiService = options.aiService || getTeacherAiService();
       const project = db.getProject(projectId) || {};
       let model = deckRecord.content && deckRecord.content.v2Model;
+      let modelRebuilt = false;
+      let modelRebuildReason = null;
+
+      if (model && !isReusableV2Model(model)) {
+        modelRebuilt = true;
+        modelRebuildReason = "STALE_ENGINE_REVISION";
+        console.info(`[DesignEngineV2] Stale v2Model detected (revision=${model.engineRevision}, expected=${DESIGN_ENGINE_REVISION}). Rebuilding model...`, {
+          modelRebuilt: true,
+          modelRebuildReason: "STALE_ENGINE_REVISION"
+        });
+        model = null;
+      }
+
       if (!model) {
         const intents = legacySlideDeckToSlideIntents(deckRecord.content, project);
         model = await buildPowerPointModel({
@@ -359,10 +392,37 @@ async function exportSlideDeckPptx(projectId, options = {}) {
       const { fixedModel, allPassed } = autoFixDeck(model, project.grade || 1);
       const qaAfter = designQa.runQaOnDeck(fixedModel, project.grade || 1);
 
+      let finalExportModel = fixedModel;
+
       const filename = `Bai_giang_${Date.now()}.pptx`;
       const targetPath = storage.getArtifactPath(projectId, filename);
 
-      await renderPowerPointModelToPptx(fixedModel, { outputPath: targetPath });
+      await renderPowerPointModelToPptx(finalExportModel, { outputPath: targetPath });
+
+      // Optional Vision QA loop if ENABLE_VISION_QA === "true" and Aspose rendered images are available
+      let visionQaResult = null;
+      if (process.env.ENABLE_VISION_QA === "true") {
+        try {
+          const asposeClient = options.asposeClient || null;
+          visionQaResult = await visionReview.runPipeline({
+            pptxPath: targetPath,
+            slides: finalExportModel.slides,
+            grade: project.grade || 1,
+            subject: project.subject || "Tiếng Việt",
+            asposeClient
+          });
+
+          if (visionQaResult && visionQaResult.pipelineExecuted && visionQaResult.slides) {
+            finalExportModel = {
+              ...finalExportModel,
+              slides: visionQaResult.slides
+            };
+            await renderPowerPointModelToPptx(finalExportModel, { outputPath: targetPath });
+          }
+        } catch (visionErr) {
+          console.warn("[DesignEngineV2] Vision QA pass failed, keeping current PPTX:", visionErr.message);
+        }
+      }
 
       const artifactId = db.addArtifact(projectId, options.jobId || "", "pptx", filename, targetPath, deckRecord.revision);
       return {
@@ -372,21 +432,36 @@ async function exportSlideDeckPptx(projectId, options = {}) {
         downloadUrl: `/api/teacher/artifacts/${artifactId}`,
         engineV2: true,
         engineVersion: "v2",
+        engineRevision: finalExportModel.engineRevision || DESIGN_ENGINE_REVISION,
+        modelRebuilt,
+        modelRebuildReason,
         qa: {
           averageScore: qaAfter.averageScore,
           passed: qaAfter.passed,
-          status: qaAfter.status
+          status: qaAfter.status,
+          visionQa: visionQaResult
         },
         diagnostics: {
-          slideCount: fixedModel.slides.length,
+          slideCount: finalExportModel.slides.length,
           allPassed,
           initialScore: qaBefore.averageScore,
-          finalScore: qaAfter.averageScore
+          finalScore: qaAfter.averageScore,
+          modelRebuilt,
+          modelRebuildReason
         }
       };
     }
   } catch (v2Err) {
-    console.warn("[DesignEngineV2] Fallback to legacy PPT exporter due to error:", v2Err.stack || v2Err.message);
+    const { isDesignEngineV2FallbackEnabled } = require("../design-engine");
+    const fallbackAllowed = isDesignEngineV2FallbackEnabled ? isDesignEngineV2FallbackEnabled() : true;
+    if (!fallbackAllowed) {
+      console.error("[DesignEngineV2] Pipeline failed and fallback is disabled:", v2Err);
+      throw new Error(`[DesignEngineV2] Pipeline failed and fallback is disabled: ${v2Err.message}`);
+    }
+    console.warn("[DesignEngineV2] Fallback to legacy PPT exporter due to error:", {
+      fallbackFromV2: true,
+      error: v2Err.stack || v2Err.message
+    });
   }
 
   const slidesData = deckRecord.content.slides;
@@ -649,6 +724,7 @@ async function exportSlideDeckPptx(projectId, options = {}) {
 
 module.exports = {
   exportSlideDeckPptx,
+  exportSlideDeckToPowerPoint: exportSlideDeckPptx,
   toInchesX, toInchesY, toInchesW, toInchesH,
   boundInches,
   resolvePptFontSize,

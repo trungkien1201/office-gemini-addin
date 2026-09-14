@@ -38,22 +38,22 @@ class ThreeCardsComponent extends BaseComponent {
     const { header, body } = getHeaderBodyZones(0.75, 0.2);
 
     const titleText = props.title || "Mục tiêu bài học";
-    const norm = normalizeThreeCardsContent(props.content);
+    const hasCards = props.content && Array.isArray(props.content.cards) && props.content.cards.length > 0;
+    const content = hasCards ? props.content : this.defaultContent;
+    const norm = normalizeThreeCardsContent(content);
     const rawCards = norm.cards.map((c, i) => ({
       title: c.title,
       icon: c.icon === "book-open" ? "🧠" : (c.icon === "check-circle" ? "🛠️" : "🌟"),
       text: c.desc || c.text || "Nội dung bài học."
     }));
 
-    const cards = rawCards.slice(0, 3);
-    while (cards.length < 3) {
-      cards.push({ title: `Mục ${cards.length + 1}`, icon: "📌", text: "Nội dung bổ sung." });
-    }
+    const cards = rawCards.length > 0 ? rawCards.slice(0, 4) : [];
+    const numCards = Math.max(1, cards.length);
 
     const variant = props.variant || "equal_cards";
-    const isElevatedCenter = variant === "elevated_center";
-    const colGap = 0.3;
-    const colW = Number(((body.width - colGap * 2) / 3).toFixed(3));
+    const isElevatedCenter = variant === "elevated_center" && numCards === 3;
+    const colGap = numCards > 1 ? 0.3 : 0;
+    const colW = Number(((body.width - colGap * (numCards - 1)) / numCards).toFixed(3));
 
     const rowContainer = createFlexNode({
       flexDirection: "row",
@@ -63,9 +63,9 @@ class ThreeCardsComponent extends BaseComponent {
       height: body.height
     });
 
-    const cardNodes = [0, 1, 2].map(i => {
-      const isCenter = i === 1;
-      const cardH = (isElevatedCenter && isCenter) ? body.height : Number((body.height * (isElevatedCenter ? 0.92 : 1.0)).toFixed(3));
+    const cardNodes = cards.map((c, i) => {
+      const isCenter = isElevatedCenter && i === 1;
+      const cardH = isCenter ? body.height : Number((body.height * (isElevatedCenter ? 0.92 : 1.0)).toFixed(3));
       const node = createFlexNode({
         width: colW,
         height: cardH,
@@ -96,14 +96,14 @@ class ThreeCardsComponent extends BaseComponent {
       content: `🎯 ${titleText}`
     });
 
-    for (let i = 0; i < 3; i++) {
-      const col = columns[i];
-      const card = cards[i];
-      const cTitle = card.title || `Thẻ ${i + 1}`;
+    for (let i = 0; i < numCards; i++) {
+      const col = columns[i] || { x: body.x, y: body.y, width: colW, height: body.height };
+      const card = cards[i] || {};
+      const cTitle = card.title || `Mục ${i + 1}`;
       const cIcon = card.icon || "📌";
       const cText = card.text || "";
-      const isCenter = i === 1;
-      const isCenterElevated = isElevatedCenter && isCenter;
+      const isCenter = isElevatedCenter && i === 1;
+      const isCenterElevated = isCenter;
 
       // Background Card
       elements.push({

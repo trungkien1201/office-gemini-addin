@@ -45,14 +45,37 @@ class ComponentRegistry {
     if (!(componentInstance instanceof BaseComponent)) {
       throw new Error("Registered component must be an instance of BaseComponent");
     }
-    this.components.set(componentInstance.id.toUpperCase(), componentInstance);
+    const id = componentInstance.id.toUpperCase();
+    this.components.set(id, componentInstance);
+    const compactKey = id.replace(/_/g, "");
+    this.components.set(compactKey, componentInstance);
+    if (id === "QUIZ_4_OPTIONS") {
+      this.components.set("QUIZ_4OPTIONS", componentInstance);
+      this.components.set("QUIZ", componentInstance);
+    }
+    if (id === "PROCESS_3_STEP") {
+      this.components.set("PROCESS_3STEP", componentInstance);
+      this.components.set("PROCESS", componentInstance);
+    }
+    if (id === "THREE_CARDS") {
+      this.components.set("3_CARDS", componentInstance);
+      this.components.set("3CARDS", componentInstance);
+    }
     return componentInstance;
+  }
+
+  has(componentId) {
+    if (!componentId) return false;
+    const key = String(componentId).toUpperCase().replace(/[-\s]/g, "_");
+    const compactKey = key.replace(/_/g, "");
+    return this.components.has(key) || this.components.has(compactKey);
   }
 
   get(componentId) {
     if (!componentId) return this.getFallback();
     const key = String(componentId).toUpperCase().replace(/[-\s]/g, "_");
-    return this.components.get(key) || this.getFallback();
+    const compactKey = key.replace(/_/g, "");
+    return this.components.get(key) || this.components.get(compactKey) || this.getFallback();
   }
 
   getComponent(componentId) {
@@ -158,14 +181,8 @@ ${schemaHint}`);
     return defs.join("\n\n");
   }
 
-  has(componentId) {
-    if (!componentId) return false;
-    const key = String(componentId).toUpperCase().replace(/[-\s]/g, "_");
-    return this.components.has(key);
-  }
-
   list() {
-    return Array.from(this.components.values());
+    return Array.from(new Set(this.components.values()));
   }
 
   getFallback() {

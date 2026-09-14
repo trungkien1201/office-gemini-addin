@@ -1,0 +1,9 @@
+"use strict";
+
+const DESIGN_ENGINE_MODEL_VERSION = "2.0";
+const DESIGN_ENGINE_REVISION = 4;
+
+module.exports = {
+  DESIGN_ENGINE_MODEL_VERSION,
+  DESIGN_ENGINE_REVISION
+};
