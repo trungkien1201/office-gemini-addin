@@ -333,8 +333,10 @@ async function exportSlideDeckPptx(projectId, options = {}) {
 
   // Feature Flag: DESIGN_ENGINE_V2 (Section XXXIII)
   try {
-    const { isDesignEngineV2Enabled, legacySlideDeckToSlideIntents, buildPowerPointModel, autoFixDeck, renderPowerPointModelToPptx } = require("../design-engine");
+    const { isDesignEngineV2Enabled, legacySlideDeckToSlideIntents, buildPowerPointModel, autoFixDeck, renderPowerPointModelToPptx, designQa } = require("../design-engine");
     if (isDesignEngineV2Enabled()) {
+      const { getTeacherAiService } = require("./aiService");
+      const aiService = options.aiService || getTeacherAiService();
       const project = db.getProject(projectId) || {};
       let model = deckRecord.content && deckRecord.content.v2Model;
       if (!model) {
@@ -347,11 +349,16 @@ async function exportSlideDeckPptx(projectId, options = {}) {
             grade: project.grade,
             slides: intents
           },
-          storage
+          storage,
+          db,
+          aiService
         });
       }
 
-      const { fixedModel } = autoFixDeck(model, project.grade || 1);
+      const qaBefore = designQa.runQaOnDeck(model, project.grade || 1);
+      const { fixedModel, allPassed } = autoFixDeck(model, project.grade || 1);
+      const qaAfter = designQa.runQaOnDeck(fixedModel, project.grade || 1);
+
       const filename = `Bai_giang_${Date.now()}.pptx`;
       const targetPath = storage.getArtifactPath(projectId, filename);
 
@@ -363,11 +370,23 @@ async function exportSlideDeckPptx(projectId, options = {}) {
         filename,
         localPath: targetPath,
         downloadUrl: `/api/teacher/artifacts/${artifactId}`,
-        engineV2: true
+        engineV2: true,
+        engineVersion: "v2",
+        qa: {
+          averageScore: qaAfter.averageScore,
+          passed: qaAfter.passed,
+          status: qaAfter.status
+        },
+        diagnostics: {
+          slideCount: fixedModel.slides.length,
+          allPassed,
+          initialScore: qaBefore.averageScore,
+          finalScore: qaAfter.averageScore
+        }
       };
     }
   } catch (v2Err) {
-    console.warn("[DesignEngineV2] Fallback to legacy PPT exporter:", v2Err.message);
+    console.warn("[DesignEngineV2] Fallback to legacy PPT exporter due to error:", v2Err.stack || v2Err.message);
   }
 
   const slidesData = deckRecord.content.slides;

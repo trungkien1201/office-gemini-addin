@@ -1,7 +1,8 @@
 "use strict";
 
 const { BaseComponent } = require("./baseComponent");
-const { getHeaderBodyZones, splitColumns } = require("../layout/safeArea");
+const { getHeaderBodyZones } = require("../layout/safeArea");
+const { createFlexNode } = require("../layout/yogaAdapter");
 const { fitText } = require("../typography/textFit");
 const { cleanHex } = require("../utils/color");
 
@@ -42,7 +43,22 @@ class VocabularyComponent extends BaseComponent {
 
     const count = Math.min(3, Math.max(2, rawItems.length));
     const items = rawItems.slice(0, count);
-    const columns = splitColumns(body, count, 0.35);
+    const colGap = 0.35;
+    const colW = Number(((body.width - colGap * (count - 1)) / count).toFixed(3));
+    const rowContainer = createFlexNode({
+      flexDirection: "row",
+      gap: colGap,
+      width: body.width,
+      height: body.height
+    });
+    const colNodes = [];
+    for (let i = 0; i < count; i++) {
+      const node = createFlexNode({ width: colW, height: body.height });
+      rowContainer.appendChild(node);
+      colNodes.push(node);
+    }
+    rowContainer.calculateLayout(body.width, body.height, body.x, body.y);
+    const columns = colNodes.map(cn => cn.computedLayout);
 
     const elements = [];
 

@@ -117,6 +117,60 @@ class VisualEngine {
       altText: subject || "Bài học"
     };
   }
+
+  /**
+   * Prepares a resolved visual asset for a target box using Sharp,
+   * avoiding aspect-ratio distortion and applying cover/contain/rounded-corners.
+   */
+  async prepareVisualAsset(asset, {
+    targetWidth = 800,
+    targetHeight = 600,
+    fit = "cover",
+    radius = 0,
+    background = "#FFFFFF",
+    focalPoint = null
+  } = {}) {
+    if (!asset || (!asset.path && !asset.imageUrl && !asset.buffer)) {
+      return asset;
+    }
+
+    const input = asset.path || asset.buffer || asset.imageUrl;
+    // If input is SVG vector, SVG handles scaling naturally without pixelation
+    if (typeof input === "string" && input.endsWith(".svg")) {
+      return {
+        ...asset,
+        targetWidth,
+        targetHeight,
+        fit
+      };
+    }
+
+    try {
+      const processed = await this.imageProcessor.processImage({
+        source: input,
+        targetWidth: Math.round(targetWidth),
+        targetHeight: Math.round(targetHeight),
+        fit,
+        radius,
+        background,
+        focalPoint
+      });
+
+      return {
+        ...asset,
+        path: processed.path,
+        width: processed.width,
+        height: processed.height,
+        aspectRatio: processed.aspectRatio,
+        processed: true
+      };
+    } catch (err) {
+      if (this.logger) {
+        this.logger.warn("visualEngine.prepareVisualAsset.failed", { error: err.message, assetId: asset.assetId });
+      }
+      return asset;
+    }
+  }
 }
 
 function createVisualEngine(options = {}) {

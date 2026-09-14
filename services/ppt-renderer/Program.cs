@@ -113,24 +113,14 @@ app.MapPost("/render", async (RenderRequest request) =>
         return Results.BadRequest(new { error = "PptxPath does not exist" });
     }
 
-    try
+    // Honest reporting: Aspose library is not licensed or available for rasterization in this container
+    return Results.Ok(new
     {
-        // Renders slide preview metadata
-        var images = new List<RenderedImage>();
-        var slideIndexes = request.SlideIndexes ?? new int[] { 0 };
-
-        foreach (var idx in slideIndexes)
-        {
-            var previewPath = Path.Combine(Path.GetDirectoryName(request.PptxPath) ?? ".", $"slide_{idx + 1}_preview.png");
-            images.Add(new RenderedImage(idx, previewPath));
-        }
-
-        return Results.Ok(new RenderResponse(images.ToArray()));
-    }
-    catch (Exception ex)
-    {
-        return Results.Problem(detail: ex.Message, title: "Render failed");
-    }
+        available = false,
+        reason = "ASPOSE_NOT_AVAILABLE",
+        message = "Real slide rasterization requires licensed Aspose.Slides or LibreOffice environment.",
+        images = Array.Empty<RenderedImage>()
+    });
 });
 
 app.Run("http://127.0.0.1:5218");

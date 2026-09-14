@@ -80,7 +80,8 @@ const SlideModelSchema = z.object({
   elements: z.array(PptElementSchema),
   animationPlan: z.array(z.record(z.any())).default([]),
   transition: TransitionSchema.default({ type: "fade", durationMs: 500 }),
-  notes: z.string().default("")
+  notes: z.string().default(""),
+  layoutProvider: z.enum(["yoga", "legacy"]).optional()
 });
 
 const PowerPointModelSchema = z.object({

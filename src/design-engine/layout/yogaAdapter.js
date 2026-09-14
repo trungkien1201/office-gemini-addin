@@ -350,17 +350,21 @@ class FlexNode {
   }
 
   calculateLayout(availableWidth = SLIDE_METRICS.width, availableHeight = SLIDE_METRICS.height, offsetX = 0, offsetY = 0, provider = null) {
-    const useRealYoga = process.env.USE_REAL_YOGA === "true";
     let activeProvider = provider;
     if (!activeProvider) {
-      activeProvider = (useRealYoga && isYogaAvailable()) ? defaultYogaProvider : defaultLegacyProvider;
+      const yogaDisabled = process.env.USE_REAL_YOGA === "false";
+      activeProvider = (!yogaDisabled && isYogaAvailable()) ? defaultYogaProvider : defaultLegacyProvider;
     }
 
     try {
-      return activeProvider.calculate(this, availableWidth, availableHeight, offsetX, offsetY);
+      const res = activeProvider.calculate(this, availableWidth, availableHeight, offsetX, offsetY);
+      this.layoutProvider = activeProvider === defaultYogaProvider ? "yoga" : "legacy";
+      return res;
     } catch (err) {
       // Fallback to legacy if Yoga fails
-      return defaultLegacyProvider.calculate(this, availableWidth, availableHeight, offsetX, offsetY);
+      const res = defaultLegacyProvider.calculate(this, availableWidth, availableHeight, offsetX, offsetY);
+      this.layoutProvider = "legacy";
+      return res;
     }
   }
 

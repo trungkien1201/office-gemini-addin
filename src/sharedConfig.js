@@ -22,7 +22,7 @@ function getSharedConfigPath() {
 
 const DEFAULT_SHARED_CONFIG = {
   provider: "9router",
-  apiKey: "sk-6257a38abd58ec5a-f4h71m-6d7b5a26",
+  apiKey: process.env.NINE_ROUTER_API_KEY || "",
   googleModel: "gemini-2.5-flash",
   routerModel: "ag/gemini-3.8-flash-high",
   temperature: 0.1,

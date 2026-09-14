@@ -1,7 +1,8 @@
 "use strict";
 
 const { BaseComponent } = require("./baseComponent");
-const { getHeaderBodyZones, splitColumns } = require("../layout/safeArea");
+const { getHeaderBodyZones } = require("../layout/safeArea");
+const { createFlexNode } = require("../layout/yogaAdapter");
 const { fitText } = require("../typography/textFit");
 const { cleanHex } = require("../utils/color");
 
@@ -31,7 +32,28 @@ class ImageRightComponent extends BaseComponent {
 
     const titleText = props.title || "Bài học";
     const visual = (props.visuals && props.visuals[0]) || {};
-    const [leftCol, rightCol] = splitColumns(body, 2, 0.35);
+    const variant = props.variant || "equal_split";
+    const colGap = 0.35;
+    const isContentWide = variant === "content_wide";
+    const leftWidth = Number(((body.width - colGap) * (isContentWide ? 0.6 : 0.5)).toFixed(3));
+    const rightWidth = Number(((body.width - colGap) * (isContentWide ? 0.4 : 0.5)).toFixed(3));
+
+    const rowContainer = createFlexNode({
+      flexDirection: "row",
+      gap: colGap,
+      width: body.width,
+      height: body.height
+    });
+
+    const leftNode = createFlexNode({ width: leftWidth, height: body.height });
+    const rightNode = createFlexNode({ width: rightWidth, height: body.height });
+
+    rowContainer.appendChild(leftNode);
+    rowContainer.appendChild(rightNode);
+    rowContainer.calculateLayout(body.width, body.height, body.x, body.y);
+
+    const leftCol = leftNode.computedLayout;
+    const rightCol = rightNode.computedLayout;
 
     const elements = [];
 

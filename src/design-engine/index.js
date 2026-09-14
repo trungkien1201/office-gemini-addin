@@ -11,6 +11,7 @@ const slideDesignSchema = require("./schema/slideDesignSchema");
 const themeSchema = require("./schema/themeSchema");
 const visualSchema = require("./schema/visualSchema");
 const powerpointModelSchema = require("./schema/powerpointModelSchema");
+const componentContentSchemas = require("./schema/componentContentSchemas");
 
 const { themeRegistry, ThemeRegistry } = require("./theme/themeRegistry");
 const { themeEngine, ThemeEngine } = require("./theme/themeEngine");
@@ -156,6 +157,8 @@ module.exports = {
   buildRepairPrompt: designPrompt.buildRepairPrompt,
   extractJsonBlock: designResponseParser.extractJsonBlock,
   sanitizeAndValidateDeckIntent: designResponseParser.sanitizeAndValidateDeckIntent,
+  resolveAndValidateSlideIntent: componentContentSchemas.resolveAndValidateSlideIntent,
+  paginateComponentContent: componentContentSchemas.paginateComponentContent,
 
   // Animation & Morph
   getStableId,

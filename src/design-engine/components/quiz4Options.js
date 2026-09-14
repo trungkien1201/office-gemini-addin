@@ -2,6 +2,7 @@
 
 const { BaseComponent } = require("./baseComponent");
 const { getHeaderBodyZones } = require("../layout/safeArea");
+const { createFlexNode } = require("../layout/yogaAdapter");
 const { fitText } = require("../typography/textFit");
 const { cleanHex } = require("../utils/color");
 
@@ -9,7 +10,7 @@ const { cleanHex } = require("../utils/color");
  * QUIZ_4_OPTIONS Component
  * Pedagogical multiple-choice interactive slide:
  * - Prominent Question Card on top
- * - 2x2 Grid of Option Cards (A, B, C, D) below
+ * - 2x2 Grid or Vertical List of Option Cards (A, B, C, D) below
  * - Supports QUIZ_REVEAL animation
  */
 const { Quiz4OptionsContentSchema, normalizeQuiz4OptionsContent } = require("../schema/componentContentSchemas");
@@ -48,6 +49,7 @@ class Quiz4OptionsComponent extends BaseComponent {
     const answers = norm.answers;
     const options = answers.map(a => a.text);
     const correctIndex = answers.findIndex(a => a.correct);
+    const variant = props.variant || "grid_2x2";
 
     const elements = [];
 
@@ -119,24 +121,67 @@ class Quiz4OptionsComponent extends BaseComponent {
       content: questionText
     });
 
-    // 2x2 Grid for Options A, B, C, D
-    const gridGap = 0.25;
-    const gridY = Number((body.y + qHeight + 0.2).toFixed(3));
-    const gridH = Number((body.y + body.height - gridY).toFixed(3));
-
-    const colW = Number(((body.width - gridGap) / 2).toFixed(3));
-    const rowH = Number(((gridH - gridGap) / 2).toFixed(3));
-
     const labels = ["A", "B", "C", "D"];
+    const optBoxes = [];
+
+    if (variant === "vertical_list") {
+      const vGap = 0.12;
+      const listH = Number((body.y + body.height - (body.y + qHeight + 0.18)).toFixed(3));
+      const listY = Number((body.y + qHeight + 0.18).toFixed(3));
+      const itemH = Number(((listH - 3 * vGap) / 4).toFixed(3));
+
+      const vContainer = createFlexNode({
+        flexDirection: "column",
+        gap: vGap,
+        width: body.width,
+        height: listH
+      });
+
+      const optNodes = [0, 1, 2, 3].map(() => {
+        const node = createFlexNode({ width: body.width, height: itemH });
+        vContainer.appendChild(node);
+        return node;
+      });
+
+      vContainer.calculateLayout(body.width, listH, body.x, listY);
+      optBoxes.push(...optNodes.map(n => n.computedLayout));
+    } else {
+      // 2x2 Grid via FlexNode
+      const gridGap = 0.25;
+      const gridY = Number((body.y + qHeight + 0.2).toFixed(3));
+      const gridH = Number((body.y + body.height - gridY).toFixed(3));
+      const colW = Number(((body.width - gridGap) / 2).toFixed(3));
+      const rowH = Number(((gridH - gridGap) / 2).toFixed(3));
+
+      const gridContainer = createFlexNode({
+        flexDirection: "column",
+        gap: gridGap,
+        width: body.width,
+        height: gridH
+      });
+
+      const row1 = createFlexNode({ flexDirection: "row", gap: gridGap, width: body.width, height: rowH });
+      const row2 = createFlexNode({ flexDirection: "row", gap: gridGap, width: body.width, height: rowH });
+
+      const n0 = createFlexNode({ width: colW, height: rowH });
+      const n1 = createFlexNode({ width: colW, height: rowH });
+      const n2 = createFlexNode({ width: colW, height: rowH });
+      const n3 = createFlexNode({ width: colW, height: rowH });
+
+      row1.appendChild(n0);
+      row1.appendChild(n1);
+      row2.appendChild(n2);
+      row2.appendChild(n3);
+
+      gridContainer.appendChild(row1);
+      gridContainer.appendChild(row2);
+      gridContainer.calculateLayout(body.width, gridH, body.x, gridY);
+
+      optBoxes.push(n0.computedLayout, n1.computedLayout, n2.computedLayout, n3.computedLayout);
+    }
 
     for (let i = 0; i < 4; i++) {
-      const colIdx = i % 2;
-      const rowIdx = Math.floor(i / 2);
-
-      const optX = Number((body.x + colIdx * (colW + gridGap)).toFixed(3));
-      const optY = Number((gridY + rowIdx * (rowH + gridGap)).toFixed(3));
-      const optBox = { x: optX, y: optY, width: colW, height: rowH };
-
+      const optBox = optBoxes[i];
       const isCorrect = i === correctIndex;
       const optText = String(options[i] || `Lựa chọn ${labels[i]}`);
 
@@ -161,10 +206,10 @@ class Quiz4OptionsComponent extends BaseComponent {
         id: `quiz-opt-${i}-badge`,
         type: "text",
         box: {
-          x: Number((optX + 0.15).toFixed(3)),
-          y: Number((optY + 0.1).toFixed(3)),
+          x: Number((optBox.x + 0.15).toFixed(3)),
+          y: Number((optBox.y + 0.1).toFixed(3)),
           width: badgeW,
-          height: Number((rowH - 0.2).toFixed(3))
+          height: Number((optBox.height - 0.2).toFixed(3))
         },
         style: {
           fontFace: theme.typography.headingFont,
@@ -183,10 +228,10 @@ class Quiz4OptionsComponent extends BaseComponent {
         id: `quiz-opt-${i}-text`,
         type: "text",
         box: {
-          x: Number((optX + badgeW + 0.2).toFixed(3)),
-          y: Number((optY + 0.1).toFixed(3)),
-          width: Number((colW - badgeW - 0.35).toFixed(3)),
-          height: Number((rowH - 0.2).toFixed(3))
+          x: Number((optBox.x + badgeW + 0.2).toFixed(3)),
+          y: Number((optBox.y + 0.1).toFixed(3)),
+          width: Number((optBox.width - badgeW - 0.35).toFixed(3)),
+          height: Number((optBox.height - 0.2).toFixed(3))
         },
         style: {
           fontFace: theme.typography.bodyFont,

@@ -2,7 +2,7 @@
 
 const { SLIDE_METRICS, clampToSlide, isInsideSlide } = require("./slideMetrics");
 const { getSlideSafeArea, getHeaderBodyZones } = require("./safeArea");
-const { createFlexNode } = require("./yogaAdapter");
+const { createFlexNode, isYogaAvailable } = require("./yogaAdapter");
 
 class LayoutEngine {
   constructor(metrics = SLIDE_METRICS) {
@@ -59,10 +59,15 @@ class LayoutEngine {
       };
     });
 
+    const activeProvider = layoutResult.layoutProvider || (
+      isYogaAvailable() && process.env.USE_REAL_YOGA !== "false" ? "yoga" : "legacy"
+    );
+
     return {
       elements: clampedElements,
       animationPlan: layoutResult.animationPlan || [],
-      notes: layoutResult.notes || props.speakerNotes || ""
+      notes: layoutResult.notes || props.speakerNotes || "",
+      layoutProvider: activeProvider
     };
   }
 }

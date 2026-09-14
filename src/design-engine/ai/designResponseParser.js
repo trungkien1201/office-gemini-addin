@@ -35,21 +35,17 @@ function sanitizeAndValidateDeckIntent(rawObj, fallbackProject = {}) {
 
   const rawSlides = Array.isArray(rawObj.slides) ? rawObj.slides : [];
 
+  const { resolveAndValidateSlideIntent } = require("../schema/componentContentSchemas");
+  const previousComponents = [];
+  const previousVariants = [];
+
   const slides = rawSlides.map((s, idx) => {
     const slideNumber = s.slideNumber || (idx + 1);
     const slideId = s.slideId || `slide-${slideNumber}`;
     const purpose = s.purpose || "general";
     const title = s.title || `Slide ${slideNumber}`;
 
-    // Normalize component preference
-    let compId = (s.designIntent && s.designIntent.component) || "HERO_KEYWORD";
-    if (!componentRegistry.has(compId)) {
-      // Use hybrid selection to find valid component
-      const resolved = componentRegistry.selectComponent({ purpose, grade, suggestedComponent: compId });
-      compId = resolved.id;
-    }
-
-    return {
+    const rawIntent = {
       slideId,
       slideNumber,
       purpose,
@@ -58,13 +54,26 @@ function sanitizeAndValidateDeckIntent(rawObj, fallbackProject = {}) {
       content: s.content || {},
       visualIntent: s.visualIntent || { type: "illustration", subject: title },
       designIntent: {
-        component: compId,
-        variant: (s.designIntent && s.designIntent.variant) || "default"
+        component: (s.designIntent && s.designIntent.component) || undefined,
+        variant: (s.designIntent && s.designIntent.variant) || undefined
       },
       emphasis: Array.isArray(s.emphasis) ? s.emphasis : [],
       animationIntent: s.animationIntent || "NONE",
       speakerNotes: s.speakerNotes || ""
     };
+
+    const validated = resolveAndValidateSlideIntent(rawIntent, {
+      grade,
+      subject,
+      purpose,
+      previousComponents: [...previousComponents],
+      previousVariants: [...previousVariants]
+    });
+
+    previousComponents.push(validated.resolvedComponentId);
+    previousVariants.push(validated.resolvedVariant);
+
+    return validated.slideIntent;
   });
 
   return DeckIntentSchema.parse({

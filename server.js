@@ -46,7 +46,7 @@ function createConfig(environment, fetchImpl) {
     googleModels: new Set(["gemini-2.5-flash", "gemini-2.0-flash"]),
     routerModel: env.NINE_ROUTER_MODEL || shared.routerModel || "ag/gemini-3.7-flash-high",
     routerBaseUrl: (env.NINE_ROUTER_BASE_URL || "http://127.0.0.1:20128/v1").replace(/\/+$/, ""),
-    routerApiKey: env.NINE_ROUTER_API_KEY || (shared.provider === "9router" ? shared.apiKey : "") || "sk-6257a38abd58ec5a-f4h71m-6d7b5a26",
+    routerApiKey: env.NINE_ROUTER_API_KEY || (shared.provider === "9router" ? shared.apiKey : "") || "",
     requestTimeoutMs: 240000
   });
 }

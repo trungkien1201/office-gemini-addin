@@ -66,7 +66,7 @@ class Process3StepComponent extends BaseComponent {
 
     for (let i = 0; i < 3; i++) {
       const col = columns[i];
-      const sData = steps[i];
+      const sData = (steps && steps[i]) || {};
       const sNum = i + 1;
       const sTitle = sData.title || `Bước ${sNum}`;
       const sDesc = sData.desc || sData.text || "";

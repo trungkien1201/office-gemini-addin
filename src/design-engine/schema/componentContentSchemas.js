@@ -35,13 +35,14 @@ function normalizeVocabularyContent(raw) {
     if (raw.rawText) {
       const lines = String(raw.rawText).split("\n").map(l => l.trim()).filter(Boolean);
       items = lines.map(l => ({ word: l, meaning: "", example: "", visualQuery: l }));
-    }
-  }
-
-  if (items.length < 2) {
-    items.push({ word: "Từ vựng 1", meaning: "Nghĩa của từ vựng 1", example: "Ví dụ minh họa 1", visualQuery: "Từ vựng 1" });
-    if (items.length < 2) {
-      items.push({ word: "Từ vựng 2", meaning: "Nghĩa của từ vựng 2", example: "Ví dụ minh họa 2", visualQuery: "Từ vựng 2" });
+    } else if (raw.word || raw.term || raw.keyword) {
+      const word = String(raw.word || raw.term || raw.keyword).trim();
+      items.push({
+        word,
+        meaning: String(raw.meaning || raw.definition || "").trim(),
+        example: String(raw.example || "").trim(),
+        visualQuery: word
+      });
     }
   }
 
@@ -94,9 +95,12 @@ function normalizeProcess3StepContent(raw) {
     });
   }
 
-  while (steps.length < 3) {
-    const num = steps.length + 1;
-    steps.push({ title: `Bước ${num}`, description: `Mô tả các thao tác bước ${num}.`, visualQuery: `Bước ${num}` });
+  if (steps.length === 0 && (raw.title || raw.name)) {
+    steps.push({
+      title: String(raw.title || raw.name).trim(),
+      description: String(raw.description || raw.desc || "").trim(),
+      visualQuery: String(raw.title || raw.name).trim()
+    });
   }
 
   return { steps: steps.slice(0, 3) };
@@ -474,6 +478,158 @@ function normalizeHomeworkContent(raw) {
   return { tasks: tasks.slice(0, 4) };
 }
 
+/**
+ * Paginates component content into multiple slide-sized chunks when content exceeds
+ * visual limits, preventing silent truncation or dropping of curriculum data.
+ */
+function paginateComponentContent(componentId, content = {}, context = {}) {
+  const comp = String(componentId || "").toUpperCase();
+  const grade = (context && context.grade) || 1;
+  const maxItems = (grade <= 2) ? 3 : 4;
+
+  if (comp === "VOCABULARY") {
+    const items = Array.isArray(content.items) ? content.items : (Array.isArray(content.words) ? content.words : []);
+    if (items.length > maxItems) {
+      const pages = [];
+      for (let i = 0; i < items.length; i += maxItems) {
+        pages.push({
+          items: items.slice(i, i + maxItems),
+          pageIndex: Math.floor(i / maxItems) + 1,
+          totalPages: Math.ceil(items.length / maxItems)
+        });
+      }
+      return pages;
+    }
+  }
+
+  if (comp === "SUMMARY") {
+    const takeaways = Array.isArray(content.takeaways) ? content.takeaways : (Array.isArray(content.points) ? content.points : []);
+    if (takeaways.length > 5) {
+      const pages = [];
+      for (let i = 0; i < takeaways.length; i += 4) {
+        pages.push({
+          takeaways: takeaways.slice(i, i + 4),
+          pageIndex: Math.floor(i / 4) + 1,
+          totalPages: Math.ceil(takeaways.length / 4)
+        });
+      }
+      return pages;
+    }
+  }
+
+  return [content];
+}
+
+/**
+ * Validates, normalizes, and resolves component & variant for a SlideIntent.
+ * Returns { resolvedComponentId, resolvedVariant, normalizedContent, validationStatus, validationErrors, wasRepaired, slideIntent }
+ */
+function resolveAndValidateSlideIntent(slideIntent, context = {}) {
+  if (!slideIntent || typeof slideIntent !== "object") {
+    throw new Error("Invalid slideIntent passed to resolveAndValidateSlideIntent");
+  }
+
+  const { componentRegistry } = require("../components/registry");
+  const { selectComponentVariant } = require("../layout/variantSelector");
+
+  const grade = context.grade || (slideIntent.audience && slideIntent.audience.grade) || 1;
+  const subject = context.subject || (slideIntent.audience && slideIntent.audience.subject) || "Bài học";
+  const purpose = slideIntent.purpose || "general";
+  const suggestedComp = slideIntent.designIntent && slideIntent.designIntent.component;
+
+  // 1. Resolve Component
+  let comp = null;
+  if (suggestedComp && componentRegistry.has(suggestedComp)) {
+    comp = componentRegistry.get(suggestedComp);
+  } else {
+    comp = componentRegistry.selectComponent({
+      purpose,
+      grade,
+      suggestedComponent: suggestedComp
+    });
+  }
+  const resolvedComponentId = comp.id;
+
+  // 2. Normalize Content
+  const rawContent = slideIntent.content || {};
+  let normalizedContent = typeof comp.normalizeContent === "function"
+    ? comp.normalizeContent(rawContent)
+    : rawContent;
+
+  // 3. Zod Validation & Non-destructive repair
+  let validationStatus = "VALID";
+  let validationErrors = [];
+  let wasRepaired = false;
+
+  if (comp.contentSchema) {
+    const parseResult = comp.contentSchema.safeParse(normalizedContent);
+    if (!parseResult.success) {
+      validationErrors = parseResult.error.issues.map(i => `${i.path.join(".")}: ${i.message}`);
+      if (typeof comp.repairContent === "function") {
+        try {
+          const repaired = comp.repairContent(normalizedContent, parseResult.error);
+          const retest = comp.contentSchema.safeParse(repaired);
+          if (retest.success) {
+            normalizedContent = retest.data;
+            validationStatus = "REPAIRED";
+            wasRepaired = true;
+          } else {
+            validationStatus = "INVALID";
+          }
+        } catch (_) {
+          validationStatus = "INVALID";
+        }
+      } else {
+        validationStatus = "INVALID";
+      }
+    } else {
+      normalizedContent = parseResult.data;
+    }
+  }
+
+  // 4. Resolve Variant
+  const suggestedVariant = slideIntent.designIntent && slideIntent.designIntent.variant;
+  const validVariants = comp.variants || [];
+  let resolvedVariant = "default";
+
+  if (suggestedVariant && validVariants.includes(suggestedVariant)) {
+    resolvedVariant = suggestedVariant;
+  } else {
+    resolvedVariant = selectComponentVariant({
+      componentId: resolvedComponentId,
+      content: normalizedContent,
+      visuals: slideIntent.visuals || [],
+      grade,
+      previousVariants: context.previousVariants || [],
+      previousComponents: context.previousComponents || []
+    });
+  }
+
+  const updatedSlideIntent = {
+    ...slideIntent,
+    content: normalizedContent,
+    designIntent: {
+      component: resolvedComponentId,
+      variant: resolvedVariant
+    },
+    validation: {
+      status: validationStatus,
+      errors: validationErrors,
+      wasRepaired
+    }
+  };
+
+  return {
+    resolvedComponentId,
+    resolvedVariant,
+    normalizedContent,
+    validationStatus,
+    validationErrors,
+    wasRepaired,
+    slideIntent: updatedSlideIntent
+  };
+}
+
 module.exports = {
   VocabularyContentSchema,
   normalizeVocabularyContent,
@@ -502,5 +658,7 @@ module.exports = {
   SummaryContentSchema,
   normalizeSummaryContent,
   HomeworkContentSchema,
-  normalizeHomeworkContent
+  normalizeHomeworkContent,
+  paginateComponentContent,
+  resolveAndValidateSlideIntent
 };

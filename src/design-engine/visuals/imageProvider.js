@@ -37,12 +37,13 @@ class TextbookAssetProvider extends BaseImageProvider {
   /**
    * Search textbook pages by project, source, pageNumber or semantic keyword
    */
-  async findAssets({ projectId, sourceId, pageNumber, semanticQuery } = {}) {
+  async findAssets({ projectId, sourceId, pageNumber, semanticQuery, bbox = null, assetType = "page" } = {}) {
     if (!this.storage || !projectId) return [];
     const results = [];
 
     // 1. Explicit page number
     let targetPage = pageNumber ? Number(pageNumber) : null;
+    let targetBbox = bbox;
 
     // 2. Extract page number from query if present e.g. "Tranh SGK Trang 44: Cái nơ"
     if (!targetPage && semanticQuery) {
@@ -60,6 +61,9 @@ class TextbookAssetProvider extends BaseImageProvider {
           const ftsHits = this.db.searchPagesFts(projectId, cleanQuery);
           if (ftsHits && ftsHits.length > 0 && ftsHits[0].page_number) {
             targetPage = ftsHits[0].page_number;
+            if (ftsHits[0].bbox) {
+              targetBbox = ftsHits[0].bbox;
+            }
           }
         }
       } catch (_) {}
@@ -68,22 +72,59 @@ class TextbookAssetProvider extends BaseImageProvider {
     if (targetPage) {
       const pageFile = this.storage.getPageImagePath(projectId, targetPage);
       if (fs.existsSync(pageFile)) {
+        let finalPath = pageFile;
+        let finalType = assetType || "page";
+        let extractionMethod = "full_page";
+
+        // If bbox is provided, perform region crop
+        if (targetBbox && targetBbox.width > 0 && targetBbox.height > 0) {
+          try {
+            const sharp = require("sharp");
+            const cropFilename = `crop_p${targetPage}_${Math.round(targetBbox.x)}_${Math.round(targetBbox.y)}_${Math.round(targetBbox.width)}_${Math.round(targetBbox.height)}.png`;
+            const cropPath = typeof this.storage.getImagePath === "function"
+              ? this.storage.getImagePath(projectId, cropFilename)
+              : path.join(path.dirname(pageFile), cropFilename);
+
+            if (!fs.existsSync(cropPath)) {
+              await sharp(pageFile)
+                .extract({
+                  left: Math.max(0, Math.round(targetBbox.x)),
+                  top: Math.max(0, Math.round(targetBbox.y)),
+                  width: Math.round(targetBbox.width),
+                  height: Math.round(targetBbox.height)
+                })
+                .toFile(cropPath);
+            }
+            finalPath = cropPath;
+            finalType = "crop";
+            extractionMethod = "bbox_crop";
+          } catch (_) {
+            finalPath = pageFile;
+            finalType = "page";
+            extractionMethod = "full_page_fallback";
+          }
+        }
+
         results.push({
           id: `sgk-p${targetPage}-${Date.now()}`,
           assetId: `sgk-page-${targetPage}`,
           projectId,
           sourceId: sourceId || "sgk-main",
           pageNumber: targetPage,
-          type: "page",
-          path: pageFile,
-          width: 1280,
-          height: 720,
-          aspectRatio: 1.777,
+          type: finalType,
+          path: finalPath,
+          width: targetBbox ? targetBbox.width : 1280,
+          height: targetBbox ? targetBbox.height : 720,
+          aspectRatio: targetBbox ? Number((targetBbox.width / targetBbox.height).toFixed(3)) : 1.777,
           source: "textbook",
           semanticTags: semanticQuery ? [String(semanticQuery)] : [],
+          bbox: targetBbox || undefined,
+          extractionMethod,
           metadata: {
             pageNumber: targetPage,
-            description: `Sách giáo khoa Trang ${targetPage}`
+            description: `Sách giáo khoa Trang ${targetPage}`,
+            bbox: targetBbox || null,
+            extractionMethod
           }
         });
       }

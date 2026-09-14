@@ -108,7 +108,20 @@ class AsposeClient {
           body: JSON.stringify({ pptxPath, slideIndexes })
         });
         if (res.ok) {
-          return await res.json();
+          const data = await res.json();
+          if (data.available === false) {
+            return {
+              available: false,
+              reason: data.reason || "ASPOSE_NOT_AVAILABLE",
+              images: slideIndexes.map(idx => ({ slideIndex: idx, path: null, available: false }))
+            };
+          }
+          const realImages = (data.images || []).filter(img => img && img.path && fs.existsSync(img.path));
+          return {
+            available: realImages.length > 0,
+            reason: realImages.length === 0 ? "ASPOSE_NOT_AVAILABLE" : null,
+            images: realImages
+          };
         }
       } catch (err) {
         logger.warn("aspose.render.failed", { error: err.message });
@@ -116,9 +129,12 @@ class AsposeClient {
     }
 
     return {
+      available: false,
+      reason: "ASPOSE_NOT_AVAILABLE",
       images: slideIndexes.map(idx => ({
         slideIndex: idx,
-        path: `${pptxPath}.slide_${idx + 1}.png`
+        path: null,
+        available: false
       }))
     };
   }

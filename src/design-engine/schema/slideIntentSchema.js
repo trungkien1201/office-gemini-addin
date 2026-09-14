@@ -74,6 +74,11 @@ const SlideIntentSchema = z.object({
   emphasis: z.array(z.string()).default([]),
   animationIntent: AnimationIntentEnum.default("NONE"),
   speakerNotes: z.string().default(""),
+  validation: z.object({
+    status: z.enum(["VALID", "REPAIRED", "INVALID"]).default("VALID"),
+    errors: z.array(z.string()).default([]),
+    wasRepaired: z.boolean().default(false)
+  }).optional(),
   metadata: z.object({
     sourcePage: z.number().optional(),
     sourceReference: z.string().optional(),

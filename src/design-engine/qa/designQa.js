@@ -4,6 +4,7 @@ const { checkGeometry } = require("./geometryQa");
 const { checkTypography } = require("./typographyQa");
 const { checkContrast } = require("./contrastQa");
 const { checkDensity } = require("./densityQa");
+const { computeLayoutDiversityScore } = require("../layout/variantSelector");
 const { logger } = require("../utils/logger");
 
 class DesignQaEngine {
@@ -32,14 +33,42 @@ class DesignQaEngine {
     }
     const visualRatio = Number((visualArea / slideArea).toFixed(3));
 
-    // Evaluate visual ratio: for conceptual slides in Grade 1-2, visualRatio < 0.25 warrants warning
+    // Component-specific visual ratio targets
+    let detectedComp = "";
+    if (slideModel.elements?.some(e => e.id?.startsWith("hero-"))) detectedComp = "HERO_IMAGE";
+    else if (slideModel.elements?.some(e => e.id?.startsWith("img-left-"))) detectedComp = "IMAGE_LEFT";
+    else if (slideModel.elements?.some(e => e.id?.startsWith("img-right-"))) detectedComp = "IMAGE_RIGHT";
+    else if (slideModel.elements?.some(e => e.id?.startsWith("three-card-"))) detectedComp = "THREE_CARDS";
+    else if (slideModel.elements?.some(e => e.id?.startsWith("vocab-"))) detectedComp = "VOCABULARY";
+    else if (slideModel.elements?.some(e => e.id?.startsWith("quiz-"))) detectedComp = "QUIZ_4_OPTIONS";
+
+    const targetVisualRatios = {
+      HERO_IMAGE: { min: 0.35, max: 0.85 },
+      IMAGE_LEFT: { min: 0.25, max: 0.60 },
+      IMAGE_RIGHT: { min: 0.25, max: 0.60 },
+      THREE_CARDS: { min: 0.15, max: 0.50 },
+      VOCABULARY: { min: 0.15, max: 0.50 },
+      QUIZ_4_OPTIONS: { min: 0.10, max: 0.45 }
+    };
+
+    const target = targetVisualRatios[detectedComp];
     const isSpecialSlide = slideModel.elements?.some(e => e.id?.includes("reading") || e.id?.includes("homework"));
-    if (!isSpecialSlide && visualRatio < 0.20 && (grade <= 2)) {
-      issues.push({
-        type: "LOW_VISUAL_RATIO",
-        severity: "warning",
-        message: `Visual area ratio is low (${Math.round(visualRatio * 100)}%) for Grade ${grade} concept slide.`
-      });
+    if (!isSpecialSlide && target && visualRatio < target.min && (grade <= 2)) {
+      if (!issues.some(i => i.type === "LOW_VISUAL_RATIO")) {
+        issues.push({
+          type: "LOW_VISUAL_RATIO",
+          severity: "warning",
+          message: `Visual ratio (${Math.round(visualRatio * 100)}%) is below target (${Math.round(target.min * 100)}%) for ${detectedComp}.`
+        });
+      }
+    } else if (!isSpecialSlide && visualRatio < 0.20 && (grade <= 2)) {
+      if (!issues.some(i => i.type === "LOW_VISUAL_RATIO")) {
+        issues.push({
+          type: "LOW_VISUAL_RATIO",
+          severity: "warning",
+          message: `Visual area ratio is low (${Math.round(visualRatio * 100)}%) for Grade ${grade} concept slide.`
+        });
+      }
     }
 
     const criticalCount = issues.filter(i => i.severity === "critical").length;
@@ -105,6 +134,7 @@ class DesignQaEngine {
     }
 
     const avgScore = results.length > 0 ? Math.round(totalScore / results.length) : 100;
+    const diversityScore = computeLayoutDiversityScore(powerPointModel.slides || []);
 
     let deckStatus = "FAIL";
     if (avgScore >= 90 && deckPassed) deckStatus = "EXCELLENT";
@@ -116,6 +146,7 @@ class DesignQaEngine {
       passed: deckPassed,
       status: deckStatus,
       averageScore: avgScore,
+      layoutDiversityScore: diversityScore,
       slideResults: results
     };
   }

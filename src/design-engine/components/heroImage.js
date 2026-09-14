@@ -124,7 +124,182 @@ class HeroImageComponent extends BaseComponent {
       };
     }
 
-    // 2. Default & Centered / Contained / Full Bleed
+    // 2. Variant: full_bleed (edge-to-edge 10.0 x 5.625)
+    if (variant === "full_bleed") {
+      const fullBox = { x: 0, y: 0, width: 10.0, height: 5.625 };
+      if (visual.path || visual.imageUrl) {
+        elements.push({
+          id: "hero-img-element",
+          type: "image",
+          box: fullBox,
+          imagePath: visual.path,
+          imageUrl: visual.imageUrl,
+          animation: { effect: "fade", trigger: "onClick" }
+        });
+      } else {
+        elements.push({
+          id: "hero-img-placeholder",
+          type: "shape",
+          shapeType: "rect",
+          box: fullBox,
+          style: {
+            fillColor: cleanHex(theme.colors.surfaceElevated || "1E293B"),
+            strokeWidth: 0
+          }
+        });
+      }
+
+      // Overlay container scrim for readability
+      const scrimBox = { x: 0.6, y: 3.2, width: 8.8, height: 2.0 };
+      elements.push({
+        id: "hero-scrim",
+        type: "shape",
+        shapeType: "roundRect",
+        box: scrimBox,
+        style: {
+          fillColor: "000000",
+          fillOpacity: 0.7,
+          strokeWidth: 0,
+          radius: 0.16
+        }
+      });
+
+      elements.push({
+        id: "hero-img-title",
+        stableId: "!!hero-title",
+        type: "text",
+        box: { x: 0.9, y: 3.35, width: 8.2, height: 0.7 },
+        style: {
+          fontFace: theme.typography.headingFont,
+          fontSize: 30,
+          bold: true,
+          fontColor: "FFFFFF",
+          align: "left",
+          valign: "middle"
+        },
+        content: titleText
+      });
+
+      if (captionText) {
+        elements.push({
+          id: "hero-img-caption",
+          type: "text",
+          box: { x: 0.9, y: 4.15, width: 8.2, height: 0.8 },
+          style: {
+            fontFace: theme.typography.bodyFont,
+            fontSize: 20,
+            bold: false,
+            fontColor: "E2E8F0",
+            align: "left",
+            valign: "top"
+          },
+          content: captionText
+        });
+      }
+
+      return {
+        elements: this.postProcessElements(elements),
+        animationPlan: [{ targetId: "hero-img-element", effect: "fade" }]
+      };
+    }
+
+    // 3. Variant: floating_card (elevated centered card container)
+    if (variant === "floating_card") {
+      const cardBox = { x: 0.8, y: 0.4, width: 8.4, height: 4.825 };
+      elements.push({
+        id: "hero-floating-card-bg",
+        type: "shape",
+        shapeType: "roundRect",
+        box: cardBox,
+        style: {
+          fillColor: cleanHex(theme.colors.surfaceElevated || theme.colors.surface),
+          strokeColor: cleanHex(theme.colors.primary),
+          strokeWidth: 2,
+          radius: 0.2
+        }
+      });
+
+      // Title inside floating card
+      elements.push({
+        id: "hero-img-title",
+        stableId: "!!hero-title",
+        type: "text",
+        box: { x: 1.1, y: 0.6, width: 7.8, height: 0.65 },
+        style: {
+          fontFace: theme.typography.headingFont,
+          fontSize: 28,
+          bold: true,
+          fontColor: cleanHex(theme.colors.textPrimary),
+          align: "center",
+          valign: "middle"
+        },
+        content: titleText
+      });
+
+      const imgH = captionText ? 2.6 : 3.2;
+      const imgBox = { x: 1.2, y: 1.35, width: 7.6, height: imgH };
+      if (visual.path || visual.imageUrl) {
+        elements.push({
+          id: "hero-img-element",
+          type: "image",
+          box: imgBox,
+          imagePath: visual.path,
+          imageUrl: visual.imageUrl,
+          animation: { effect: "fade", trigger: "onClick" }
+        });
+      } else {
+        elements.push({
+          id: "hero-img-placeholder",
+          type: "shape",
+          shapeType: "roundRect",
+          box: imgBox,
+          style: {
+            fillColor: cleanHex(theme.colors.surface),
+            strokeColor: cleanHex(theme.colors.secondary),
+            strokeWidth: 1.5,
+            radius: 0.16
+          }
+        });
+        elements.push({
+          id: "hero-img-label",
+          type: "text",
+          box: imgBox,
+          style: {
+            fontFace: theme.typography.headingFont,
+            fontSize: 22,
+            bold: true,
+            fontColor: cleanHex(theme.colors.primary),
+            align: "center",
+            valign: "middle"
+          },
+          content: `🖼️ [${visual.altText || visual.subject || "Hình minh họa"}]`
+        });
+      }
+
+      if (captionText) {
+        elements.push({
+          id: "hero-img-caption",
+          type: "text",
+          box: { x: 1.1, y: Number((1.35 + imgH + 0.15).toFixed(3)), width: 7.8, height: 0.65 },
+          style: {
+            fontFace: theme.typography.bodyFont,
+            fontSize: 18,
+            bold: false,
+            fontColor: cleanHex(theme.colors.textSecondary),
+            align: "center",
+            valign: "middle"
+          },
+          content: captionText
+        });
+      }
+
+      return {
+        elements: this.postProcessElements(elements),
+        animationPlan: [{ targetId: "hero-img-element", effect: "fade" }]
+      };
+    }
+
+    // 4. Default & Centered / Contained
     // Title
     elements.push({
       id: "hero-img-title",

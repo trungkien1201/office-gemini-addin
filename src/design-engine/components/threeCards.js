@@ -1,7 +1,8 @@
 "use strict";
 
 const { BaseComponent } = require("./baseComponent");
-const { getHeaderBodyZones, splitColumns } = require("../layout/safeArea");
+const { getHeaderBodyZones } = require("../layout/safeArea");
+const { createFlexNode } = require("../layout/yogaAdapter");
 const { fitText } = require("../typography/textFit");
 const { cleanHex } = require("../utils/color");
 
@@ -49,7 +50,33 @@ class ThreeCardsComponent extends BaseComponent {
       cards.push({ title: `Mục ${cards.length + 1}`, icon: "📌", text: "Nội dung bổ sung." });
     }
 
-    const columns = splitColumns(body, 3, 0.3);
+    const variant = props.variant || "equal_cards";
+    const isElevatedCenter = variant === "elevated_center";
+    const colGap = 0.3;
+    const colW = Number(((body.width - colGap * 2) / 3).toFixed(3));
+
+    const rowContainer = createFlexNode({
+      flexDirection: "row",
+      gap: colGap,
+      alignItems: "center",
+      width: body.width,
+      height: body.height
+    });
+
+    const cardNodes = [0, 1, 2].map(i => {
+      const isCenter = i === 1;
+      const cardH = (isElevatedCenter && isCenter) ? body.height : Number((body.height * (isElevatedCenter ? 0.92 : 1.0)).toFixed(3));
+      const node = createFlexNode({
+        width: colW,
+        height: cardH,
+        margin: { top: (isElevatedCenter && !isCenter) ? 0.18 : 0 }
+      });
+      rowContainer.appendChild(node);
+      return node;
+    });
+
+    rowContainer.calculateLayout(body.width, body.height, body.x, body.y);
+    const columns = cardNodes.map(cn => cn.computedLayout);
     const elements = [];
 
     // Header
@@ -75,6 +102,8 @@ class ThreeCardsComponent extends BaseComponent {
       const cTitle = card.title || `Thẻ ${i + 1}`;
       const cIcon = card.icon || "📌";
       const cText = card.text || "";
+      const isCenter = i === 1;
+      const isCenterElevated = isElevatedCenter && isCenter;
 
       // Background Card
       elements.push({
@@ -83,9 +112,9 @@ class ThreeCardsComponent extends BaseComponent {
         shapeType: "roundRect",
         box: col,
         style: {
-          fillColor: cleanHex(theme.colors.surface),
-          strokeColor: i === 0 ? cleanHex(theme.colors.primary) : (i === 1 ? cleanHex(theme.colors.secondary) : cleanHex(theme.colors.accent)),
-          strokeWidth: 1.5,
+          fillColor: cleanHex(isCenterElevated ? (theme.colors.surfaceElevated || theme.colors.surface) : theme.colors.surface),
+          strokeColor: isCenterElevated ? cleanHex(theme.colors.primary) : (i === 0 ? cleanHex(theme.colors.primary) : (i === 1 ? cleanHex(theme.colors.secondary) : cleanHex(theme.colors.accent))),
+          strokeWidth: isCenterElevated ? 2.5 : 1.5,
           radius: theme.radius.medium || 0.16
         },
         animation: { effect: "fade", trigger: "onClick" }

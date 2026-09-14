@@ -47,13 +47,48 @@ function autoFixSlide(slideModel, grade = 1, maxRounds = 2) {
         }
       }
 
-      // 4. Fix Too many lines / Text overflow
-      if (issue.type === "TOO_MANY_LINES" || issue.type === "TEXT_OVERFLOW") {
-        const el = currentSlide.elements.find(e => e.id === issue.elementId);
-        if (el && typeof el.content === "string") {
-          const lines = el.content.split("\n").filter(Boolean);
-          if (lines.length > 5) {
-            el.content = lines.slice(0, 5).join("\n") + "...";
+      // 4. Safe Non-destructive Text Overflow / Too Many Lines handling
+      if (issue.type === "TOO_MANY_LINES" || issue.type === "TEXT_OVERFLOW" || issue.type === "TOO_MANY_WORDS" || issue.type === "TOO_DENSE") {
+        const el = currentSlide.elements.find(e => e.id === issue.elementId) || currentSlide.elements.find(e => e.type === "text");
+        if (el && el.style) {
+          const profile = getTypographyProfile(grade);
+          const hardMin = profile.body?.hardMin || 18;
+
+          // Step 1: Zero out extra margins if present
+          if (el.style.margin && el.style.margin > 0) {
+            el.style.margin = 0;
+          }
+
+          // Step 2: Tighten line spacing
+          if (el.style.lineSpacing && el.style.lineSpacing > 1.0) {
+            el.style.lineSpacing = 1.0;
+          }
+
+          // Step 3: Step down font size towards pedagogical floor
+          if (el.style.fontSize && el.style.fontSize > hardMin) {
+            el.style.fontSize = Math.max(hardMin, el.style.fontSize - 2);
+          }
+
+          // Step 4: Expand container safely into available margins
+          if (el.box) {
+            const availableW = Math.min(9.5, el.box.width + 0.4);
+            const availableH = Math.min(5.2 - el.box.y, el.box.height + 0.3);
+            if (availableW > el.box.width) el.box.width = Number(availableW.toFixed(3));
+            if (availableH > el.box.height) el.box.height = Number(availableH.toFixed(3));
+            el.box = clampToSlide(el.box.x, el.box.y, el.box.width, el.box.height);
+          }
+
+          // Step 5: If decorative element exists, shrink it
+          const decorEl = currentSlide.elements.find(e => e.contentPriority === "decorative" || e.id?.includes("icon") || e.id?.includes("badge"));
+          if (decorEl && decorEl.box) {
+            decorEl.box.width = Number((decorEl.box.width * 0.85).toFixed(3));
+            decorEl.box.height = Number((decorEl.box.height * 0.85).toFixed(3));
+          }
+
+          // Step 6: If overflow persists after max rounds, recommend slide split rather than deleting educational text
+          if (round >= maxRounds) {
+            currentSlide.splitRecommended = true;
+            currentSlide.splitReason = "TEXT_OVERFLOW_SPLIT_RECOMMENDED";
           }
         }
       }

@@ -223,6 +223,98 @@ function buildAnimationNode(spid, effect, timeIdStart, trigger = "onClick") {
 }
 
 /**
+ * Dynamically parse shape nodes (<p:sp>, <p:pic>) from slide OpenXML
+ */
+function parseShapesFromXml(slideXml) {
+  const shapes = [];
+  const shapeRegex = /<(?:p:sp|p:pic)[\s\S]*?<\/(?:p:sp|p:pic)>/g;
+  let match;
+  while ((match = shapeRegex.exec(slideXml)) !== null) {
+    const block = match[0];
+    const idMatch = block.match(/<p:cNvPr[^>]*\sid="(\d+)"/);
+    const nameMatch = block.match(/<p:cNvPr[^>]*\sname="([^"]*)"/);
+    const offMatch = block.match(/<a:off[^>]*\sx="(\d+)"[^>]*\sy="(\d+)"/);
+    const extMatch = block.match(/<a:ext[^>]*\scx="(\d+)"[^>]*\scy="(\d+)"/);
+    const textMatches = block.match(/<a:t>([\s\S]*?)<\/a:t>/g) || [];
+    const text = textMatches.map(m => m.replace(/<a:t>|<\/a:t>/g, "")).join(" ");
+
+    if (idMatch) {
+      const id = idMatch[1];
+      const name = nameMatch ? nameMatch[1] : "";
+      const x = offMatch ? Number((Number(offMatch[1]) / 914400).toFixed(3)) : 0;
+      const y = offMatch ? Number((Number(offMatch[2]) / 914400).toFixed(3)) : 0;
+      const w = extMatch ? Number((Number(extMatch[1]) / 914400).toFixed(3)) : 0;
+      const h = extMatch ? Number((Number(extMatch[2]) / 914400).toFixed(3)) : 0;
+      shapes.push({ id, name, box: { x, y, width: w, height: h }, text, raw: block });
+    }
+  }
+  return shapes;
+}
+
+/**
+ * Robust dynamic mapping between slide elements and actual OpenXML shape IDs (spid)
+ */
+function mapElementsToShapes(elements, shapes) {
+  const matched = new Map();
+  const usedShapeIds = new Set();
+
+  // Pass 1: Match text elements by text content snippet
+  elements.forEach((el, idx) => {
+    if (el.type === "text" && el.content) {
+      const elTextSnippet = String(el.content).trim().slice(0, 20);
+      const cand = shapes.find(s => !usedShapeIds.has(s.id) && s.text && s.text.includes(elTextSnippet));
+      if (cand) {
+        matched.set(idx, cand.id);
+        usedShapeIds.add(cand.id);
+      }
+    }
+  });
+
+  // Pass 2: Match by geometric proximity
+  elements.forEach((el, idx) => {
+    if (matched.has(idx)) return;
+    const b = el.box;
+    if (!b) return;
+
+    let bestShape = null;
+    let minDistance = Infinity;
+
+    for (const s of shapes) {
+      if (usedShapeIds.has(s.id)) continue;
+      const dx = Math.abs(s.box.x - b.x);
+      const dy = Math.abs(s.box.y - b.y);
+      const dw = Math.abs(s.box.width - b.width);
+      const dh = Math.abs(s.box.height - b.height);
+      const dist = dx + dy + dw + dh;
+
+      if (dist < minDistance && dx < 0.25 && dy < 0.25) {
+        minDistance = dist;
+        bestShape = s;
+      }
+    }
+
+    if (bestShape) {
+      matched.set(idx, bestShape.id);
+      usedShapeIds.add(bestShape.id);
+    }
+  });
+
+  // Pass 3: Match remaining shapes sequentially
+  elements.forEach((el, idx) => {
+    if (matched.has(idx)) return;
+    const fallback = shapes.find(s => !usedShapeIds.has(s.id));
+    if (fallback) {
+      matched.set(idx, fallback.id);
+      usedShapeIds.add(fallback.id);
+    } else {
+      matched.set(idx, String(idx + 2));
+    }
+  });
+
+  return matched;
+}
+
+/**
  * Pure PowerPointModel -> PPTX Renderer (Section XVIII)
  */
 async function renderPowerPointModelToPptx(model, options = {}) {
@@ -307,7 +399,10 @@ async function renderPowerPointModelToPptx(model, options = {}) {
       currentSlideElements.push({
         elementId: el.id,
         stableId: el.stableId || null,
-        animation: el.animation || null
+        animation: el.animation || null,
+        type: el.type,
+        box: el.box || { x: 0.5, y: 0.5, width: 4, height: 2 },
+        content: typeof el.content === "string" ? el.content : ""
       });
     }
 
@@ -356,16 +451,27 @@ async function renderPowerPointModelToPptx(model, options = {}) {
       }
     }
 
-    // 2. Rename shape names to !!stableId for Morph matching across slides
+    // 2. Parse shapes from XML and map dynamically to model elements
+    const parsedShapes = parseShapesFromXml(xml);
+    const elementToSpidMap = mapElementsToShapes(meta.elements, parsedShapes);
+
+    // 3. Rename shape names to !!stableId for Morph matching across slides
     meta.elements.forEach((elMeta, elIdx) => {
-      const targetSpid = String(elIdx + 2);
+      const targetSpid = elementToSpidMap.get(elIdx) || String(elIdx + 2);
       if (elMeta.stableId) {
-        const shapeRegex = new RegExp(`(<p:cNvPr id="${targetSpid}" name=")[^"]*(")`);
-        xml = xml.replace(shapeRegex, `$1${elMeta.stableId}$2`);
+        const shapeRegex = new RegExp(`(<p:cNvPr[^>]*\\sid="${targetSpid}"[^>]*\\sname=")[^"]*(")`);
+        if (shapeRegex.test(xml)) {
+          xml = xml.replace(shapeRegex, `$1${elMeta.stableId}$2`);
+        } else {
+          const shapeRegex2 = new RegExp(`(<p:cNvPr[^>]*\\sname=")[^"]*("[^>]*\\sid="${targetSpid}")`);
+          if (shapeRegex2.test(xml)) {
+            xml = xml.replace(shapeRegex2, `$1${elMeta.stableId}$2`);
+          }
+        }
       }
     });
 
-    // 3. Timing & Animation
+    // 4. Timing & Animation
     const animElements = meta.elements.filter(e => e.animation);
     if (animElements.length > 0) {
       let timeId = 3;
@@ -374,7 +480,7 @@ async function renderPowerPointModelToPptx(model, options = {}) {
 
       animElements.forEach((elMeta, idx) => {
         const origIdx = meta.elements.indexOf(elMeta);
-        const targetSpid = String((origIdx >= 0 ? origIdx : idx) + 2);
+        const targetSpid = elementToSpidMap.get(origIdx) || String((origIdx >= 0 ? origIdx : idx) + 2);
 
         const { xml: effXml, nextTimeId } = buildAnimationNode(
           targetSpid,

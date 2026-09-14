@@ -87,9 +87,15 @@ class StoryboardService {
       const isPhonicsLesson = /bài\s*\d+.*[a-zđ]|\bâm\b|\bchữ\b/i.test(titleClean);
 
       if (isConcept && isPhonicsLesson) {
-        // Generate LETTER_DISCOVERY slide
+        // Generate LETTER_DISCOVERY slide dynamically from lesson plan content
         const soundMatch = titleClean.match(/([a-zđ]+)\s*[-–]\s*([a-zđ]+)/i) || titleClean.match(/âm\s*([a-zđ]+)/i);
-        const sound = soundMatch ? soundMatch[1] : "n";
+        const sound = soundMatch ? soundMatch[1] : (title.split(/\s+/).pop() || "a");
+
+        const actText = `${act.teacherActivity || ""} ${act.studentActivity || ""}`;
+        const wordsFromAct = actText.match(/[a-zà-ỹđ]+/gi) || [];
+        const candidateWord = wordsFromAct.find(w => w.toLowerCase().startsWith(sound.toLowerCase()) && w.length > sound.length) || (sound === "n" ? "nơ" : (sound === "nh" ? "nhà" : `${sound}a`));
+        const candidateExample = candidateWord.toLowerCase();
+        const extractedRhyme = candidateExample.slice(sound.length) || "a";
 
         slides.push({
           slideId: `slide-${slideNum}`,
@@ -99,12 +105,12 @@ class StoryboardService {
           title: `Làm quen với âm ${sound}`,
           content: {
             keyword: sound,
-            example: "nơ",
-            supportingText: `${sound} + ơ = nơ`
+            example: candidateExample,
+            supportingText: `Nhận diện âm và chữ ${sound}`
           },
           visualIntent: {
             type: "illustration",
-            subject: `Tranh SGK: Cái ${sound === "n" ? "nơ" : "nhà"}`,
+            subject: `Tranh SGK: ${candidateExample}`,
             sourcePriority: ["textbook", "asset_library", "generated"]
           },
           designIntent: { component: "LETTER_DISCOVERY", variant: "visual_left" },
@@ -122,13 +128,13 @@ class StoryboardService {
           title: "Ghép tiếng và đánh vần",
           content: {
             initial: sound,
-            rhyme: "ơ",
-            result: sound === "n" ? "nơ" : "nhà",
-            meaning: `Cài nơ đỏ rất xinh`
+            rhyme: extractedRhyme,
+            result: candidateExample,
+            meaning: `Tiếng ${candidateExample} trong bài học`
           },
           visualIntent: { type: "none" },
           designIntent: { component: "WORD_BUILD", variant: "horizontal_assembly" },
-          emphasis: [sound, sound === "n" ? "nơ" : "nhà"],
+          emphasis: [sound, candidateExample],
           animationIntent: "BUILD_WORD",
           speakerNotes: `Hướng dẫn học sinh ghép âm ${sound} với vần để tạo tiếng mới.`
         });

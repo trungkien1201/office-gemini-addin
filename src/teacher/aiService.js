@@ -384,7 +384,7 @@ class TeacherAiService {
   constructor(serverConfig) {
     this.serverConfig = serverConfig || {
       routerBaseUrl: process.env.NINE_ROUTER_BASE_URL || "http://127.0.0.1:20128/v1",
-      routerApiKey: process.env.NINE_ROUTER_API_KEY || "sk-6257a38abd58ec5a-f4h71m-6d7b5a26",
+      routerApiKey: process.env.NINE_ROUTER_API_KEY || "",
       routerModel: process.env.NINE_ROUTER_MODEL || "ag/gemini-3.8-flash-high",
       fetchImpl: global.fetch
     };
@@ -399,7 +399,7 @@ class TeacherAiService {
 
     const cfg = this.serverConfig || {
       routerBaseUrl: process.env.NINE_ROUTER_BASE_URL || "http://127.0.0.1:20128/v1",
-      routerApiKey: process.env.NINE_ROUTER_API_KEY || "sk-6257a38abd58ec5a-f4h71m-6d7b5a26",
+      routerApiKey: process.env.NINE_ROUTER_API_KEY || "",
       routerModel: process.env.NINE_ROUTER_MODEL || "ag/gemini-3.8-flash-high",
       fetchImpl: global.fetch
     };
@@ -415,11 +415,27 @@ class TeacherAiService {
                (ephemeralKeys.nineRouterApiKey && !ephemeralKeys.nineRouterApiKey.startsWith("sk-test-") ? ephemeralKeys.nineRouterApiKey : "") || 
                (cfg && cfg.routerApiKey && !cfg.routerApiKey.startsWith("sk-test-") ? cfg.routerApiKey : "") || 
                (shared.apiKey && !shared.apiKey.startsWith("sk-test-") ? shared.apiKey : "") ||
-               "sk-6257a38abd58ec5a-f4h71m-6d7b5a26";
+               (process.env.NINE_ROUTER_API_KEY || "");
     }
 
     if (!apiKey) {
       throw new Error(`Chưa thiết lập API key cho ${provider}. Vui lòng nhập API key trong mục Cài đặt.`);
+    }
+
+    const rawFiles = options.attachments || options.files;
+    let files = [];
+    if (Array.isArray(rawFiles)) {
+      files = rawFiles.map(f => {
+        if (!f) return null;
+        let base64 = f.base64 || f.data;
+        if (Buffer.isBuffer(base64)) {
+          base64 = base64.toString("base64");
+        } else if (typeof base64 === "string" && fs.existsSync(base64)) {
+          base64 = fs.readFileSync(base64).toString("base64");
+        }
+        const mime = f.mime || f.mimeType || "image/png";
+        return base64 ? { base64, mime } : null;
+      }).filter(Boolean);
     }
 
     const payload = {
@@ -428,7 +444,8 @@ class TeacherAiService {
       prompt,
       systemInstruction,
       temperature: options.temperature !== undefined ? options.temperature : (shared.temperature !== undefined ? shared.temperature : 0.2),
-      model: options.model || (provider === "google" ? (shared.googleModel || "gemini-2.5-flash") : (shared.routerModel || (cfg ? cfg.routerModel : "ag/gemini-3.8-flash-high")))
+      model: options.model || (provider === "google" ? (shared.googleModel || "gemini-2.5-flash") : (shared.routerModel || (cfg ? cfg.routerModel : "ag/gemini-3.8-flash-high"))),
+      files: files.length > 0 ? files : undefined
     };
 
     const { buildChatRequest } = require("../../server");
@@ -601,7 +618,12 @@ Chỉ trả về JSON thuần túy trong khối codeblock json. Không thêm vă
         const storyboardSvc = new StoryboardService(this);
         const deckIntent = await storyboardSvc.generateStoryboard(plan.content, project, options);
         const storage = getTeacherStorage();
-        const model = await buildPowerPointModel({ deckIntent, storage });
+        const model = await buildPowerPointModel({
+          deckIntent,
+          storage,
+          db,
+          aiService: this
+        });
         const { fixedModel } = autoFixDeck(model, project.grade || 1);
         const legacyDeck = powerPointModelToLegacySlideDeck(fixedModel, projectId);
         legacyDeck.v2Model = fixedModel;
@@ -614,7 +636,7 @@ Chỉ trả về JSON thuần túy trong khối codeblock json. Không thêm vă
         return validated;
       }
     } catch (v2Err) {
-      console.warn("[DesignEngineV2] aiService fallback to legacy generation:", v2Err.message);
+      console.warn("[DesignEngineV2] aiService fallback to legacy generation:", v2Err.stack || v2Err.message);
     }
 
     const targetSlides = project.target_slides || 12;
@@ -703,41 +725,170 @@ Chỉ trả về JSON thuần túy trong khối codeblock json.`;
     return validated;
   }
 
-  // AI Image generation helper
-  async generateIllustrationImage(projectId, prompt, options = {}) {
+  // Real AI Image Generation
+  async generateImage({
+    projectId = "default",
+    prompt = "Minh họa bài học",
+    aspectRatio = "16:9",
+    model,
+    grade = 1,
+    subject = "Tiếng Việt",
+    style = "educational illustration"
+  } = {}) {
     const storage = getTeacherStorage();
-    const filename = `ai_img_${Date.now()}.png`;
+    const cleanPrompt = String(prompt || "").trim();
+
+    let shared = {};
+    try {
+      const { readSharedConfig } = require("../sharedConfig");
+      shared = readSharedConfig();
+    } catch (_) {}
+
+    const cfg = this.serverConfig || {};
+    const provider = shared.provider || cfg.provider || "9router";
+    let apiKey = "";
+    if (provider === "google") {
+      apiKey = (shared.provider === "google" && shared.apiKey && !shared.apiKey.startsWith("sk-test-") ? shared.apiKey : "") ||
+               (cfg && cfg.googleApiKey);
+    } else {
+      apiKey = (shared.provider === "9router" && shared.apiKey && !shared.apiKey.startsWith("sk-test-") ? shared.apiKey : "") ||
+               (cfg && cfg.routerApiKey && !cfg.routerApiKey.startsWith("sk-test-") ? cfg.routerApiKey : "") ||
+               (process.env.NINE_ROUTER_API_KEY && !process.env.NINE_ROUTER_API_KEY.startsWith("sk-test-") ? process.env.NINE_ROUTER_API_KEY : "");
+    }
+
+    const targetModel = model || (provider === "google" ? "imagen-3.0-generate-002" : "flux-schnell");
+
+    // 1. If API key is available, attempt real image generation from provider
+    if (apiKey && (typeof cfg.fetchImpl === "function" || typeof global.fetch === "function")) {
+      const fetchImpl = cfg.fetchImpl || global.fetch;
+      try {
+        if (provider === "google") {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${targetModel}:predict`;
+          const response = await fetchImpl(url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": apiKey
+            },
+            body: JSON.stringify({
+              instances: [{ prompt: cleanPrompt }],
+              parameters: {
+                sampleCount: 1,
+                aspectRatio: aspectRatio === "1:1" ? "1:1" : (aspectRatio === "4:3" ? "4:3" : "16:9")
+              }
+            })
+          });
+          if (response.ok) {
+            const data = await response.json();
+            const b64 = data && data.predictions && data.predictions[0] && data.predictions[0].bytesBase64Encoded;
+            if (b64) {
+              const buffer = Buffer.from(b64, "base64");
+              const filename = `ai_img_${Date.now()}.png`;
+              const localPath = storage.getImagePath(projectId, filename);
+              fs.writeFileSync(localPath, buffer);
+              return {
+                realAi: true,
+                fallback: false,
+                buffer,
+                localPath,
+                filename,
+                mimeType: "image/png",
+                width: 1280,
+                height: 720,
+                model: targetModel,
+                provider: "google",
+                url: `/api/teacher/images/${projectId}/${filename}`
+              };
+            }
+          }
+        } else {
+          // 9router / OpenAI compatible /v1/images/generations
+          const url = `${cfg.routerBaseUrl || "http://127.0.0.1:20128/v1"}/images/generations`;
+          const response = await fetchImpl(url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": `Bearer ${apiKey}`
+            },
+            body: JSON.stringify({
+              model: targetModel,
+              prompt: cleanPrompt,
+              size: aspectRatio === "1:1" ? "1024x1024" : "1280x720",
+              response_format: "b64_json"
+            })
+          });
+          if (response.ok) {
+            const data = await response.json();
+            const b64 = data && data.data && data.data[0] && data.data[0].b64_json;
+            if (b64) {
+              const buffer = Buffer.from(b64, "base64");
+              const filename = `ai_img_${Date.now()}.png`;
+              const localPath = storage.getImagePath(projectId, filename);
+              fs.writeFileSync(localPath, buffer);
+              return {
+                realAi: true,
+                fallback: false,
+                buffer,
+                localPath,
+                filename,
+                mimeType: "image/png",
+                width: 1280,
+                height: 720,
+                model: targetModel,
+                provider: "9router",
+                url: `/api/teacher/images/${projectId}/${filename}`
+              };
+            }
+          }
+        }
+      } catch (_) {
+        // Fall through to fallback
+      }
+    }
+
+    // 2. Educational Vector SVG Fallback (strictly marked realAi: false, fallback: true)
+    const filename = `fallback_img_${Date.now()}.svg`;
     const targetPath = storage.getImagePath(projectId, filename);
-
-    // Create a 1280x720 SVG graphic representation based on prompt
-    const cleanPrompt = String(prompt).slice(0, 100).replace(/[<>&"]/g, "");
-    const svg = `
-      <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
-        <defs>
-          <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stop-color="#1E3A8A"/>
-            <stop offset="100%" stop-color="#3B82F6"/>
-          </linearGradient>
-        </defs>
-        <rect width="1280" height="720" fill="url(#g)"/>
-        <circle cx="640" cy="360" r="180" fill="rgba(255,255,255,0.15)"/>
-        <text x="640" y="340" font-family="Arial, sans-serif" font-size="36" fill="#FFFFFF" text-anchor="middle" font-weight="bold">
-          HÌNH MINH HỌA BÀI HỌC
-        </text>
-        <text x="640" y="400" font-family="Arial, sans-serif" font-size="22" fill="#E2E8F0" text-anchor="middle">
-          ${cleanPrompt}
-        </text>
-      </svg>
-    `;
-
+    const safePrompt = cleanPrompt.slice(0, 80).replace(/[<>&"]/g, "");
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+      <defs>
+        <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#1E3A8A"/>
+          <stop offset="100%" stop-color="#3B82F6"/>
+        </linearGradient>
+      </defs>
+      <rect width="1280" height="720" fill="url(#g)"/>
+      <circle cx="640" cy="360" r="160" fill="rgba(255,255,255,0.12)"/>
+      <text x="640" y="340" font-family="Segoe UI, Arial, sans-serif" font-size="32" fill="#FFFFFF" text-anchor="middle" font-weight="bold">
+        HÌNH MINH HỌA BÀI HỌC
+      </text>
+      <text x="640" y="390" font-family="Segoe UI, Arial, sans-serif" font-size="22" fill="#93C5FD" text-anchor="middle">
+        ${safePrompt}
+      </text>
+    </svg>`;
     fs.writeFileSync(targetPath, Buffer.from(svg));
+
     return {
-      filename,
+      realAi: false,
+      fallback: true,
       localPath: targetPath,
-      prompt,
-      model: options.model || "gemini-3.1-flash-image",
+      filename,
+      mimeType: "image/svg+xml",
+      width: 1280,
+      height: 720,
+      model: targetModel,
+      provider: "fallback_svg",
       url: `/api/teacher/images/${projectId}/${filename}`
     };
+  }
+
+  // AI Image generation helper
+  async generateIllustrationImage(projectId, prompt, options = {}) {
+    return this.generateImage({
+      projectId,
+      prompt,
+      ...options
+    });
   }
 }
 
