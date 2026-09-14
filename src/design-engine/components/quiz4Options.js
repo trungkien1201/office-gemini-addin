@@ -1,0 +1,218 @@
+"use strict";
+
+const { BaseComponent } = require("./baseComponent");
+const { getHeaderBodyZones } = require("../layout/safeArea");
+const { fitText } = require("../typography/textFit");
+const { cleanHex } = require("../utils/color");
+
+/**
+ * QUIZ_4_OPTIONS Component
+ * Pedagogical multiple-choice interactive slide:
+ * - Prominent Question Card on top
+ * - 2x2 Grid of Option Cards (A, B, C, D) below
+ * - Supports QUIZ_REVEAL animation
+ */
+const { Quiz4OptionsContentSchema, normalizeQuiz4OptionsContent } = require("../schema/componentContentSchemas");
+
+class Quiz4OptionsComponent extends BaseComponent {
+  constructor() {
+    super({
+      id: "QUIZ_4_OPTIONS",
+      name: "Câu hỏi trắc nghiệm (4 đáp án)",
+      description: "Thẻ câu hỏi nổi bật phía trên, 4 đáp án A-B-C-D xếp lưới 2x2 bên dưới.",
+      supportedPurposes: ["quiz", "practice", "general"],
+      supportedGrades: ["all"],
+      variants: ["card_answers", "large_choices", "game_show", "grid_2x2", "vertical_list"],
+      contentSchema: Quiz4OptionsContentSchema,
+      defaultContent: {
+        question: "Em hãy quan sát và chọn đáp án đúng nhất:",
+        answers: [
+          { id: "A", text: "Đáp án A", correct: true },
+          { id: "B", text: "Đáp án B", correct: false },
+          { id: "C", text: "Đáp án C", correct: false },
+          { id: "D", text: "Đáp án D", correct: false }
+        ]
+      },
+      normalizeContent: normalizeQuiz4OptionsContent
+    });
+  }
+
+  renderLayout(props, context) {
+    const { theme } = context;
+    const { header, body } = getHeaderBodyZones(0.7, 0.15);
+
+    const titleText = props.title || "Câu hỏi tương tác";
+    const norm = normalizeQuiz4OptionsContent(props.content);
+
+    const questionText = norm.question;
+    const answers = norm.answers;
+    const options = answers.map(a => a.text);
+    const correctIndex = answers.findIndex(a => a.correct);
+
+    const elements = [];
+
+    // Header: Quiz Title
+    elements.push({
+      id: "quiz-header",
+      stableId: "!!slide-title",
+      type: "text",
+      box: header,
+      style: {
+        fontFace: theme.typography.headingFont,
+        fontSize: 32,
+        bold: true,
+        fontColor: cleanHex(theme.colors.textPrimary),
+        align: "left",
+        valign: "middle"
+      },
+      content: `❓ ${titleText}`
+    });
+
+    // Question Box (occupies top 35% of body)
+    const qHeight = Number((body.height * 0.35).toFixed(3));
+    const qBox = {
+      x: body.x,
+      y: body.y,
+      width: body.width,
+      height: qHeight
+    };
+
+    elements.push({
+      id: "quiz-q-bg",
+      type: "shape",
+      shapeType: "roundRect",
+      box: qBox,
+      style: {
+        fillColor: cleanHex(theme.colors.surfaceElevated),
+        strokeColor: cleanHex(theme.colors.primary),
+        strokeWidth: 2,
+        radius: theme.radius.medium || 0.16
+      }
+    });
+
+    const qFit = fitText({
+      text: questionText,
+      maxWidth: qBox.width - 0.6,
+      maxHeight: qBox.height - 0.3,
+      profileRole: "body",
+      grade: context.grade || 1,
+      bold: true
+    });
+
+    elements.push({
+      id: "quiz-q-text",
+      type: "text",
+      box: {
+        x: Number((qBox.x + 0.3).toFixed(3)),
+        y: Number((qBox.y + 0.15).toFixed(3)),
+        width: Number((qBox.width - 0.6).toFixed(3)),
+        height: Number((qBox.height - 0.3).toFixed(3))
+      },
+      style: {
+        fontFace: theme.typography.headingFont,
+        fontSize: qFit.fontSize,
+        bold: true,
+        fontColor: cleanHex(theme.colors.primary),
+        align: "left",
+        valign: "middle"
+      },
+      content: questionText
+    });
+
+    // 2x2 Grid for Options A, B, C, D
+    const gridGap = 0.25;
+    const gridY = Number((body.y + qHeight + 0.2).toFixed(3));
+    const gridH = Number((body.y + body.height - gridY).toFixed(3));
+
+    const colW = Number(((body.width - gridGap) / 2).toFixed(3));
+    const rowH = Number(((gridH - gridGap) / 2).toFixed(3));
+
+    const labels = ["A", "B", "C", "D"];
+
+    for (let i = 0; i < 4; i++) {
+      const colIdx = i % 2;
+      const rowIdx = Math.floor(i / 2);
+
+      const optX = Number((body.x + colIdx * (colW + gridGap)).toFixed(3));
+      const optY = Number((gridY + rowIdx * (rowH + gridGap)).toFixed(3));
+      const optBox = { x: optX, y: optY, width: colW, height: rowH };
+
+      const isCorrect = i === correctIndex;
+      const optText = String(options[i] || `Lựa chọn ${labels[i]}`);
+
+      // Option Card Background
+      elements.push({
+        id: `quiz-opt-${i}-bg`,
+        type: "shape",
+        shapeType: "roundRect",
+        box: optBox,
+        style: {
+          fillColor: cleanHex(theme.colors.surface),
+          strokeColor: isCorrect ? cleanHex(theme.colors.success) : cleanHex(theme.colors.surfaceElevated),
+          strokeWidth: isCorrect ? 2 : 1.5,
+          radius: theme.radius.small || 0.1
+        },
+        animation: { effect: "fade", trigger: "onClick" }
+      });
+
+      // Option Letter Badge (A, B, C, D)
+      const badgeW = 0.55;
+      elements.push({
+        id: `quiz-opt-${i}-badge`,
+        type: "text",
+        box: {
+          x: Number((optX + 0.15).toFixed(3)),
+          y: Number((optY + 0.1).toFixed(3)),
+          width: badgeW,
+          height: Number((rowH - 0.2).toFixed(3))
+        },
+        style: {
+          fontFace: theme.typography.headingFont,
+          fontSize: 22,
+          bold: true,
+          fontColor: cleanHex(theme.colors.primary),
+          align: "center",
+          valign: "middle"
+        },
+        content: `${labels[i]}.`,
+        animation: { effect: "fade", trigger: "withPrev" }
+      });
+
+      // Option Content Text
+      elements.push({
+        id: `quiz-opt-${i}-text`,
+        type: "text",
+        box: {
+          x: Number((optX + badgeW + 0.2).toFixed(3)),
+          y: Number((optY + 0.1).toFixed(3)),
+          width: Number((colW - badgeW - 0.35).toFixed(3)),
+          height: Number((rowH - 0.2).toFixed(3))
+        },
+        style: {
+          fontFace: theme.typography.bodyFont,
+          fontSize: 20,
+          bold: false,
+          fontColor: cleanHex(theme.colors.textPrimary),
+          align: "left",
+          valign: "middle"
+        },
+        content: optText,
+        animation: { effect: "fade", trigger: "withPrev" }
+      });
+    }
+
+    return {
+      elements: this.postProcessElements(elements),
+      animationPlan: [
+        { targetId: "quiz-opt-0-bg", effect: "fade" },
+        { targetId: "quiz-opt-1-bg", effect: "fade" },
+        { targetId: "quiz-opt-2-bg", effect: "fade" },
+        { targetId: "quiz-opt-3-bg", effect: "fade" }
+      ]
+    };
+  }
+}
+
+module.exports = {
+  Quiz4OptionsComponent
+};

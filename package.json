@@ -1,0 +1,39 @@
+{
+  "name": "office-gemini-addin",
+  "version": "1.0.0",
+  "description": "Office 2019 Web Add-in integrating Gemini and 9router AI",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "certs": "npx office-addin-dev-certs install --days 365",
+    "check": "node --check server.js && node --check taskpane.js && node --check src/dataTools.js && node --check src/excelAdapter.js && node --check src/wordAdapter.js && node --check src/actionSchema.js && node --check src/wordEditAdapter.js && node --check src/excelEditAdapter.js && node --check src/workbookScanner.js && node --check src/design-engine/index.js && npm run lint:teacher",
+    "lint:teacher": "node --check src/teacher/storage.js && node --check src/teacher/db.js && node --check src/teacher/pdfProcessor.js && node --check src/teacher/jobQueue.js && node --check src/teacher/aiService.js && node --check src/teacher/docxExporter.js && node --check src/teacher/pptxExporter.js && node --check src/teacher/apiRouter.js && node --check teacher/teacher.js",
+    "typecheck": "npm run lint:teacher",
+    "build:teacher": "npm run lint:teacher",
+    "test:teacher": "node --test test/teacher/teacher.test.js test/teacher/sampleLessons.test.js",
+    "test:design": "node --test test/designEngine/*.test.js",
+    "test": "node --test test/server.test.js test/taskpane.contract.test.js test/actionSchema.test.js test/editAdapters.test.js test/workbookScanner.test.js test/designEngine/phase1.test.js && node test/officeTools.test.js && npm run test:teacher"
+  },
+  "dependencies": {
+    "@iconify-json/lucide": "^1.2.132",
+    "@iconify-json/ph": "^1.2.2",
+    "@iconify-json/tabler": "^1.2.38",
+    "@iconify/utils": "^3.1.7",
+    "@napi-rs/canvas": "^1.0.9",
+    "docx": "^9.7.1",
+    "docxtemplater": "^3.69.3",
+    "jszip": "^3.10.2",
+    "mermaid": "^8.14.0",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^6.3.289",
+    "pizzip": "^3.2.0",
+    "pptxgenjs": "^4.0.1",
+    "sharp": "^0.35.4",
+    "yoga-layout": "^3.2.1",
+    "yoga-layout-prebuilt": "^1.10.0",
+    "zod": "^4.6.2"
+  },
+  "devDependencies": {
+    "office-addin-dev-certs": "^1.13.1"
+  }
+}

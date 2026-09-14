@@ -1,0 +1,146 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+
+const root = path.join(__dirname, "..");
+const taskpane = fs.readFileSync(path.join(root, "taskpane.js"), "utf8");
+const html = fs.readFileSync(path.join(root, "taskpane.html"), "utf8");
+
+test("task pane has no hard-coded key and stores the user's local 9router settings", () => {
+  assert.match(taskpane, /var sessionApiKey = ""/);
+  assert.match(taskpane, /function savedPreferences\(\)/);
+  assert.doesNotMatch(taskpane, /baseUrl\s*:/);
+  assert.doesNotMatch(taskpane, /127\.0\.0\.1:20128/);
+  assert.doesNotMatch(taskpane, /apiKey\s*:\s*["'](?:sk-|AIza)/);
+  assert.doesNotMatch(html, /setting-base-url/);
+  assert.doesNotMatch(taskpane, /\bfetch\s*\(/);
+  assert.doesNotMatch(taskpane, /\.(?:finally|includes)\s*\(/);
+  assert.match(taskpane, /new XMLHttpRequest\(\)/);
+  assert.match(taskpane, /localStorage\.removeItem\("gemini_office_config"\)/);
+  assert.match(taskpane, /apiKey: sessionApiKey/);
+  assert.match(taskpane, /routerModel: preferences\.routerModel/);
+  assert.match(html, /id="setting-model-custom"/);
+  assert.doesNotMatch(html, /setting-model-custom"[^>]*readonly/);
+  assert.match(html, /id="router-models-datalist"/);
+  assert.match(html, /id="btn-fetch-models"/);
+  assert.match(taskpane, /fetchRouterModels/);
+});
+
+test("task pane loads native adapters and routes specialized actions through previews", () => {
+  ["src/dataTools.js", "src/excelAdapter.js", "src/wordAdapter.js", "src/workbookScanner.js"].forEach(function(file) {
+    assert.match(html, new RegExp("<script src=\\\"" + file.replace(".", "\\.") + "\\\""));
+    assert.equal(fs.existsSync(path.join(root, file)), true);
+  });
+  assert.match(taskpane, /ExcelAdapter\.previewClean/);
+  assert.match(taskpane, /ExcelAdapter\.previewOcr/);
+  assert.match(taskpane, /ExcelAdapter\.previewAnalysis/);
+  assert.match(taskpane, /WorkbookScanner\.scanWorkbook/);
+  assert.match(taskpane, /runWorkbookAnalysis/);
+  assert.match(html, /id="btn-analyze-workbook"/);
+  assert.match(html, /id="workbook-scan-progress"/);
+  assert.match(taskpane, /WordAdapter\.createAdministrativeDocument/);
+  assert.match(taskpane, /\/api\/web-lookup/);
+  assert.match(taskpane, /window\.confirm/);
+  assert.match(taskpane, /allowOverwrite: preview\.requiresOverwrite/);
+  assert.match(taskpane, /\/api\/web-lookup/);
+  assert.doesNotMatch(html, /gemini-1\.5-pro/);
+  assert.match(html, /id="btn-create-word-draft"/);
+  assert.match(taskpane, /function showPendingWordDraft/);
+  assert.match(taskpane, /function resolveThenableWithTimeout/);
+  assert.match(taskpane, /15000/);
+  assert.match(taskpane, /WordAdapter\.createAdministrativeDocument\(draft, \{ confirmed: true \}\)/);
+  assert.match(taskpane, /formatErrorMessage/);
+  assert.match(taskpane, /cell-editing mode/);
+  const wordSection = taskpane.slice(taskpane.indexOf("function runWordDraft"), taskpane.indexOf("function renderWebResult"));
+  assert.doesNotMatch(wordSection, /window\.confirm/);
+});
+
+test("task pane supports OCR for both Word and Excel", () => {
+  assert.match(html, /id="ocr-group-title"/);
+  assert.match(html, /id="btn-run-ocr"/);
+  assert.match(html, /id="btn-ocr-to-excel"/);
+  assert.match(html, /id="btn-ocr-to-word"/);
+  assert.match(taskpane, /function insertOcrToWord/);
+  assert.match(taskpane, /function insertOcrToExcel/);
+  assert.match(taskpane, /function showOcrResultActions/);
+});
+
+test("task pane supports batch OCR file preview and lightbox modal", () => {
+  assert.match(html, /id="ocr-active-card"/);
+  assert.match(html, /id="modal-ocr-preview"/);
+  assert.match(html, /id="btn-ocr-prev-file"/);
+  assert.match(html, /id="btn-ocr-next-file"/);
+  assert.match(taskpane, /function selectOcrFile/);
+  assert.match(taskpane, /function openOcrPreviewModal/);
+  assert.match(taskpane, /function removeFileAt/);
+});
+
+test("task pane supports image and file attachments in chat with preview and drag-drop", () => {
+  assert.match(html, /id="chat-file-input"/);
+  assert.match(html, /id="btn-chat-attach"/);
+  assert.match(html, /id="btn-chat-attach-icon"/);
+  assert.match(html, /id="chat-attachment-tray"/);
+  assert.match(taskpane, /var chatAttachments = \[\];/);
+  assert.match(taskpane, /function handleChatFiles\(/);
+  assert.match(taskpane, /function renderChatAttachmentTray\(/);
+  assert.match(taskpane, /chat-msg-attachments/);
+  assert.match(taskpane, /openLightbox/);
+});
+
+test("task pane clearDocumentChat uses non-blocking 2-step confirmation and removes document chat keys", () => {
+  assert.match(html, /id="btn-clear-chat"/);
+  assert.match(taskpane, /function clearDocumentChat\(\)/);
+  const clearChatCode = taskpane.slice(taskpane.indexOf("function clearDocumentChat()"), taskpane.indexOf("function appendChatBubble"));
+  assert.doesNotMatch(clearChatCode, /\bconfirm\s*\(/);
+  assert.match(clearChatCode, /data-confirming/);
+  assert.match(clearChatCode, /office_chat_/);
+});
+
+test("task pane loads offline Mermaid.js bundle and includes Mermaid preview and rendering engine", () => {
+  assert.match(html, /<script src="assets\/mermaid\.min\.js(?:\?v=[^"]+)?"/);
+  assert.equal(fs.existsSync(path.join(root, "assets", "mermaid.min.js")), true);
+  assert.match(taskpane, /function initMermaid/);
+  assert.match(taskpane, /function renderMermaidToSvg/);
+  assert.match(taskpane, /function svgToPngBase64/);
+  assert.match(taskpane, /function processMermaidContainers/);
+  assert.match(taskpane, /WordEditAdapter\.applyInsertImage/);
+});
+
+test("task pane has tab-teacher on the same level as tab-chat in navigation", () => {
+  assert.match(html, /<button class="tab-btn" data-tab="tab-chat">💬 Chat<\/button>/);
+  assert.match(html, /<button class="tab-btn" data-tab="tab-teacher">/);
+  assert.match(html, /id="tab-teacher"/);
+  assert.match(html, /id="teacher-frame"/);
+  assert.match(html, /switchToTeacherTab/);
+});
+
+test("teacher workspace has full button bindings and Office 2019 engine compatibility", () => {
+  const teacherJs = fs.readFileSync(path.join(root, "teacher", "teacher.js"), "utf8");
+  const teacherHtml = fs.readFileSync(path.join(root, "teacher", "index.html"), "utf8");
+  const teacherCss = fs.readFileSync(path.join(root, "teacher", "teacher.css"), "utf8");
+
+  // No incompatible optional chaining or nullish coalescing in teacher.js
+  assert.doesNotMatch(teacherJs, /\?\./);
+  assert.doesNotMatch(teacherJs, /\?\?/);
+
+  // Critical interactive buttons are wired
+  assert.match(teacherJs, /btn-select-all-pages/);
+  assert.match(teacherJs, /btn-deselect-all-pages/);
+  assert.match(teacherJs, /btn-del-slide/);
+  assert.match(teacherJs, /btn-add-latex/);
+  assert.match(teacherJs, /btn-gen-image-ai/);
+  assert.match(teacherJs, /btn-back-to-addin/);
+
+  // Inspector property handlers are wired
+  assert.match(teacherJs, /prop-slide-trans-type/);
+  assert.match(teacherJs, /prop-anim-effect/);
+
+  // Dropzone has full native click overlay
+  assert.match(teacherHtml, /id="source-file-input"/);
+  assert.match(teacherHtml, /style="[^"]*position:\s*absolute;\s*top:\s*0;\s*left:\s*0;\s*width:\s*100%;\s*height:\s*100%;/);
+
+  // Right panel is hidden by default
+  assert.match(teacherHtml, /id="right-panel"[^>]*style="display:\s*none;"/);
+  assert.match(teacherCss, /\.right-panel\s*\{[^}]*display:\s*none;/);
+});

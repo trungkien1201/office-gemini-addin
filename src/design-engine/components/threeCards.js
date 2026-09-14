@@ -1,0 +1,154 @@
+"use strict";
+
+const { BaseComponent } = require("./baseComponent");
+const { getHeaderBodyZones, splitColumns } = require("../layout/safeArea");
+const { fitText } = require("../typography/textFit");
+const { cleanHex } = require("../utils/color");
+
+/**
+ * THREE_CARDS Component
+ * Triple cards layout: Perfect for Lesson Objectives (Kiến thức, Kỹ năng, Phẩm chất).
+ */
+const { ThreeCardsContentSchema, normalizeThreeCardsContent } = require("../schema/componentContentSchemas");
+
+class ThreeCardsComponent extends BaseComponent {
+  constructor() {
+    super({
+      id: "THREE_CARDS",
+      name: "3 Thẻ thông tin / Mục tiêu bài học",
+      description: "Bố cục 3 thẻ song song dành cho mục tiêu kiến thức, kỹ năng, phẩm chất hoặc 3 ý chính.",
+      supportedPurposes: ["objectives", "general", "practice", "summary"],
+      supportedGrades: ["all"],
+      variants: ["equal_cards", "elevated_center"],
+      contentSchema: ThreeCardsContentSchema,
+      defaultContent: {
+        cards: [
+          { title: "Kiến thức", desc: "Nắm vững nội dung trọng tâm bài học.", icon: "book-open" },
+          { title: "Kỹ năng", desc: "Thực hành giải bài tập và vận dụng linh hoạt.", icon: "check-circle" },
+          { title: "Phẩm chất", desc: "Chăm chỉ, tích cực tham gia các hoạt động học tập.", icon: "star" }
+        ]
+      },
+      normalizeContent: normalizeThreeCardsContent
+    });
+  }
+
+  renderLayout(props, context) {
+    const { theme } = context;
+    const { header, body } = getHeaderBodyZones(0.75, 0.2);
+
+    const titleText = props.title || "Mục tiêu bài học";
+    const norm = normalizeThreeCardsContent(props.content);
+    const rawCards = norm.cards.map((c, i) => ({
+      title: c.title,
+      icon: c.icon === "book-open" ? "🧠" : (c.icon === "check-circle" ? "🛠️" : "🌟"),
+      text: c.desc || c.text || "Nội dung bài học."
+    }));
+
+    const cards = rawCards.slice(0, 3);
+    while (cards.length < 3) {
+      cards.push({ title: `Mục ${cards.length + 1}`, icon: "📌", text: "Nội dung bổ sung." });
+    }
+
+    const columns = splitColumns(body, 3, 0.3);
+    const elements = [];
+
+    // Header
+    elements.push({
+      id: "three-title",
+      stableId: "!!slide-title",
+      type: "text",
+      box: header,
+      style: {
+        fontFace: theme.typography.headingFont,
+        fontSize: 32,
+        bold: true,
+        fontColor: cleanHex(theme.colors.textPrimary),
+        align: "center",
+        valign: "middle"
+      },
+      content: `🎯 ${titleText}`
+    });
+
+    for (let i = 0; i < 3; i++) {
+      const col = columns[i];
+      const card = cards[i];
+      const cTitle = card.title || `Thẻ ${i + 1}`;
+      const cIcon = card.icon || "📌";
+      const cText = card.text || "";
+
+      // Background Card
+      elements.push({
+        id: `three-card-${i}-bg`,
+        type: "shape",
+        shapeType: "roundRect",
+        box: col,
+        style: {
+          fillColor: cleanHex(theme.colors.surface),
+          strokeColor: i === 0 ? cleanHex(theme.colors.primary) : (i === 1 ? cleanHex(theme.colors.secondary) : cleanHex(theme.colors.accent)),
+          strokeWidth: 1.5,
+          radius: theme.radius.medium || 0.16
+        },
+        animation: { effect: "fade", trigger: "onClick" }
+      });
+
+      // Card Header (Icon + Title)
+      elements.push({
+        id: `three-card-title-${i}`,
+        type: "text",
+        box: {
+          x: Number((col.x + 0.15).toFixed(3)),
+          y: Number((col.y + 0.15).toFixed(3)),
+          width: Number((col.width - 0.3).toFixed(3)),
+          height: 0.65
+        },
+        style: {
+          fontFace: theme.typography.headingFont,
+          fontSize: 22,
+          bold: true,
+          fontColor: i === 0 ? cleanHex(theme.colors.primary) : (i === 1 ? cleanHex(theme.colors.secondary) : cleanHex(theme.colors.accent)),
+          align: "center",
+          valign: "middle"
+        },
+        content: `${cIcon} ${cTitle}`
+      });
+
+      // Card Body Text
+      const textY = Number((col.y + 0.85).toFixed(3));
+      const textH = Number((col.y + col.height - textY - 0.15).toFixed(3));
+      const fitRes = fitText({ text: cText, maxWidth: col.width - 0.3, maxHeight: textH, profileRole: "body", grade: context.grade || 1 });
+
+      elements.push({
+        id: `three-card-text-${i}`,
+        type: "text",
+        box: {
+          x: Number((col.x + 0.15).toFixed(3)),
+          y: textY,
+          width: Number((col.width - 0.3).toFixed(3)),
+          height: textH
+        },
+        style: {
+          fontFace: theme.typography.bodyFont,
+          fontSize: fitRes.fontSize,
+          bold: false,
+          fontColor: cleanHex(theme.colors.textPrimary),
+          align: "left",
+          valign: "top"
+        },
+        content: cText
+      });
+    }
+
+    return {
+      elements: this.postProcessElements(elements),
+      animationPlan: [
+        { targetId: "three-card-0-bg", effect: "fade" },
+        { targetId: "three-card-1-bg", effect: "fade" },
+        { targetId: "three-card-2-bg", effect: "fade" }
+      ]
+    };
+  }
+}
+
+module.exports = {
+  ThreeCardsComponent
+};

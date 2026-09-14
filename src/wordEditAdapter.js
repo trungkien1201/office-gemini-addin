@@ -1,0 +1,1417 @@
+(function (root) {
+  "use strict";
+
+  var OfficeTools = root.OfficeTools = root.OfficeTools || {};
+
+  function assertWord(options) {
+    var run = options && options.run;
+    if (run) return run;
+    if (!root.Word || typeof root.Word.run !== "function") {
+      throw new Error("Tác vụ này chỉ chạy trong Word có Office.js.");
+    }
+    return root.Word.run;
+  }
+
+  function formatInlineText(str) {
+    if (!str) return "";
+    return String(str)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/\*\*\*([^*]+)\*\*\*/g, "<b><i>$1</i></b>")
+      .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+      .replace(/__([^_]+)__/g, "<b>$1</b>")
+      .replace(/\*([^*]+)\*/g, "<i>$1</i>")
+      .replace(/_([^_]+)_/g, "<i>$1</i>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/&lt;br\s*\/?&gt;/gi, "<br />");
+  }
+
+  function cleanListPrefix(text) {
+    return String(text || "").trim().replace(/^[a-z0-9]+[\.\)]\s*/i, "");
+  }
+
+  function isHtmlContent(str) {
+    if (!str || typeof str !== "string") return false;
+    var trimmed = str.trim();
+    return /^<(?:table|div|p|section|article|span|h[1-6]|ul|ol|hr)\b/i.test(trimmed) ||
+           /<\/(?:table|div|p|section|article|span|td|tr|ul|ol)>/i.test(trimmed);
+  }
+
+  function isInlineSnippet(text) {
+    if (!text || typeof text !== "string") return true;
+    var trimmed = text.trim();
+    if (trimmed.indexOf("\n") !== -1) return false;
+    if (/^\|.*\|$/.test(trimmed)) return false;
+    if (/^#{1,6}\s/.test(trimmed)) return false;
+    if (isHtmlContent(trimmed)) return false;
+    return true;
+  }
+
+  function textToWordHtml(raw) {
+    if (!raw) return "";
+    if (isHtmlContent(raw)) {
+      var trimmedRaw = String(raw).trim();
+      if (!/<div style="font-family/i.test(trimmedRaw)) {
+        return '<div style="font-family:&quot;Times New Roman&quot;, Times, serif; mso-ascii-font-family:&quot;Times New Roman&quot;; mso-hansi-font-family:&quot;Times New Roman&quot;; font-size:13pt; line-height:1.35; color:#000000;">' + trimmedRaw + '</div>';
+      }
+      return trimmedRaw;
+    }
+    var lines = String(raw).split(/\r?\n/);
+    var html = '<div style="font-family:&quot;Times New Roman&quot;, Times, serif; mso-ascii-font-family:&quot;Times New Roman&quot;; mso-hansi-font-family:&quot;Times New Roman&quot;; font-size:13pt; line-height:1.35; color:#000000; text-align:justify;">';
+    var tableRows = [];
+
+    function flushTable() {
+      if (!tableRows.length) return "";
+      var colCount = tableRows[0] ? tableRows[0].length : 0;
+      var t = '<table style="width:100%; border-collapse:collapse; margin:10pt 0; font-family:&quot;Times New Roman&quot;, Times, serif; mso-ascii-font-family:&quot;Times New Roman&quot;; mso-hansi-font-family:&quot;Times New Roman&quot;; font-size:13pt; border:1px solid #000000;" border="1">';
+      for (var r = 0; r < tableRows.length; r++) {
+        var row = tableRows[r];
+        var isHeader = (r === 0);
+        t += '<tr' + (isHeader ? ' style="background-color:#f2f2f2; font-weight:bold;"' : '') + '>';
+        for (var c = 0; c < row.length; c++) {
+          var tag = isHeader ? 'th' : 'td';
+          var align = isHeader ? 'center' : 'left';
+          var widthStyle = '';
+          if (colCount === 2) {
+            widthStyle = c === 0 ? 'width:55%;' : 'width:45%;';
+          }
+          t += '<' + tag + ' style="border:1px solid #000000; padding:6pt 8pt; text-align:' + align + '; vertical-align:top; font-size:13pt; line-height:1.35; font-family:&quot;Times New Roman&quot;, Times, serif; mso-ascii-font-family:&quot;Times New Roman&quot;; mso-hansi-font-family:&quot;Times New Roman&quot;; ' + widthStyle + '">' + formatInlineText(row[c]) + '</' + tag + '>';
+        }
+        t += '</tr>';
+      }
+      t += '</table>';
+      tableRows = [];
+      return t;
+    }
+
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+
+      if (/^\|.*\|$/.test(line)) {
+        var cells = line.split("|").slice(1, -1);
+        for (var cIdx = 0; cIdx < cells.length; cIdx++) cells[cIdx] = cells[cIdx].trim();
+        var isSep = true;
+        for (var k = 0; k < cells.length; k++) {
+          if (!/^[\-:\s]+$/.test(cells[k])) { isSep = false; break; }
+        }
+        if (isSep) continue;
+        tableRows.push(cells);
+        continue;
+      } else {
+        if (tableRows.length) html += flushTable();
+      }
+
+      if (!line) continue;
+
+      if (/^(\-{3,}|\*{3,}|_{3,})$/.test(line)) {
+        html += '<hr style="border:0; border-top:1px solid #999; margin:8pt 0;" />';
+        continue;
+      }
+
+      // Nhận diện dòng tiêu đề giáo án: TUẦN 22, Thứ Hai ngày..., TIẾNG VIỆT, BÀI 7: TIẾT 1+2...
+      var isLessonTitle = /^TUẦN\s+\d+/i.test(line) ||
+                          /^Thứ\s+[A-Za-zÀ-ỹ\s]+ngày\s+\d+/i.test(line) ||
+                          /^(TIẾNG VIỆT|TOÁN|TỰ NHIÊN VÀ XÃ HỘI|ĐẠO ĐỨC|HOẠT ĐỘNG TRẢI NGHIỆM|LỊCH SỬ VÀ ĐỊA LÍ|KHOA HỌC|TIN HỌC|CÔNG NGHỆ|MĨ THUẬT|ÂM NHẠC|GIÁO DỤC THỂ CHẤT)\b/i.test(line) ||
+                          /^(BÀI\s+\d+:?|TIẾT\s+\d+:?|KẾ HOẠCH BÀI DẠY|KẾ HOẠCH DẠY HỌC|GIÁO ÁN)/i.test(line);
+
+      if (isLessonTitle) {
+        var isSubject = /^(TIẾNG VIỆT|TOÁN|TỰ NHIÊN VÀ XÃ HỘI|ĐẠO ĐỨC|HOẠT ĐỘNG TRẢI NGHIỆM|LỊCH SỬ VÀ ĐỊA LÍ|KHOA HỌC|TIN HỌC|CÔNG NGHỆ|MĨ THUẬT|ÂM NHẠC|GIÁO DỤC THỂ CHẤT)\b/i.test(line);
+        var uStyle = isSubject ? " text-decoration:underline;" : "";
+        html += '<p style="font-size:13pt; font-weight:bold; text-align:center; margin-top:3pt; margin-bottom:3pt;' + uStyle + '"><b>' + formatInlineText(line) + '</b></p>';
+        continue;
+      }
+
+      // Nhận diện mục La Mã: I. Yêu cầu cần đạt, II. Đồ dùng dạy học, III. Các hoạt động dạy và học chủ yếu
+      var romanMatch = line.match(/^([IVXLCDM]+)\.\s*(.+)$/i);
+      if (romanMatch) {
+        html += '<p style="font-size:13pt; font-weight:bold; margin-top:10pt; margin-bottom:4pt; text-align:left;"><b>' + formatInlineText(line) + '</b></p>';
+        continue;
+      }
+
+      var hMatch = line.match(/^(#{1,6})\s+(.+)$/);
+      if (hMatch) {
+        var hLevel = hMatch[1].length;
+        var fSize = hLevel === 1 ? "14pt" : (hLevel === 2 ? "13pt" : "12pt");
+        html += '<p style="font-size:' + fSize + '; font-weight:bold; margin-top:10pt; margin-bottom:4pt; text-align:justify;"><b>' + formatInlineText(hMatch[2]) + '</b></p>';
+        continue;
+      }
+
+      // Nhận diện mục đánh số / tiêu đề điều khoản / bước hoạt động: "1. HĐ Khởi động:", "2. Tiêu đề:"
+      var numItemMatch = line.match(/^(\d+\.|\bĐiều\s+\d+:?|[a-z]\))\s*(.+)$/i);
+      if (numItemMatch) {
+        var prefix = numItemMatch[1];
+        var rest = numItemMatch[2];
+        if (/^[^:]+:/.test(rest)) {
+          html += '<p style="margin-top:6pt; margin-bottom:4pt; text-align:justify; font-weight:bold;"><b>' + prefix + ' ' + formatInlineText(rest) + '</b></p>';
+        } else {
+          html += '<p style="margin-top:4pt; margin-bottom:4pt; text-align:justify;"><b>' + prefix + '</b> ' + formatInlineText(rest) + '</p>';
+        }
+        continue;
+      }
+
+      var bulletMatch = line.match(/^[\*\-\+•]\s*(.+)$/);
+      if (bulletMatch) {
+        html += '<p style="margin-top:3pt; margin-bottom:3pt; margin-left:18pt; text-align:justify;">- ' + formatInlineText(bulletMatch[1]) + '</p>';
+        continue;
+      }
+
+      html += '<p style="margin-top:4pt; margin-bottom:6pt; text-align:justify; text-indent:0.3in;">' + formatInlineText(line) + '</p>';
+    }
+
+    if (tableRows.length) html += flushTable();
+    html += '</div>';
+    return html;
+  }
+
+  function applyReplaceSelection(newText, options) {
+    if (!newText || !String(newText).trim()) {
+      return Promise.reject(new Error("Nội dung thay thế không được để trống."));
+    }
+    var run = assertWord(options);
+    return run(function (context) {
+      var selection = context.document.getSelection();
+      var paragraphs = selection.paragraphs;
+      var canCheckList = true;
+      var canLoadFont = false;
+      try {
+        paragraphs.load(["isListItem", "text"]);
+      } catch (_) {
+        try {
+          paragraphs.load(["text"]);
+        } catch (_) {
+          canCheckList = false;
+        }
+      }
+      if (selection.font && typeof selection.font.load === "function") {
+        try {
+          selection.font.load(["name", "size", "bold", "italic", "color"]);
+          canLoadFont = true;
+        } catch (_) {}
+      }
+
+      return context.sync().then(function () {
+        var isList = canCheckList && paragraphs.items && paragraphs.items.length > 0 && !!paragraphs.items[0].isListItem;
+        var insertLoc = root.Word && root.Word.InsertLocation ? root.Word.InsertLocation.replace : "Replace";
+
+        var origFontName = (canLoadFont && selection.font && selection.font.name) ? selection.font.name : "Times New Roman";
+        var origFontSize = (canLoadFont && selection.font && typeof selection.font.size === "number" && selection.font.size > 0) ? selection.font.size : 13;
+        var origBold = canLoadFont && selection.font && selection.font.bold;
+        var origItalic = canLoadFont && selection.font && selection.font.italic;
+        var origColor = (canLoadFont && selection.font && selection.font.color) ? selection.font.color : "#000000";
+
+        var isInline = isInlineSnippet(newText);
+        var insertedRange = null;
+        if (isList || isInline) {
+          // Đoạn văn dạng danh sách hoặc cụm từ inline trong câu/ô bảng:
+          // Chèn dưới dạng inline span (KHÔNG chèn thẻ khối <p> hay <div>)
+          var cleanText = isList ? cleanListPrefix(newText) : newText;
+          var inlineHtml = '<span style="font-family:&quot;' + origFontName + '&quot;, Times, serif; mso-ascii-font-family:&quot;' + origFontName + '&quot;; mso-hansi-font-family:&quot;' + origFontName + '&quot;; mso-bidi-font-family:&quot;' + origFontName + '&quot;; font-size:' + origFontSize + 'pt; color:' + origColor + ';' + (origItalic ? ' font-style:italic;' : '') + (origBold ? ' font-weight:bold;' : '') + '">' + formatInlineText(cleanText) + '</span>';
+
+          if (typeof selection.insertHtml === "function") {
+            try {
+              insertedRange = selection.insertHtml(inlineHtml, insertLoc);
+            } catch (_) {
+              insertedRange = selection.insertText(cleanText, insertLoc);
+            }
+          } else {
+            insertedRange = selection.insertText(cleanText, insertLoc);
+          }
+        } else {
+          // Đoạn văn bình thường dạng khối / bảng biểu: dùng định dạng Rich Text đầy đủ
+          var html = textToWordHtml(newText);
+          if (typeof selection.insertHtml === "function") {
+            try {
+              insertedRange = selection.insertHtml(html, insertLoc);
+            } catch (_) {
+              insertedRange = selection.insertText(newText, insertLoc);
+            }
+          } else {
+            insertedRange = selection.insertText(newText, insertLoc);
+          }
+        }
+
+        if (insertedRange && insertedRange.font) {
+          try {
+            insertedRange.font.name = origFontName;
+            insertedRange.font.size = origFontSize;
+            if (origItalic) insertedRange.font.italic = true;
+          } catch (_) {}
+        } else if (selection.font) {
+          try {
+            selection.font.name = origFontName;
+            selection.font.size = origFontSize;
+            if (origItalic) selection.font.italic = true;
+          } catch (_) {}
+        }
+
+        return context.sync().catch(function (syncErr) {
+          // Tự động fallback sang insertText nếu Office.js Word ném lỗi InvalidArgument do định dạng HTML
+          if (syncErr && (syncErr.code === "InvalidArgument" || /InvalidArgument/i.test(syncErr.message || ""))) {
+            var fallbackText = isList ? cleanListPrefix(newText) : newText;
+            selection.insertText(fallbackText, insertLoc);
+            if (selection.font) {
+              try {
+                selection.font.name = origFontName;
+                selection.font.size = origFontSize;
+              } catch (_) {}
+            }
+            return context.sync();
+          }
+          throw syncErr;
+        }).then(function () {
+          return { success: true, action: "replaceSelection", isListPreserved: isList };
+        });
+      }).catch(function (err) {
+        // Nếu load ban đầu hoặc sync gặp lỗi InvalidArgument do môi trường Word, ghi đè trực tiếp an toàn
+        if (err && (err.code === "InvalidArgument" || /InvalidArgument/i.test(err.message || ""))) {
+          var insertLocFallback = root.Word && root.Word.InsertLocation ? root.Word.InsertLocation.replace : "Replace";
+          selection.insertText(newText, insertLocFallback);
+          return context.sync().then(function () {
+            return { success: true, action: "replaceSelection", isListPreserved: false };
+          });
+        }
+        throw err;
+      });
+    });
+  }
+
+  function applyInsertAfterSelection(text, options) {
+    if (!text || !String(text).trim()) {
+      return Promise.reject(new Error("Nội dung chèn không được để trống."));
+    }
+    var html = textToWordHtml(text);
+    var run = assertWord(options);
+    return run(function (context) {
+      var selection = context.document.getSelection();
+      var insertLoc = root.Word && root.Word.InsertLocation ? root.Word.InsertLocation.after : "After";
+      
+      if (typeof selection.insertHtml === "function") {
+        try {
+          selection.insertHtml(html, insertLoc);
+        } catch (_) {
+          selection.insertText(text, insertLoc);
+        }
+      } else {
+        selection.insertText(text, insertLoc);
+      }
+
+      return context.sync().catch(function (syncErr) {
+        if (syncErr && (syncErr.code === "InvalidArgument" || /InvalidArgument/i.test(syncErr.message || ""))) {
+          selection.insertText(text, insertLoc);
+          return context.sync();
+        }
+        throw syncErr;
+      }).then(function () {
+        return { success: true, action: "insertAfterSelection", htmlApplied: true };
+      });
+    });
+  }
+
+  var PROCESS_PALETTE = [
+    { header: "#1e40af", bg: "#f0f7ff", border: "#93c5fd" }, // Xanh dương hoàng gia
+    { header: "#0369a1", bg: "#f0f9ff", border: "#7dd3fc" }, // Xanh biển
+    { header: "#0f766e", bg: "#f0fdf4", border: "#86efac" }, // Xanh ngọc / Teal
+    { header: "#d97706", bg: "#fffbeb", border: "#fde68a" }, // Hổ phách / Amber
+    { header: "#c2410c", bg: "#fff7ed", border: "#fed7aa" }, // Cam đất
+    { header: "#7c3aed", bg: "#faf5ff", border: "#d8b4fe" }, // Tím
+    { header: "#be185d", bg: "#fdf2f8", border: "#fbcfe8" }  // Hồng đậm
+  ];
+
+  function escapeHtml(text) {
+    if (text === null || text === undefined) return "";
+    return String(text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
+  }
+
+  function buildProcessDiagramHtml(data) {
+    if (!data || typeof data !== "object") return "";
+    if (data.html && isHtmlContent(data.html)) {
+      return textToWordHtml(data.html);
+    }
+
+    var title = data.title ? String(data.title).trim() : "";
+    var orientation = (data.orientation === "horizontal" || data.orientation === "swimlane") ? data.orientation : "vertical";
+    var steps = Array.isArray(data.steps) ? data.steps : [];
+
+    if (steps.length === 0) return "";
+
+    var html = '<div style="font-family:\'Times New Roman\', serif; margin:12pt 0;">';
+
+    if (title) {
+      html += '<p style="text-align:center; font-size:13pt; font-weight:bold; color:#1e3a8a; text-transform:uppercase; margin-bottom:10pt; letter-spacing:0.5pt;">' +
+        escapeHtml(title) +
+        '</p>';
+    }
+
+    if (orientation === "swimlane") {
+      var laneList = Array.isArray(data.lanes) && data.lanes.length > 0 ? data.lanes : [];
+      if (laneList.length === 0) {
+        var seenActors = {};
+        for (var sIdx = 0; sIdx < steps.length; sIdx++) {
+          var act = steps[sIdx].actor ? steps[sIdx].actor.trim() : "Nhân sự khác";
+          if (!seenActors[act]) {
+            seenActors[act] = true;
+            laneList.push(act);
+          }
+        }
+      }
+      if (laneList.length >= 2 && laneList.length <= 5) {
+        var colW = Math.floor(100 / laneList.length);
+        html += '<table style="width:100%; border-collapse:collapse; margin:10pt auto; font-family:\'Times New Roman\', serif;" border="1">';
+        
+        // Dòng tiêu đề các Làn bơi (Swimlanes)
+        html += '<tr style="background-color:#1e3a8a; color:#ffffff; font-weight:bold; text-align:center;">';
+        for (var l = 0; l < laneList.length; l++) {
+          var laneIcon = (l === 0) ? "🚗 " : (l === laneList.length - 1) ? "🔧 " : (l === laneList.length - 2) ? "👔 " : "👤 ";
+          html += '<th style="width:' + colW + '%; padding:8pt 6pt; border:1.5pt solid #0f172a; font-size:11pt; color:#ffffff;">' +
+            laneIcon + escapeHtml(laneList[l]) +
+            '</th>';
+        }
+        html += '</tr>';
+
+        // Từng bước đặt vào đúng ô của người phụ trách
+        for (var stIdx = 0; stIdx < steps.length; stIdx++) {
+          var st = steps[stIdx];
+          var pal = PROCESS_PALETTE[stIdx % PROCESS_PALETTE.length];
+          var stColor = st.badgeColor || pal.header;
+          var stActor = st.actor ? st.actor.trim() : "";
+          
+          var targetLaneIdx = 0;
+          for (var tl = 0; tl < laneList.length; tl++) {
+            if (stActor && (stActor.toLowerCase().indexOf(laneList[tl].toLowerCase()) !== -1 || laneList[tl].toLowerCase().indexOf(stActor.toLowerCase()) !== -1)) {
+              targetLaneIdx = tl;
+              break;
+            }
+          }
+
+          html += '<tr>';
+          for (var c = 0; c < laneList.length; c++) {
+            if (c === targetLaneIdx) {
+              html += '<td style="background-color:' + pal.bg + '; border:2pt solid ' + stColor + '; padding:8pt 8pt; vertical-align:top;">';
+              html += '<div style="background-color:' + stColor + '; color:#ffffff; padding:4pt 6pt; font-size:10.5pt; font-weight:bold; text-align:center; margin-bottom:4pt;">' +
+                escapeHtml(st.step || ("BƯỚC " + (stIdx + 1))) + ': ' + escapeHtml(st.title || "") +
+                '</div>';
+              if (st.action) {
+                html += '<div style="font-size:9.5pt; color:#1e293b; line-height:1.35; margin-bottom:3pt;">' + escapeHtml(st.action) + '</div>';
+              }
+              if (st.outcome) {
+                html += '<div style="font-size:9.5pt; color:#0369a1; font-weight:bold;">📋 ' + escapeHtml(st.outcome) + '</div>';
+              }
+              if (stIdx < steps.length - 1) {
+                html += '<div style="text-align:center; font-size:14pt; font-weight:bold; color:' + stColor + '; margin-top:4pt;">↓</div>';
+              }
+              html += '</td>';
+            } else {
+              html += '<td style="background-color:#ffffff; border:1pt dashed #cbd5e1; vertical-align:middle; text-align:center; color:#94a3b8; font-size:9pt;">' +
+                ' ' +
+                '</td>';
+            }
+          }
+          html += '</tr>';
+        }
+
+        html += '</table>';
+        html += '</div>';
+        return html;
+      }
+    }
+
+    if (orientation === "horizontal" && steps.length <= 4) {
+      var n = steps.length;
+      var arrowColWidth = 4;
+      var totalArrowWidth = (n - 1) * arrowColWidth;
+      var stepColWidth = Math.floor((100 - totalArrowWidth) / n);
+
+      html += '<table style="width:100%; border-collapse:separate; border-spacing:0; margin:8pt auto;" border="0">';
+      html += '<tr>';
+
+      for (var hIdx = 0; hIdx < steps.length; hIdx++) {
+        var hStep = steps[hIdx];
+        var hPal = PROCESS_PALETTE[hIdx % PROCESS_PALETTE.length];
+        var hColor = hStep.badgeColor || hPal.header;
+        var hBg = hPal.bg;
+
+        html += '<td style="width:' + stepColWidth + '%; vertical-align:top; border:1.5pt solid ' + hColor + '; padding:0; background-color:' + hBg + ';">';
+        html += '<div style="background-color:' + hColor + '; color:#ffffff; padding:6pt 6pt; font-size:11pt; font-weight:bold; text-align:center;">' +
+          escapeHtml(hStep.step || ("BƯỚC " + (hIdx + 1))) + '<br>' +
+          '<span style="font-size:10pt; font-weight:normal;">' + escapeHtml(hStep.title || "") + '</span>' +
+          '</div>';
+
+        html += '<div style="padding:8pt 6pt; font-size:10pt; line-height:1.35; color:#1e293b;">';
+        if (hStep.actor) {
+          html += '<p style="margin:0 0 3pt 0;"><b>👤 Phụ trách:</b> ' + escapeHtml(hStep.actor) + '</p>';
+        }
+        if (hStep.action) {
+          html += '<p style="margin:0 0 3pt 0;"><b>⚡ Hành động:</b> ' + escapeHtml(hStep.action) + '</p>';
+        }
+        if (hStep.outcome) {
+          html += '<p style="margin:0;"><b>📋 Đầu ra:</b> ' + escapeHtml(hStep.outcome) + '</p>';
+        }
+        html += '</div></td>';
+
+        if (hIdx < steps.length - 1) {
+          html += '<td align="center" style="width:' + arrowColWidth + '%; vertical-align:middle; text-align:center; border:none; font-size:18pt; font-weight:bold; color:#2563eb; font-family:Arial, sans-serif;">➔</td>';
+        }
+      }
+
+      html += '</tr></table>';
+    } else {
+      // Bố cục Thẻ quy trình 2 cột (Executive 2-Column Process Cards)
+      // Cột trái: Cột mốc & Người thực hiện | Cột phải: Tiêu đề & Nội dung
+      html += '<table style="width:88%; border-collapse:separate; border-spacing:0; margin:10pt auto; font-family:\'Times New Roman\', serif;" border="0">';
+
+      for (var vIdx = 0; vIdx < steps.length; vIdx++) {
+        var vStep = steps[vIdx];
+        var vPal = PROCESS_PALETTE[vIdx % PROCESS_PALETTE.length];
+        var vColor = vStep.badgeColor || vPal.header;
+        var vBg = vPal.bg;
+        var stepText = vStep.step || ("BƯỚC " + (vIdx + 1));
+        var actorText = vStep.actor || "";
+
+        html += '<tr>';
+
+        // Cột trái (28%): Huy hiệu bước + Người thực hiện
+        html += '<td style="width:28%; background-color:' + vColor + '; color:#ffffff; vertical-align:middle; text-align:center; padding:10pt 8pt; border:1.5pt solid ' + vColor + '; font-family:\'Times New Roman\', serif;">';
+        html += '<div style="font-size:12pt; font-weight:bold; letter-spacing:0.5pt; text-transform:uppercase; color:#ffffff;">' + escapeHtml(stepText) + '</div>';
+        if (actorText) {
+          html += '<div style="margin:6pt auto; border-top:1pt solid rgba(255,255,255,0.4); width:75%;"></div>';
+          html += '<div style="font-size:10pt; font-weight:bold; color:#fef08a;">👤 ' + escapeHtml(actorText) + '</div>';
+        }
+        html += '</td>';
+
+        // Cột phải (72%): Tiêu đề bước + Nội dung công việc + Đầu ra
+        html += '<td style="width:72%; background-color:' + vBg + '; color:#1e293b; padding:10pt 14pt; border:1.5pt solid ' + vColor + '; border-left:none; vertical-align:middle; font-family:\'Times New Roman\', serif;">';
+        html += '<div style="font-size:11.5pt; font-weight:bold; color:' + vColor + '; text-transform:uppercase; margin-bottom:5pt;">📌 ' + escapeHtml(vStep.title || "") + '</div>';
+
+        var bodyLines = [];
+        if (vStep.action) {
+          bodyLines.push('<div style="margin:2pt 0; font-size:10.5pt; line-height:1.45;"><b style="color:#0f172a;">⚡ Nội dung:</b> ' + escapeHtml(vStep.action) + '</div>');
+        }
+        if (vStep.outcome) {
+          bodyLines.push('<div style="margin:2pt 0; font-size:10.5pt; line-height:1.45;"><b style="color:#0f172a;">📋 Đầu ra:</b> ' + escapeHtml(vStep.outcome) + '</div>');
+        }
+        if (bodyLines.length === 0) {
+          bodyLines.push('<div style="font-size:10.5pt; color:#64748b;">Thực hiện nhiệm vụ theo quy định</div>');
+        }
+        html += bodyLines.join("");
+        html += '</td>';
+
+        html += '</tr>';
+
+        // Mũi tên kết nối xuống bước tiếp theo: Dày, đậm, rõ ràng
+        if (vIdx < steps.length - 1) {
+          html += '<tr><td colspan="2" align="center" style="text-align:center; padding:6pt 0; border:none; line-height:1;">' +
+            '<span style="font-size:22pt; font-weight:bold; color:' + vColor + '; font-family:\'Segoe UI\', Arial, sans-serif;">▼</span>' +
+            '</td></tr>';
+        }
+      }
+
+      html += '</table>';
+    }
+
+    html += '</div>';
+    return html;
+  }
+
+  var SVG_ICONS = {
+    car: '<path d="M 5 11 L 8 5 L 16 5 L 19 11 L 21 11 C 21.6 11 22 11.4 22 12 L 22 17 C 22 17.6 21.6 18 21 18 L 20 18 C 20 19.1 19.1 20 18 20 C 16.9 20 16 19.1 16 18 L 8 18 C 8 19.1 7.1 20 6 20 C 4.9 20 4 19.1 4 18 L 3 18 C 2.4 18 2 17.6 2 17 L 2 12 C 2 11.4 2.4 11 3 11 Z M 6.5 16 C 7.3 16 8 15.3 8 14.5 C 8 13.7 7.3 13 6.5 13 C 5.7 13 5 13.7 5 14.5 C 5 15.3 5.7 16 6.5 16 Z M 17.5 16 C 18.3 16 19 15.3 19 14.5 C 19 13.7 18.3 13 17.5 13 C 16.7 13 16 13.7 16 14.5 C 16 15.3 16.7 16 17.5 16 Z M 8.5 7 L 6.5 11 L 17.5 11 L 15.5 7 Z" />',
+    doc: '<path d="M 6 2 C 4.9 2 4 2.9 4 4 L 4 20 C 4 21.1 4.9 22 6 22 L 18 22 C 19.1 22 20 21.1 20 20 L 20 8 L 14 2 Z M 13 3.5 L 18.5 9 L 13 9 Z M 7 12 L 17 12 L 17 14 L 7 14 Z M 7 16 L 15 16 L 15 18 L 7 18 Z" />',
+    executive: '<path d="M 12 2 C 14.2 2 16 3.8 16 6 C 16 8.2 14.2 10 12 10 C 9.8 10 8 8.2 8 6 C 8 3.8 9.8 2 12 2 Z M 12 12 C 15.3 12 20 13.7 20 17 L 20 20 L 4 20 L 4 17 C 4 13.7 8.7 12 12 12 Z M 11 13 L 13 13 L 13.5 17 L 12 18.5 L 10.5 17 Z" />',
+    search: '<path d="M 15.5 14 L 14.7 14 L 14.4 13.7 C 15.4 12.6 16 11.1 16 9.5 C 16 5.9 13.1 3 9.5 3 C 5.9 3 3 5.9 3 9.5 C 3 13.1 5.9 16 9.5 16 C 11.1 16 12.6 15.4 13.7 14.4 L 14 14.7 L 14 15.5 L 19 20.5 L 20.5 19 L 15.5 14 Z M 9.5 14 C 7 14 5 12 5 9.5 C 5 7 7 5 9.5 5 C 12 5 14 7 14 9.5 C 14 12 12 14 9.5 14 Z" />',
+    wrench: '<path d="M 22.7 19.3 L 15.4 12 C 16.1 10.6 15.9 8.8 14.7 7.6 C 13.3 6.2 11.2 5.9 9.5 6.7 L 12.3 9.5 L 10.5 11.3 L 7.7 8.5 C 6.9 10.2 7.2 12.3 8.6 13.7 C 9.8 14.9 11.6 15.1 13 14.4 L 20.3 21.7 C 20.7 22.1 21.3 22.1 21.7 21.7 L 22.7 20.7 C 23.1 20.3 23.1 19.7 22.7 19.3 Z" />',
+    check: '<path d="M 19 3 L 14.8 3 C 14.4 1.8 13.3 1 12 1 C 10.7 1 9.6 1.8 9.2 3 L 5 3 C 3.9 3 3 3.9 3 5 L 3 19 C 3 20.1 3.9 21 5 21 L 19 21 C 20.1 21 21 20.1 21 19 L 21 5 C 21 3.9 20.1 3 19 3 Z M 12 3 C 12.6 3 13 3.4 13 4 C 13 4.6 12.6 5 12 5 C 11.4 5 11 4.6 11 4 C 11 3.4 11.4 3 12 3 Z M 10 17 L 6 13 L 7.4 11.6 L 10 14.2 L 16.6 7.6 L 18 9 Z" />',
+    money: '<path d="M 19 3 L 5 3 C 3.9 3 3 3.9 3 5 L 3 19 C 3 20.1 3.9 21 5 21 L 19 21 C 20.1 21 21 20.1 21 19 L 21 5 C 21 3.9 20.1 3 19 3 Z M 12 6 C 13.7 6 15 7.3 15 9 L 13 9 C 13 8.4 12.6 8 12 8 C 11.4 8 11 8.4 11 9 C 11 11 15 10.5 15 13 C 15 14.7 13.7 16 12 16 C 10.3 16 9 14.7 9 13 L 11 13 C 11 13.6 11.4 14 12 14 C 12.6 14 13 13.6 13 13 C 13 11 9 11.5 9 9 C 9 7.3 10.3 6 12 6 Z M 12 4 L 12 6 Z M 12 16 L 12 18 Z" />',
+    steering: '<path d="M 12 2 C 6.5 2 2 6.5 2 12 C 2 17.5 6.5 22 12 22 C 17.5 22 22 17.5 22 12 C 22 6.5 17.5 2 12 2 Z M 12 4 C 16 4 19.3 7 19.9 10.9 L 15.8 11.6 C 15.3 10.1 13.8 9 12 9 C 10.2 9 8.7 10.1 8.2 11.6 L 4.1 10.9 C 4.7 7 8 4 12 4 Z M 4.1 13.1 L 8.2 12.4 C 8.6 13.5 9.5 14.4 10.7 14.8 L 9.3 18.7 C 6.5 17.7 4.5 15.6 4.1 13.1 Z M 14.7 18.7 L 13.3 14.8 C 14.5 14.4 15.4 13.5 15.8 12.4 L 19.9 13.1 C 19.5 15.6 17.5 17.7 14.7 18.7 Z" />',
+    user: '<path d="M 12 2 C 14.2 2 16 3.8 16 6 C 16 8.2 14.2 10 12 10 C 9.8 10 8 8.2 8 6 C 8 3.8 9.8 2 12 2 Z M 12 12 C 15.3 12 20 13.7 20 17 L 20 20 L 4 20 L 4 17 C 4 13.7 8.7 12 12 12 Z" />',
+    warning: '<path d="M 14 2 L 6 2 C 4.9 2 4 2.9 4 4 L 4 20 C 4 21.1 4.9 22 6 22 L 18 22 C 19.1 22 20 21.1 20 20 L 20 8 Z M 13 3.5 L 18.5 9 L 13 9 Z M 14.5 16.5 L 13 18 L 10.5 15.5 L 8 18 L 6.5 16.5 L 9 14 L 6.5 11.5 L 8 10 L 10.5 12.5 L 13 10 L 14.5 11.5 L 12 14 Z" />',
+    sync: '<path d="M 12 4 C 16.4 4 20 7.6 20 12 C 20 16.4 16.4 20 12 20 C 8.2 20 5 17.3 4.2 13.8 L 6.3 13.3 C 6.9 16 9.2 18 12 18 C 15.3 18 18 15.3 18 12 C 18 8.7 15.3 6 12 6 C 10.3 6 8.8 6.7 7.7 7.8 L 10 10 L 4 10 L 4 4 L 6.3 6.3 C 7.8 4.9 9.8 4 12 4 Z" />'
+  };
+
+  function renderIconSvg(name, x, y, size, fill) {
+    var iconContent = SVG_ICONS[name] || SVG_ICONS.doc;
+    return '<g transform="translate(' + x + ',' + y + ') scale(' + (size / 24) + ')" fill="' + (fill || "#0284c7") + '">' + iconContent + '</g>';
+  }
+
+  function splitTextLines(text, maxCharsPerLine) {
+    if (!text) return [];
+    var clean = String(text).trim();
+    var limit = maxCharsPerLine || 26;
+    if (clean.length <= limit) return [clean];
+
+    var words = clean.split(/\s+/);
+    var lines = [];
+    var cur = "";
+    for (var w = 0; w < words.length; w++) {
+      var word = words[w];
+      if (!cur) {
+        cur = word;
+      } else if ((cur + " " + word).length <= limit) {
+        cur += " " + word;
+      } else {
+        lines.push(cur);
+        cur = "";
+        if (lines.length === 1) {
+          var rest = words.slice(w).join(" ");
+          lines.push(rest);
+          break;
+        }
+        cur = word;
+      }
+    }
+    if (cur && lines.length < 2) lines.push(cur);
+    return lines;
+  }
+
+  function escapeXml(text) {
+    if (text === null || text === undefined) return "";
+    return String(text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&apos;");
+  }
+
+  function buildSwimlaneInfographicSvg(diagramData) {
+    if (!diagramData || typeof diagramData !== "object") return "";
+
+    var title = diagramData.title ? String(diagramData.title).trim() : "SƠ ĐỒ QUY TRÌNH PHÂN VAI";
+
+    // Xử lý làn bơi (Lanes)
+    var rawLanes = Array.isArray(diagramData.lanes) ? diagramData.lanes : [];
+    var lanes = [];
+    if (rawLanes.length > 0) {
+      for (var li = 0; li < rawLanes.length; li++) {
+        var rl = rawLanes[li];
+        if (typeof rl === "string") {
+          var sub = "";
+          var ic = (li === 0) ? "steering" : (li === rawLanes.length - 1) ? "executive" : "user";
+          var lLow = rl.toLowerCase();
+          if (lLow.indexOf("lái xe") !== -1 || lLow.indexOf("sử") !== -1) {
+            sub = "Phát hiện - Báo cáo";
+            ic = "steering";
+          } else if (lLow.indexOf("thắng") !== -1 || lLow.indexOf("xử lý") !== -1 || lLow.indexOf("triển khai") !== -1) {
+            sub = "Tiếp nhận - Xử lý - Triển khai";
+            ic = "user";
+          } else if (lLow.indexOf("giám đốc") !== -1 || lLow.indexOf("tgđ") !== -1 || lLow.indexOf("lãnh đạo") !== -1) {
+            sub = "Phê duyệt";
+            ic = "executive";
+          }
+          lanes.push({ name: rl, sub: sub, icon: ic });
+        } else if (rl && typeof rl === "object") {
+          lanes.push({
+            name: rl.name || rl.title || ("Vai trò " + (li + 1)),
+            sub: rl.sub || rl.subtitle || "",
+            icon: rl.icon || (li === 0 ? "steering" : li === 1 ? "user" : "executive")
+          });
+        }
+      }
+    } else {
+      lanes = [
+        { name: "Lái xe / Anh Sử", sub: "Phát hiện - Báo cáo", icon: "steering" },
+        { name: "Anh Thắng", sub: "Tiếp nhận - Xử lý - Triển khai", icon: "user" },
+        { name: "Tổng Giám đốc (TGĐ)", sub: "Phê duyệt", icon: "executive" }
+      ];
+    }
+
+    var rawSteps = Array.isArray(diagramData.steps) ? diagramData.steps : [];
+
+    function getStepData(idx, defaultTitle, defaultActor, defaultAction, defaultOutcome, defaultIcon) {
+      var s = (rawSteps && rawSteps[idx]) ? rawSteps[idx] : null;
+      return {
+        step: (s && s.step) ? String(s.step).replace(/^BƯỚC\s*/i, "") : String(idx + 1),
+        title: (s && s.title) ? String(s.title) : defaultTitle,
+        actor: (s && s.actor) ? String(s.actor) : defaultActor,
+        action: (s && s.action) ? String(s.action) : defaultAction,
+        outcome: (s && s.outcome) ? String(s.outcome) : defaultOutcome,
+        icon: (s && s.icon) ? String(s.icon) : defaultIcon
+      };
+    }
+
+    var s1 = getStepData(0, "Tiếp nhận & báo cáo hỏng hóc", "Lái xe / Anh Sử", "Phát hiện sự cố, kiểm tra hiện trạng và báo cho Anh Thắng.", "", "car");
+    var s2 = getStepData(1, "Lập đề xuất chủ trương sửa chữa", "Anh Thắng", "Tiếp nhận thông tin, lập tờ trình xin sửa chữa trình TGĐ.", "", "doc");
+    var s3 = getStepData(2, "TGĐ phê duyệt chủ trương?", "Tổng Giám đốc (TGĐ)", "", "Dừng / bổ sung hồ sơ", "executive");
+    var s4 = getStepData(3, "Tìm đơn vị & lấy báo giá", "Anh Thắng", "Liên hệ gara/nhà cung cấp, khảo sát và thu thập 2–3 báo giá.", "", "search");
+    var s5 = getStepData(4, "TGĐ duyệt báo giá / chọn đơn vị?", "TGĐ", "", "Khảo sát lại / bổ sung báo giá", "executive");
+    var s6 = getStepData(5, "Tiến hành sửa chữa / mua vật tư", "Anh Thắng", "Mang xe đến gara đã duyệt hoặc mua vật tư, thiết bị thay thế.", "", "wrench");
+    var s7 = getStepData(6, "Nghiệm thu hoàn thành sửa chữa", "Anh Sử / Anh Thắng", "Kiểm tra vận hành, xác nhận hoàn thành, lập biên bản nghiệm thu.", "", "check");
+    var s8 = getStepData(7, "Lập hồ sơ thanh quyết toán", "Anh Thắng", "Tập hợp hồ sơ, trình duyệt và thanh toán cho đơn vị sửa chữa.", "", "money");
+
+    var width = 1100;
+    var height = 830;
+    var laneWidth = 340;
+    var laneStartX = [20, 370, 720];
+
+    var svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + width + ' ' + height + '" width="100%" height="100%" style="font-family:\'Segoe UI\', -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif; background-color:#ffffff; border-radius:8px;">\n';
+    
+    svg += '  <defs>\n';
+    svg += '    <marker id="arr-blue" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M 1 1 L 7 4 L 1 7 Z" fill="#0284c7" /></marker>\n';
+    svg += '    <marker id="arr-green" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M 1 1 L 7 4 L 1 7 Z" fill="#16a34a" /></marker>\n';
+    svg += '    <marker id="arr-red" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M 1 1 L 7 4 L 1 7 Z" fill="#dc2626" /></marker>\n';
+    svg += '    <filter id="shadow" x="-3%" y="-3%" width="106%" height="106%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.06"/></filter>\n';
+    svg += '  </defs>\n';
+
+    svg += '  <rect width="' + width + '" height="' + height + '" fill="#ffffff" rx="8" />\n';
+
+    // Header Title
+    svg += '  <g transform="translate(0, 0)">\n';
+    svg += '    <circle cx="46" cy="38" r="18" fill="#e0f2fe" />\n';
+    svg += '    ' + renderIconSvg("car", 34, 26, 24, "#0284c7") + '\n';
+    svg += '    <text x="76" y="44" font-size="20" font-weight="800" fill="#0369a1" letter-spacing="0.5">' + escapeXml(title.toUpperCase()) + '</text>\n';
+    svg += '  </g>\n';
+
+    // Headers cho 3 làn bơi
+    var headerColors = ["#0284c7", "#0284c7", "#0369a1"];
+    for (var i = 0; i < 3; i++) {
+      var lx = laneStartX[i];
+      var lObj = lanes[i] || { name: "Vai trò " + (i + 1), sub: "", icon: "user" };
+      var lBg = headerColors[i] || "#0284c7";
+      svg += '  <g transform="translate(' + lx + ', 68)">\n';
+      svg += '    <rect width="' + laneWidth + '" height="52" rx="6" fill="' + lBg + '" />\n';
+      svg += '    <circle cx="30" cy="26" r="16" fill="rgba(255,255,255,0.2)" />\n';
+      svg += '    ' + renderIconSvg(lObj.icon || "user", 18, 14, 24, "#ffffff") + '\n';
+      svg += '    <text x="56" y="24" fill="#ffffff" font-size="14.5" font-weight="700">' + escapeXml(lObj.name) + '</text>\n';
+      if (lObj.sub) {
+        svg += '    <text x="56" y="42" fill="#e0f2fe" font-size="11.5" font-weight="400">' + escapeXml(lObj.sub) + '</text>\n';
+      }
+      svg += '  </g>\n';
+    }
+
+    // Phân cách cột dọc
+    svg += '  <line x1="360" y1="120" x2="360" y2="' + (height - 20) + '" stroke="#e2e8f0" stroke-width="1.5" stroke-dasharray="6,5" />\n';
+    svg += '  <line x1="710" y1="120" x2="710" y2="' + (height - 20) + '" stroke="#e2e8f0" stroke-width="1.5" stroke-dasharray="6,5" />\n';
+
+    // Nút Bắt đầu
+    svg += '  <g transform="translate(70, 130)">\n';
+    svg += '    <rect width="130" height="26" rx="13" fill="#0284c7" />\n';
+    svg += '    <text x="65" y="17.5" fill="#ffffff" font-size="12" font-weight="700" text-anchor="middle">Bắt đầu</text>\n';
+    svg += '  </g>\n';
+    svg += '  <path d="M 135 156 L 135 174" stroke="#0284c7" stroke-width="2.5" marker-end="url(#arr-blue)" />\n';
+
+    // BƯỚC 1 (Làn 1)
+    var s1TitleLines = splitTextLines(s1.title, 20);
+    var s1ActionLines = splitTextLines(s1.action, 34);
+    svg += '  <g transform="translate(40, 175)" filter="url(#shadow)">\n';
+    svg += '    <rect width="255" height="92" rx="8" fill="#ffffff" stroke="#0284c7" stroke-width="1.5" />\n';
+    svg += '    <circle cx="0" cy="22" r="15" fill="#0284c7" />\n';
+    svg += '    <text x="0" y="27" fill="#ffffff" font-size="13" font-weight="800" text-anchor="middle">' + escapeXml(s1.step) + '</text>\n';
+    svg += '    <circle cx="34" cy="38" r="18" fill="#f0f9ff" />\n';
+    svg += '    ' + renderIconSvg(s1.icon || "car", 22, 26, 24, "#0284c7") + '\n';
+    svg += '    <text x="60" y="26" font-size="12.5" font-weight="700" fill="#0369a1">' + escapeXml(s1TitleLines[0] || s1.title) + '</text>\n';
+    if (s1TitleLines[1]) {
+      svg += '    <text x="60" y="42" font-size="12.5" font-weight="700" fill="#0369a1">' + escapeXml(s1TitleLines[1]) + '</text>\n';
+    }
+    svg += '    <rect x="60" y="48" width="105" height="17" rx="8.5" fill="#e0f2fe" />\n';
+    svg += '    <text x="112" y="60.5" fill="#0284c7" font-size="10" font-weight="600" text-anchor="middle">' + escapeXml(s1.actor) + '</text>\n';
+    if (s1ActionLines[0]) {
+      svg += '    <text x="12" y="77" font-size="10.5" fill="#475569">' + escapeXml(s1ActionLines[0]) + '</text>\n';
+    }
+    if (s1ActionLines[1]) {
+      svg += '    <text x="12" y="89" font-size="10.5" fill="#475569">' + escapeXml(s1ActionLines[1]) + '</text>\n';
+    }
+    svg += '  </g>\n';
+
+    // Mũi tên Bước 1 -> Bước 2
+    svg += '  <path d="M 295 221 L 382 221" stroke="#0284c7" stroke-width="2.5" marker-end="url(#arr-blue)" />\n';
+
+    // BƯỚC 2 (Làn 2)
+    var s2TitleLines = splitTextLines(s2.title, 20);
+    var s2ActionLines = splitTextLines(s2.action, 34);
+    svg += '  <g transform="translate(390, 175)" filter="url(#shadow)">\n';
+    svg += '    <rect width="255" height="92" rx="8" fill="#ffffff" stroke="#0284c7" stroke-width="1.5" />\n';
+    svg += '    <circle cx="0" cy="22" r="15" fill="#0284c7" />\n';
+    svg += '    <text x="0" y="27" fill="#ffffff" font-size="13" font-weight="800" text-anchor="middle">' + escapeXml(s2.step) + '</text>\n';
+    svg += '    <circle cx="34" cy="38" r="18" fill="#f0f9ff" />\n';
+    svg += '    ' + renderIconSvg(s2.icon || "doc", 22, 26, 24, "#0284c7") + '\n';
+    svg += '    <text x="60" y="26" font-size="12.5" font-weight="700" fill="#0369a1">' + escapeXml(s2TitleLines[0] || s2.title) + '</text>\n';
+    if (s2TitleLines[1]) {
+      svg += '    <text x="60" y="42" font-size="12.5" font-weight="700" fill="#0369a1">' + escapeXml(s2TitleLines[1]) + '</text>\n';
+    }
+    svg += '    <rect x="60" y="48" width="85" height="17" rx="8.5" fill="#e0f2fe" />\n';
+    svg += '    <text x="102" y="60.5" fill="#0284c7" font-size="10" font-weight="600" text-anchor="middle">' + escapeXml(s2.actor) + '</text>\n';
+    if (s2ActionLines[0]) {
+      svg += '    <text x="12" y="77" font-size="10.5" fill="#475569">' + escapeXml(s2ActionLines[0]) + '</text>\n';
+    }
+    if (s2ActionLines[1]) {
+      svg += '    <text x="12" y="89" font-size="10.5" fill="#475569">' + escapeXml(s2ActionLines[1]) + '</text>\n';
+    }
+    svg += '  </g>\n';
+
+    // Mũi tên Bước 2 -> Bước 3
+    svg += '  <path d="M 645 221 L 730 221" stroke="#0284c7" stroke-width="2.5" marker-end="url(#arr-blue)" />\n';
+
+    // BƯỚC 3: HÌNH THOI QUYẾT ĐỊNH (Làn 3)
+    var s3TitleLines = splitTextLines(s3.title, 16);
+    svg += '  <g transform="translate(805, 221)" filter="url(#shadow)">\n';
+    svg += '    <polygon points="-75,0 0,-45 75,0 0,45" fill="#ffffff" stroke="#0284c7" stroke-width="2" />\n';
+    svg += '    <circle cx="-68" cy="-28" r="14" fill="#0284c7" />\n';
+    svg += '    <text x="-68" y="-23.5" fill="#ffffff" font-size="12.5" font-weight="800" text-anchor="middle">' + escapeXml(s3.step) + '</text>\n';
+    svg += '    ' + renderIconSvg("executive", -10, -36, 20, "#0284c7") + '\n';
+    svg += '    <text x="0" y="-8" font-size="11.5" font-weight="700" fill="#0369a1" text-anchor="middle">' + escapeXml(s3TitleLines[0] || "TGĐ phê duyệt") + '</text>\n';
+    svg += '    <text x="0" y="6" font-size="11.5" font-weight="700" fill="#0369a1" text-anchor="middle">' + escapeXml(s3TitleLines[1] || "chủ trương?") + '</text>\n';
+    svg += '    <rect x="-55" y="14" width="110" height="15" rx="7.5" fill="#e0f2fe" />\n';
+    svg += '    <text x="0" y="25" fill="#0284c7" font-size="9" font-weight="600" text-anchor="middle">' + escapeXml(s3.actor) + '</text>\n';
+    svg += '  </g>\n';
+
+    // Nhánh 3: "Không" -> Hộp cảnh báo đỏ -> Hồi quy Bước 2
+    svg += '  <text x="898" y="213" fill="#dc2626" font-size="12.5" font-weight="700">Không</text>\n';
+    svg += '  <path d="M 880 221 L 928 221" stroke="#dc2626" stroke-width="2" marker-end="url(#arr-red)" />\n';
+    
+    var s3OutcomeLines = splitTextLines(s3.outcome || "Dừng / bổ sung hồ sơ", 14);
+    svg += '  <g transform="translate(935, 185)" filter="url(#shadow)">\n';
+    svg += '    <rect width="145" height="72" rx="8" fill="#ffffff" stroke="#dc2626" stroke-width="2" />\n';
+    svg += '    ' + renderIconSvg("warning", 10, 24, 24, "#dc2626") + '\n';
+    svg += '    <text x="40" y="32" font-size="11.5" font-weight="700" fill="#dc2626">' + escapeXml(s3OutcomeLines[0] || "Dừng / bổ sung") + '</text>\n';
+    svg += '    <text x="40" y="48" font-size="11.5" font-weight="700" fill="#dc2626">' + escapeXml(s3OutcomeLines[1] || "hồ sơ") + '</text>\n';
+    svg += '  </g>\n';
+
+    svg += '  <path d="M 1007 257 L 1007 296 L 517 296 L 517 274" fill="none" stroke="#dc2626" stroke-width="2" marker-end="url(#arr-red)" />\n';
+    svg += '  <text x="730" y="291" fill="#dc2626" font-size="11.5" font-weight="700" text-anchor="middle">Quay lại bước 2</text>\n';
+
+    // Nhánh 3: "Có" -> Đường xanh vuông góc xuống Bước 4
+    svg += '  <text x="817" y="280" fill="#16a34a" font-size="12.5" font-weight="700">Có</text>\n';
+    svg += '  <path d="M 805 266 L 805 322 L 530 322 L 530 348" fill="none" stroke="#16a34a" stroke-width="2.5" marker-end="url(#arr-green)" />\n';
+
+    // BƯỚC 4 (Làn 2)
+    var s4TitleLines = splitTextLines(s4.title, 26);
+    var s4ActionLines = splitTextLines(s4.action, 34);
+    svg += '  <g transform="translate(390, 355)" filter="url(#shadow)">\n';
+    svg += '    <rect width="255" height="88" rx="8" fill="#ffffff" stroke="#0284c7" stroke-width="1.5" />\n';
+    svg += '    <circle cx="0" cy="22" r="15" fill="#0284c7" />\n';
+    svg += '    <text x="0" y="27" fill="#ffffff" font-size="13" font-weight="800" text-anchor="middle">' + escapeXml(s4.step) + '</text>\n';
+    svg += '    <circle cx="34" cy="38" r="18" fill="#f0f9ff" />\n';
+    svg += '    ' + renderIconSvg(s4.icon || "search", 22, 26, 24, "#0284c7") + '\n';
+    if (s4TitleLines.length > 1) {
+      svg += '    <text x="60" y="22" font-size="12" font-weight="700" fill="#0369a1">' + escapeXml(s4TitleLines[0]) + '</text>\n';
+      svg += '    <text x="60" y="36" font-size="12" font-weight="700" fill="#0369a1">' + escapeXml(s4TitleLines[1]) + '</text>\n';
+      svg += '    <rect x="60" y="42" width="85" height="16" rx="8" fill="#e0f2fe" />\n';
+      svg += '    <text x="102" y="53.5" fill="#0284c7" font-size="9.5" font-weight="600" text-anchor="middle">' + escapeXml(s4.actor) + '</text>\n';
+    } else {
+      svg += '    <text x="60" y="25" font-size="12.5" font-weight="700" fill="#0369a1">' + escapeXml(s4.title) + '</text>\n';
+      svg += '    <rect x="60" y="32" width="85" height="16" rx="8" fill="#e0f2fe" />\n';
+      svg += '    <text x="102" y="43.5" fill="#0284c7" font-size="9.5" font-weight="600" text-anchor="middle">' + escapeXml(s4.actor) + '</text>\n';
+    }
+    if (s4ActionLines[0]) {
+      svg += '    <text x="12" y="66" font-size="10.5" fill="#475569">' + escapeXml(s4ActionLines[0]) + '</text>\n';
+    }
+    if (s4ActionLines[1]) {
+      svg += '    <text x="12" y="79" font-size="10.5" fill="#475569">' + escapeXml(s4ActionLines[1]) + '</text>\n';
+    }
+    svg += '  </g>\n';
+
+    // Mũi tên Bước 4 -> Bước 5
+    svg += '  <path d="M 645 399 L 730 399" stroke="#0284c7" stroke-width="2.5" marker-end="url(#arr-blue)" />\n';
+
+    // BƯỚC 5: HÌNH THOI QUYẾT ĐỊNH (Làn 3)
+    var s5TitleLines = splitTextLines(s5.title, 18);
+    svg += '  <g transform="translate(805, 399)" filter="url(#shadow)">\n';
+    svg += '    <polygon points="-75,0 0,-45 75,0 0,45" fill="#ffffff" stroke="#0284c7" stroke-width="2" />\n';
+    svg += '    <circle cx="-68" cy="-28" r="14" fill="#0284c7" />\n';
+    svg += '    <text x="-68" y="-23.5" fill="#ffffff" font-size="12.5" font-weight="800" text-anchor="middle">' + escapeXml(s5.step) + '</text>\n';
+    svg += '    ' + renderIconSvg("executive", -10, -36, 20, "#0284c7") + '\n';
+    svg += '    <text x="0" y="-8" font-size="11" font-weight="700" fill="#0369a1" text-anchor="middle">' + escapeXml(s5TitleLines[0] || "TGĐ duyệt báo giá /") + '</text>\n';
+    svg += '    <text x="0" y="6" font-size="11" font-weight="700" fill="#0369a1" text-anchor="middle">' + escapeXml(s5TitleLines[1] || "chọn đơn vị?") + '</text>\n';
+    svg += '    <rect x="-40" y="14" width="80" height="15" rx="7.5" fill="#e0f2fe" />\n';
+    svg += '    <text x="0" y="25" fill="#0284c7" font-size="9" font-weight="600" text-anchor="middle">' + escapeXml(s5.actor) + '</text>\n';
+    svg += '  </g>\n';
+
+    // Nhánh 5: "Không" -> Hộp cảnh báo đỏ -> Hồi quy Bước 4
+    svg += '  <text x="898" y="391" fill="#dc2626" font-size="12.5" font-weight="700">Không</text>\n';
+    svg += '  <path d="M 880 399 L 928 399" stroke="#dc2626" stroke-width="2" marker-end="url(#arr-red)" />\n';
+    
+    var s5OutcomeLines = splitTextLines(s5.outcome || "Khảo sát lại / bổ sung báo giá", 16);
+    svg += '  <g transform="translate(935, 363)" filter="url(#shadow)">\n';
+    svg += '    <rect width="145" height="72" rx="8" fill="#ffffff" stroke="#dc2626" stroke-width="2" />\n';
+    svg += '    ' + renderIconSvg("sync", 10, 24, 24, "#dc2626") + '\n';
+    svg += '    <text x="40" y="32" font-size="11.5" font-weight="700" fill="#dc2626">' + escapeXml(s5OutcomeLines[0] || "Khảo sát lại /") + '</text>\n';
+    svg += '    <text x="40" y="48" font-size="11.5" font-weight="700" fill="#dc2626">' + escapeXml(s5OutcomeLines[1] || "bổ sung báo giá") + '</text>\n';
+    svg += '  </g>\n';
+
+    svg += '  <path d="M 1007 435 L 1007 475 L 545 475 L 545 450" fill="none" stroke="#dc2626" stroke-width="2" marker-end="url(#arr-red)" />\n';
+    svg += '  <text x="815" y="470" fill="#dc2626" font-size="11.5" font-weight="700" text-anchor="middle">Quay lại bước 4</text>\n';
+
+    // Nhánh 5: "Có" -> Đường xanh vuông góc vào Bước 6
+    svg += '  <text x="817" y="458" fill="#16a34a" font-size="12.5" font-weight="700">Có</text>\n';
+    svg += '  <path d="M 805 444 L 805 528 L 652 528" fill="none" stroke="#16a34a" stroke-width="2.5" marker-end="url(#arr-green)" />\n';
+
+    // BƯỚC 6 (Làn 2)
+    var s6ActionLines = splitTextLines(s6.action, 34);
+    svg += '  <g transform="translate(390, 492)" filter="url(#shadow)">\n';
+    svg += '    <rect width="255" height="74" rx="8" fill="#ffffff" stroke="#0284c7" stroke-width="1.5" />\n';
+    svg += '    <circle cx="0" cy="20" r="15" fill="#0284c7" />\n';
+    svg += '    <text x="0" y="25" fill="#ffffff" font-size="13" font-weight="800" text-anchor="middle">' + escapeXml(s6.step) + '</text>\n';
+    svg += '    <circle cx="34" cy="34" r="16" fill="#f0f9ff" />\n';
+    svg += '    ' + renderIconSvg(s6.icon || "wrench", 24, 24, 20, "#0284c7") + '\n';
+    svg += '    <text x="58" y="24" font-size="12" font-weight="700" fill="#0369a1">' + escapeXml(s6.title) + '</text>\n';
+    svg += '    <rect x="58" y="30" width="80" height="15" rx="7.5" fill="#e0f2fe" />\n';
+    svg += '    <text x="98" y="41" fill="#0284c7" font-size="9.5" font-weight="600" text-anchor="middle">' + escapeXml(s6.actor) + '</text>\n';
+    if (s6ActionLines[0]) {
+      svg += '    <text x="12" y="58" font-size="10.5" fill="#475569">' + escapeXml(s6ActionLines[0]) + '</text>\n';
+    }
+    if (s6ActionLines[1]) {
+      svg += '    <text x="12" y="69" font-size="10.5" fill="#475569">' + escapeXml(s6ActionLines[1]) + '</text>\n';
+    }
+    svg += '  </g>\n';
+
+    // Mũi tên Bước 6 -> Bước 7 (Thẳng đứng)
+    svg += '  <path d="M 517 566 L 517 588" stroke="#0284c7" stroke-width="2.5" marker-end="url(#arr-blue)" />\n';
+
+    // BƯỚC 7 (Làn 2)
+    var s7ActionLines = splitTextLines(s7.action, 34);
+    svg += '  <g transform="translate(390, 594)" filter="url(#shadow)">\n';
+    svg += '    <rect width="255" height="74" rx="8" fill="#ffffff" stroke="#0284c7" stroke-width="1.5" />\n';
+    svg += '    <circle cx="0" cy="20" r="15" fill="#0284c7" />\n';
+    svg += '    <text x="0" y="25" fill="#ffffff" font-size="13" font-weight="800" text-anchor="middle">' + escapeXml(s7.step) + '</text>\n';
+    svg += '    <circle cx="34" cy="34" r="16" fill="#f0f9ff" />\n';
+    svg += '    ' + renderIconSvg(s7.icon || "check", 24, 24, 20, "#0284c7") + '\n';
+    svg += '    <text x="58" y="24" font-size="12" font-weight="700" fill="#0369a1">' + escapeXml(s7.title) + '</text>\n';
+    svg += '    <rect x="58" y="30" width="115" height="15" rx="7.5" fill="#e0f2fe" />\n';
+    svg += '    <text x="115" y="41" fill="#0284c7" font-size="9.5" font-weight="600" text-anchor="middle">' + escapeXml(s7.actor) + '</text>\n';
+    if (s7ActionLines[0]) {
+      svg += '    <text x="12" y="58" font-size="10.5" fill="#475569">' + escapeXml(s7ActionLines[0]) + '</text>\n';
+    }
+    if (s7ActionLines[1]) {
+      svg += '    <text x="12" y="69" font-size="10.5" fill="#475569">' + escapeXml(s7ActionLines[1]) + '</text>\n';
+    }
+    svg += '  </g>\n';
+
+    // Mũi tên Bước 7 -> Bước 8 (Thẳng đứng)
+    svg += '  <path d="M 517 668 L 517 690" stroke="#0284c7" stroke-width="2.5" marker-end="url(#arr-blue)" />\n';
+
+    // BƯỚC 8 (Làn 2)
+    var s8ActionLines = splitTextLines(s8.action, 34);
+    svg += '  <g transform="translate(390, 696)" filter="url(#shadow)">\n';
+    svg += '    <rect width="255" height="74" rx="8" fill="#ffffff" stroke="#0284c7" stroke-width="1.5" />\n';
+    svg += '    <circle cx="0" cy="20" r="15" fill="#0284c7" />\n';
+    svg += '    <text x="0" y="25" fill="#ffffff" font-size="13" font-weight="800" text-anchor="middle">' + escapeXml(s8.step) + '</text>\n';
+    svg += '    <circle cx="34" cy="34" r="16" fill="#f0f9ff" />\n';
+    svg += '    ' + renderIconSvg(s8.icon || "money", 24, 24, 20, "#0284c7") + '\n';
+    svg += '    <text x="58" y="24" font-size="12" font-weight="700" fill="#0369a1">' + escapeXml(s8.title) + '</text>\n';
+    svg += '    <rect x="58" y="30" width="80" height="15" rx="7.5" fill="#e0f2fe" />\n';
+    svg += '    <text x="98" y="41" fill="#0284c7" font-size="9.5" font-weight="600" text-anchor="middle">' + escapeXml(s8.actor) + '</text>\n';
+    if (s8ActionLines[0]) {
+      svg += '    <text x="12" y="58" font-size="10.5" fill="#475569">' + escapeXml(s8ActionLines[0]) + '</text>\n';
+    }
+    if (s8ActionLines[1]) {
+      svg += '    <text x="12" y="69" font-size="10.5" fill="#475569">' + escapeXml(s8ActionLines[1]) + '</text>\n';
+    }
+    svg += '  </g>\n';
+
+    // Mũi tên Bước 8 -> "Hoàn tất quy trình"
+    svg += '  <path d="M 645 733 L 788 733" stroke="#0284c7" stroke-width="2.5" marker-end="url(#arr-blue)" />\n';
+
+    // HUY HIỆU HOÀN TẤT QUY TRÌNH (Làn 3)
+    svg += '  <g transform="translate(800, 711)" filter="url(#shadow)">\n';
+    svg += '    <line x1="-30" y1="14" x2="-14" y2="18" stroke="#0284c7" stroke-width="2.5" stroke-linecap="round" />\n';
+    svg += '    <line x1="-35" y1="22" x2="-16" y2="22" stroke="#0284c7" stroke-width="2.5" stroke-linecap="round" />\n';
+    svg += '    <line x1="-30" y1="30" x2="-14" y2="26" stroke="#0284c7" stroke-width="2.5" stroke-linecap="round" />\n';
+    svg += '    <line x1="214" y1="18" x2="230" y2="14" stroke="#0284c7" stroke-width="2.5" stroke-linecap="round" />\n';
+    svg += '    <line x1="216" y1="22" x2="235" y2="22" stroke="#0284c7" stroke-width="2.5" stroke-linecap="round" />\n';
+    svg += '    <line x1="214" y1="26" x2="230" y2="30" stroke="#0284c7" stroke-width="2.5" stroke-linecap="round" />\n';
+    svg += '    <rect width="200" height="44" rx="22" fill="#0284c7" />\n';
+    svg += '    <circle cx="28" cy="22" r="14" fill="#ffffff" />\n';
+    svg += '    <path d="M 22 22 L 26 26 L 35 17" fill="none" stroke="#0284c7" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />\n';
+    svg += '    <text x="114" y="27" fill="#ffffff" font-size="13.5" font-weight="700" text-anchor="middle">Hoàn tất quy trình</text>\n';
+    svg += '  </g>\n';
+
+    svg += '</svg>';
+    return svg;
+  }
+
+  function applyInsertProcessDiagram(diagramData, options) {
+    var html = buildProcessDiagramHtml(diagramData);
+    if (!html) {
+      throw new Error("Không có dữ liệu hợp lệ để tạo sơ đồ quy trình.");
+    }
+    var run = assertWord(options);
+    return run(function (context) {
+      var selection = context.document.getSelection();
+      var insertLoc = root.Word && root.Word.InsertLocation ? root.Word.InsertLocation.after : "After";
+
+      if (typeof selection.insertHtml === "function") {
+        selection.insertHtml(html, insertLoc);
+      } else {
+        var fallbackText = (diagramData.title ? (diagramData.title + "\n\n") : "");
+        if (Array.isArray(diagramData.steps)) {
+          diagramData.steps.forEach(function (st) {
+            fallbackText += (st.step || "BƯỚC") + ": " + (st.title || "") + "\n";
+            if (st.actor) fallbackText += "  • Nhân sự: " + st.actor + "\n";
+            if (st.action) fallbackText += "  • Hành động: " + st.action + "\n";
+            if (st.outcome) fallbackText += "  • Đầu ra: " + st.outcome + "\n";
+            fallbackText += "  ↓\n";
+          });
+        }
+        selection.insertText(fallbackText, insertLoc);
+      }
+
+      return context.sync().then(function () {
+        return { success: true, action: "insertProcessDiagram", htmlApplied: true, stepCount: diagramData.steps ? diagramData.steps.length : 0 };
+      });
+    });
+  }
+
+  function applyInsertImage(base64Image, options) {
+    if (!base64Image || typeof base64Image !== "string") {
+      throw new Error("Dữ liệu ảnh base64 không hợp lệ.");
+    }
+    var cleanBase64 = base64Image.replace(/^data:image\/[a-zA-Z0-9\+\-\.]+;base64,/, "").trim();
+    if (!cleanBase64) {
+      throw new Error("Dữ liệu ảnh base64 không hợp lệ.");
+    }
+    var run = assertWord(options);
+    return run(function (context) {
+      var selection = context.document.getSelection();
+      var insertLoc = root.Word && root.Word.InsertLocation ? root.Word.InsertLocation.after : "After";
+      if (typeof selection.insertInlinePictureFromBase64 !== "function") {
+        throw new Error("Phiên bản Word hiện tại không hỗ trợ chèn ảnh inline từ Base64.");
+      }
+      var picture = selection.insertInlinePictureFromBase64(cleanBase64, insertLoc);
+      if (options && typeof options.width === "number" && options.width > 0) {
+        picture.width = options.width;
+      }
+      if (options && typeof options.height === "number" && options.height > 0) {
+        picture.height = options.height;
+      }
+      if (options && options.altTextTitle) {
+        picture.altTextTitle = String(options.altTextTitle);
+      }
+      if (options && options.altTextDescription) {
+        picture.altTextDescription = String(options.altTextDescription);
+      }
+      return context.sync().then(function () {
+        return { success: true, action: "insertImage" };
+      });
+    });
+  }
+
+  function searchExactMatches(findText, options) {
+    var run = assertWord(options);
+    return run(function (context) {
+      var searchResults = context.document.body.search(findText, { matchCase: false, matchWholeWord: false });
+      searchResults.load(["text"]);
+      return context.sync().then(function () {
+        return {
+          findText: findText,
+          count: searchResults.items.length
+        };
+      });
+    });
+  }
+
+  function applyReplaceExactMatch(findText, replaceText, occurrenceIndex, options) {
+    var run = assertWord(options);
+    return run(function (context) {
+      var cleanFind = findText.trim();
+      var searchResults = context.document.body.search(cleanFind, { matchCase: false, matchWholeWord: false });
+      searchResults.load(["text"]);
+      
+      return context.sync().then(function () {
+        var insertLoc = root.Word && root.Word.InsertLocation ? root.Word.InsertLocation.replace : "Replace";
+
+        if (searchResults.items && searchResults.items.length > 0) {
+          var idx = typeof occurrenceIndex === "number" ? occurrenceIndex : 0;
+          if (idx < 0 || idx >= searchResults.items.length) idx = 0;
+          var targetItem = searchResults.items[idx];
+          var targetParas = targetItem.paragraphs;
+          var canLoadFont = false;
+          try {
+            targetParas.load(["isListItem"]);
+          } catch (_) {}
+          if (targetItem.font && typeof targetItem.font.load === "function") {
+            try {
+              targetItem.font.load(["name", "size", "bold", "italic", "color"]);
+              canLoadFont = true;
+            } catch (_) {}
+          }
+
+          return context.sync().then(function () {
+            var isList = targetParas.items && targetParas.items.length > 0 && !!targetParas.items[0].isListItem;
+            var isInline = isInlineSnippet(replaceText);
+
+            var origFontName = (canLoadFont && targetItem.font && targetItem.font.name) ? targetItem.font.name : "Times New Roman";
+            var origFontSize = (canLoadFont && targetItem.font && typeof targetItem.font.size === "number" && targetItem.font.size > 0) ? targetItem.font.size : 13;
+            var origBold = canLoadFont && targetItem.font && targetItem.font.bold;
+            var origItalic = canLoadFont && targetItem.font && targetItem.font.italic;
+            var origColor = (canLoadFont && targetItem.font && targetItem.font.color) ? targetItem.font.color : "#000000";
+
+            var insertedRange = null;
+            if (isList || isInline) {
+              var cleanText = isList ? cleanListPrefix(replaceText) : replaceText;
+              var inlineHtml = '<span style="font-family:&quot;' + origFontName + '&quot;, Times, serif; mso-ascii-font-family:&quot;' + origFontName + '&quot;; mso-hansi-font-family:&quot;' + origFontName + '&quot;; mso-bidi-font-family:&quot;' + origFontName + '&quot;; font-size:' + origFontSize + 'pt; color:' + origColor + ';' + (origItalic ? ' font-style:italic;' : '') + (origBold ? ' font-weight:bold;' : '') + '">' + formatInlineText(cleanText) + '</span>';
+              if (typeof targetItem.insertHtml === "function") {
+                try {
+                  insertedRange = targetItem.insertHtml(inlineHtml, insertLoc);
+                } catch (_) {
+                  insertedRange = targetItem.insertText(cleanText, insertLoc);
+                }
+              } else {
+                insertedRange = targetItem.insertText(cleanText, insertLoc);
+              }
+            } else {
+              var html = textToWordHtml(replaceText);
+              if (typeof targetItem.insertHtml === "function") {
+                try {
+                  insertedRange = targetItem.insertHtml(html, insertLoc);
+                } catch (_) {
+                  insertedRange = targetItem.insertText(replaceText, insertLoc);
+                }
+              } else {
+                insertedRange = targetItem.insertText(replaceText, insertLoc);
+              }
+            }
+
+            if (insertedRange && insertedRange.font) {
+              try {
+                insertedRange.font.name = origFontName;
+                insertedRange.font.size = origFontSize;
+                if (origItalic) insertedRange.font.italic = true;
+              } catch (_) {}
+            } else if (targetItem.font) {
+              try {
+                targetItem.font.name = origFontName;
+                targetItem.font.size = origFontSize;
+                if (origItalic) targetItem.font.italic = true;
+              } catch (_) {}
+            }
+
+            return context.sync().catch(function (syncErr) {
+              if (syncErr && (syncErr.code === "InvalidArgument" || /InvalidArgument/i.test(syncErr.message || ""))) {
+                var fallbackText = isList ? cleanListPrefix(replaceText) : replaceText;
+                targetItem.insertText(fallbackText, insertLoc);
+                if (targetItem.font) {
+                  try {
+                    targetItem.font.name = origFontName;
+                    targetItem.font.size = origFontSize;
+                  } catch (_) {}
+                }
+                return context.sync();
+              }
+              throw syncErr;
+            }).then(function () {
+              return { success: true, action: "replaceExactMatch", occurrenceIndex: idx, totalFound: searchResults.items.length, isListPreserved: isList };
+            });
+          });
+        }
+
+        if (cleanFind.length > 40) {
+          var shortFind = cleanFind.substring(0, 40).trim();
+          var fallbackSearch = context.document.body.search(shortFind, { matchCase: false, matchWholeWord: false });
+          fallbackSearch.load(["text"]);
+          return context.sync().then(function () {
+            if (fallbackSearch.items && fallbackSearch.items.length > 0) {
+              var targetItemFallback = fallbackSearch.items[0];
+              var targetParasFb = targetItemFallback.paragraphs;
+              var canLoadFontFb = false;
+              try { targetParasFb.load(["isListItem"]); } catch (_) {}
+              if (targetItemFallback.font && typeof targetItemFallback.font.load === "function") {
+                try {
+                  targetItemFallback.font.load(["name", "size", "bold", "italic", "color"]);
+                  canLoadFontFb = true;
+                } catch (_) {}
+              }
+
+              return context.sync().then(function () {
+                var isListFb = targetParasFb.items && targetParasFb.items.length > 0 && !!targetParasFb.items[0].isListItem;
+                var isInlineFb = isInlineSnippet(replaceText);
+                var origFontNameFb = (canLoadFontFb && targetItemFallback.font && targetItemFallback.font.name) ? targetItemFallback.font.name : "Times New Roman";
+                var origFontSizeFb = (canLoadFontFb && targetItemFallback.font && typeof targetItemFallback.font.size === "number" && targetItemFallback.font.size > 0) ? targetItemFallback.font.size : 13;
+                var origBoldFb = canLoadFontFb && targetItemFallback.font && targetItemFallback.font.bold;
+                var origItalicFb = canLoadFontFb && targetItemFallback.font && targetItemFallback.font.italic;
+                var origColorFb = (canLoadFontFb && targetItemFallback.font && targetItemFallback.font.color) ? targetItemFallback.font.color : "#000000";
+
+                var insertedFb = null;
+                if (isListFb || isInlineFb) {
+                  var cleanTextFb = isListFb ? cleanListPrefix(replaceText) : replaceText;
+                  var inlineHtmlFb = '<span style="font-family:&quot;' + origFontNameFb + '&quot;, Times, serif; mso-ascii-font-family:&quot;' + origFontNameFb + '&quot;; mso-hansi-font-family:&quot;' + origFontNameFb + '&quot;; mso-bidi-font-family:&quot;' + origFontNameFb + '&quot;; font-size:' + origFontSizeFb + 'pt; color:' + origColorFb + ';' + (origItalicFb ? ' font-style:italic;' : '') + (origBoldFb ? ' font-weight:bold;' : '') + '">' + formatInlineText(cleanTextFb) + '</span>';
+                  if (typeof targetItemFallback.insertHtml === "function") {
+                    try {
+                      insertedFb = targetItemFallback.insertHtml(inlineHtmlFb, insertLoc);
+                    } catch (_) {
+                      insertedFb = targetItemFallback.insertText(cleanTextFb, insertLoc);
+                    }
+                  } else {
+                    insertedFb = targetItemFallback.insertText(cleanTextFb, insertLoc);
+                  }
+                } else {
+                  var fallbackHtml = textToWordHtml(replaceText);
+                  if (typeof targetItemFallback.insertHtml === "function") {
+                    try {
+                      insertedFb = targetItemFallback.insertHtml(fallbackHtml, insertLoc);
+                    } catch (_) {
+                      insertedFb = targetItemFallback.insertText(replaceText, insertLoc);
+                    }
+                  } else {
+                    insertedFb = targetItemFallback.insertText(replaceText, insertLoc);
+                  }
+                }
+
+                if (insertedFb && insertedFb.font) {
+                  try {
+                    insertedFb.font.name = origFontNameFb;
+                    insertedFb.font.size = origFontSizeFb;
+                    if (origItalicFb) insertedFb.font.italic = true;
+                  } catch (_) {}
+                } else if (targetItemFallback.font) {
+                  try {
+                    targetItemFallback.font.name = origFontNameFb;
+                    targetItemFallback.font.size = origFontSizeFb;
+                    if (origItalicFb) targetItemFallback.font.italic = true;
+                  } catch (_) {}
+                }
+
+                return context.sync().catch(function (syncErrFb) {
+                  if (syncErrFb && (syncErrFb.code === "InvalidArgument" || /InvalidArgument/i.test(syncErrFb.message || ""))) {
+                    var fbClean = isListFb ? cleanListPrefix(replaceText) : replaceText;
+                    targetItemFallback.insertText(fbClean, insertLoc);
+                    if (targetItemFallback.font) {
+                      try {
+                        targetItemFallback.font.name = origFontNameFb;
+                        targetItemFallback.font.size = origFontSizeFb;
+                      } catch (_) {}
+                    }
+                    return context.sync();
+                  }
+                  throw syncErrFb;
+                }).then(function () {
+                  return { success: true, action: "replaceExactMatch", fallback: true };
+                });
+              });
+            }
+            throw new Error("Không tìm thấy đoạn: '" + cleanFind.substring(0, 35) + "...' trong văn bản Word.");
+          });
+        }
+
+        throw new Error("Không tìm thấy cụm từ '" + cleanFind + "' trong văn bản Word.");
+      });
+    });
+  }
+
+  function applyFormatSelection(format, options) {
+    var run = assertWord(options);
+    return run(function (context) {
+      var selection = context.document.getSelection();
+      if (!format) return context.sync().then(function () { return { success: true }; });
+
+      if (typeof format.bold === "boolean") selection.font.bold = format.bold;
+      if (typeof format.italic === "boolean") selection.font.italic = format.italic;
+      if (format.heading && typeof format.heading === "string") {
+        try { selection.style = format.heading; } catch (_) {}
+      }
+      return context.sync().then(function () {
+        return { success: true, action: "formatSelection", format: format };
+      });
+    });
+  }
+
+  function applyStandardFormatWord(options, runnerOptions) {
+    var run = assertWord((runnerOptions && runnerOptions.run) ? runnerOptions : options);
+    return run(function (context) {
+      var doc = context.document;
+      var body = doc.body;
+      var paragraphs = body.paragraphs;
+      try {
+        paragraphs.load(["style", "text", "isListItem"]);
+      } catch (_) {
+        try {
+          paragraphs.load(["style", "text"]);
+        } catch (_) {}
+      }
+
+      var tables = body.tables;
+      try {
+        tables.load(["rowCount"]);
+      } catch (_) {}
+
+      return context.sync().then(function () {
+        var fontName = (options && options.fontName) || "Times New Roman";
+        var lineSpacing = (options && typeof options.lineSpacing === "number") ? options.lineSpacing : 18;
+        if (lineSpacing <= 3) lineSpacing = Math.round(lineSpacing * 14.4);
+        var spaceAfter = (options && typeof options.spaceAfter === "number") ? options.spaceAfter : 6;
+        var cleanSpaces = !options || options.cleanSpaces !== false;
+        var autofitTables = !options || options.autofit !== false;
+
+        var paraCount = paragraphs.items ? paragraphs.items.length : 0;
+        var headingCount = 0;
+        var cleanedSpacesCount = 0;
+
+        try {
+          if (body && body.font) {
+            body.font.name = fontName;
+          }
+        } catch (_) {}
+
+        for (var i = 0; i < paraCount; i++) {
+          var p = paragraphs.items[i];
+          var pText = p.text || "";
+          var style = String(p.style || "").toLowerCase();
+          var pFont = p.font;
+          if (!pFont) {
+            try { p.font = {}; } catch (_) {}
+            pFont = p.font || {};
+          }
+          var pFmt = p.paragraphFormat || p.format;
+          if (!pFmt) {
+            try { p.paragraphFormat = {}; } catch (_) {}
+            pFmt = p.paragraphFormat || p.format || {};
+          }
+
+          // 1. Đồng bộ Font chữ toàn bộ văn bản
+          if (pFont) {
+            pFont.name = fontName;
+          }
+
+          // 2. Cỡ chữ và khoảng cách phân cấp theo Heading / Tiêu đề
+          if (/heading\s*1|tiêu\s*đề\s*1/i.test(style)) {
+            if (pFont) {
+              pFont.size = 14;
+              pFont.bold = true;
+            }
+            if (pFmt) {
+              pFmt.spaceBefore = 12;
+              pFmt.spaceAfter = 6;
+              pFmt.lineSpacing = lineSpacing;
+            }
+            headingCount++;
+          } else if (/heading\s*2|tiêu\s*đề\s*2/i.test(style)) {
+            if (pFont) {
+              pFont.size = 13;
+              pFont.bold = true;
+            }
+            if (pFmt) {
+              pFmt.spaceBefore = 9;
+              pFmt.spaceAfter = 4;
+              pFmt.lineSpacing = lineSpacing;
+            }
+            headingCount++;
+          } else if (/heading\s*3|tiêu\s*đề\s*3/i.test(style)) {
+            if (pFont) {
+              pFont.size = 13;
+              pFont.bold = true;
+              pFont.italic = true;
+            }
+            if (pFmt) {
+              pFmt.spaceBefore = 6;
+              pFmt.spaceAfter = 3;
+              pFmt.lineSpacing = lineSpacing;
+            }
+            headingCount++;
+          } else if (/title|tiêu\s*đề\s*chính/i.test(style)) {
+            if (pFont) {
+              pFont.size = 16;
+              pFont.bold = true;
+            }
+            if (pFmt) {
+              pFmt.spaceBefore = 12;
+              pFmt.spaceAfter = 12;
+              pFmt.lineSpacing = lineSpacing;
+            }
+            headingCount++;
+          } else {
+            // Nội dung văn bản thông thường (Chuẩn thể thức hành chính: 13pt, giãn dòng 1.25, giãn đoạn 6pt)
+            if (pFont && !p.isListItem) {
+              pFont.size = 13;
+            }
+            if (pFmt) {
+              pFmt.lineSpacing = lineSpacing;
+              pFmt.spaceBefore = 0;
+              pFmt.spaceAfter = spaceAfter;
+
+              if (root.Word && root.Word.Alignment && root.Word.Alignment.justified) {
+                try { pFmt.alignment = root.Word.Alignment.justified; } catch (_) {}
+              } else {
+                try { pFmt.alignment = "Justified"; } catch (_) {}
+              }
+            }
+          }
+        }
+
+        // 3. Tự động căn chỉnh bảng biểu vừa vặn trang và căn giữa
+        var tableCount = tables.items ? tables.items.length : 0;
+        if (tableCount > 0) {
+          for (var t = 0; t < tableCount; t++) {
+            var tbl = tables.items[t];
+            try {
+              if (tbl && tbl.font) tbl.font.name = fontName;
+            } catch (_) {}
+            if (autofitTables) {
+              try {
+                tbl.alignment = (root.Word && root.Word.Alignment && root.Word.Alignment.centered) ? root.Word.Alignment.centered : "Center";
+              } catch (_) {}
+              try {
+                if (typeof tbl.distributeColumns === "function") {
+                  tbl.distributeColumns();
+                }
+              } catch (_) {}
+            }
+          }
+        }
+
+        return context.sync().then(function () {
+          // 4. Xóa khoảng trắng thừa (Double spaces lặp lại)
+          if (cleanSpaces && typeof body.search === "function") {
+            try {
+              var spaceSearch = body.search("  ", { matchCase: false, matchWholeWord: false });
+              spaceSearch.load("items");
+              return context.sync().then(function () {
+                if (spaceSearch.items && spaceSearch.items.length > 0) {
+                  cleanedSpacesCount = spaceSearch.items.length;
+                  for (var s = 0; s < spaceSearch.items.length; s++) {
+                    try { spaceSearch.items[s].insertText(" ", "Replace"); } catch (_) {}
+                  }
+                  return context.sync();
+                }
+              }).then(function () {
+                return {
+                  success: true,
+                  action: "standardizeFormatting",
+                  host: "Word",
+                  paragraphsFormatted: paraCount,
+                  headingsStandardized: headingCount,
+                  tablesStandardized: tableCount,
+                  cleanedSpaces: cleanedSpacesCount,
+                  fontApplied: fontName
+                };
+              });
+            } catch (_) {}
+          }
+
+          return {
+            success: true,
+            action: "standardizeFormatting",
+            host: "Word",
+            paragraphsFormatted: paraCount,
+            headingsStandardized: headingCount,
+            tablesStandardized: tableCount,
+            cleanedSpaces: cleanedSpacesCount,
+            fontApplied: fontName
+          };
+        });
+      });
+    });
+  }
+
+  var WordEditAdapter = {
+    applyReplaceSelection: applyReplaceSelection,
+    applyInsertAfterSelection: applyInsertAfterSelection,
+    applyInsertProcessDiagram: applyInsertProcessDiagram,
+    applyInsertImage: applyInsertImage,
+    buildProcessDiagramHtml: buildProcessDiagramHtml,
+    buildSwimlaneInfographicSvg: buildSwimlaneInfographicSvg,
+    searchExactMatches: searchExactMatches,
+    applyReplaceExactMatch: applyReplaceExactMatch,
+    applyFormatSelection: applyFormatSelection,
+    applyStandardFormatWord: applyStandardFormatWord,
+    standardizeFormatting: applyStandardFormatWord,
+    textToWordHtml: textToWordHtml,
+    cleanListPrefix: cleanListPrefix
+  };
+
+  OfficeTools.WordEditAdapter = WordEditAdapter;
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = WordEditAdapter;
+  }
+}(typeof globalThis !== "undefined" ? globalThis : this));

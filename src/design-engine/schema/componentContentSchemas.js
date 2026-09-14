@@ -1,0 +1,506 @@
+"use strict";
+
+const { z } = require("zod");
+
+// 1. VOCABULARY
+const VocabularyContentSchema = z.object({
+  items: z.array(
+    z.object({
+      word: z.string().min(1),
+      meaning: z.string().optional().default(""),
+      example: z.string().optional().default(""),
+      visualQuery: z.string().optional()
+    })
+  ).min(2).max(6)
+});
+
+function normalizeVocabularyContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+  const rawList = Array.isArray(raw.items)
+    ? raw.items
+    : (Array.isArray(raw.words) ? raw.words : []);
+
+  let items = rawList.map((item, idx) => {
+    if (typeof item === "string") {
+      return { word: item.trim(), meaning: "", example: "", visualQuery: item.trim() };
+    }
+    const word = String(item.word || item.term || item.keyword || `Từ ${idx + 1}`).trim();
+    const meaning = String(item.meaning || item.definition || item.desc || "").trim();
+    const example = String(item.example || item.pinyin || item.exampleSentence || "").trim();
+    const visualQuery = item.visualQuery || word;
+    return { word, meaning, example, visualQuery };
+  });
+
+  if (items.length === 0) {
+    if (raw.rawText) {
+      const lines = String(raw.rawText).split("\n").map(l => l.trim()).filter(Boolean);
+      items = lines.map(l => ({ word: l, meaning: "", example: "", visualQuery: l }));
+    }
+  }
+
+  if (items.length < 2) {
+    items.push({ word: "Từ vựng 1", meaning: "Nghĩa của từ vựng 1", example: "Ví dụ minh họa 1", visualQuery: "Từ vựng 1" });
+    if (items.length < 2) {
+      items.push({ word: "Từ vựng 2", meaning: "Nghĩa của từ vựng 2", example: "Ví dụ minh họa 2", visualQuery: "Từ vựng 2" });
+    }
+  }
+
+  return { items: items.slice(0, 6) };
+}
+
+// 2. PROCESS_3_STEP
+const Process3StepContentSchema = z.object({
+  steps: z.array(
+    z.object({
+      title: z.string().min(1),
+      description: z.string().optional().default(""),
+      visualQuery: z.string().optional()
+    })
+  ).length(3)
+});
+
+function normalizeProcess3StepContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+
+  let steps = [];
+
+  // Check legacy step1Title, step1Desc format
+  if (raw.step1Title || raw.step2Title || raw.step3Title) {
+    steps = [
+      {
+        title: String(raw.step1Title || "Bước 1").trim(),
+        description: String(raw.step1Desc || raw.step1Description || "").trim(),
+        visualQuery: raw.step1Title
+      },
+      {
+        title: String(raw.step2Title || "Bước 2").trim(),
+        description: String(raw.step2Desc || raw.step2Description || "").trim(),
+        visualQuery: raw.step2Title
+      },
+      {
+        title: String(raw.step3Title || "Bước 3").trim(),
+        description: String(raw.step3Desc || raw.step3Description || "").trim(),
+        visualQuery: raw.step3Title
+      }
+    ];
+  } else if (Array.isArray(raw.steps)) {
+    steps = raw.steps.map((s, idx) => {
+      if (typeof s === "string") return { title: s.trim(), description: "", visualQuery: s.trim() };
+      return {
+        title: String(s.title || s.name || `Bước ${idx + 1}`).trim(),
+        description: String(s.description || s.desc || "").trim(),
+        visualQuery: s.visualQuery || s.title
+      };
+    });
+  }
+
+  while (steps.length < 3) {
+    const num = steps.length + 1;
+    steps.push({ title: `Bước ${num}`, description: `Mô tả các thao tác bước ${num}.`, visualQuery: `Bước ${num}` });
+  }
+
+  return { steps: steps.slice(0, 3) };
+}
+
+// 3. QUIZ_4_OPTIONS
+const Quiz4OptionsContentSchema = z.object({
+  question: z.string().min(1),
+  answers: z.array(
+    z.object({
+      id: z.string().optional(),
+      text: z.string().min(1),
+      correct: z.boolean().default(false)
+    })
+  ).length(4),
+  explanation: z.string().optional()
+});
+
+function normalizeQuiz4OptionsContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+  const question = String(raw.question || raw.prompt || "Em hãy quan sát và chọn đáp án đúng nhất:").trim();
+  const explanation = raw.explanation ? String(raw.explanation).trim() : undefined;
+
+  let answers = [];
+
+  if (Array.isArray(raw.answers) && raw.answers.length > 0) {
+    answers = raw.answers.map((a, i) => {
+      const id = a.id || String.fromCharCode(65 + i);
+      if (typeof a === "string") {
+        return { id, text: a.trim(), correct: i === 0 };
+      }
+      return {
+        id,
+        text: String(a.text || a.option || `Đáp án ${id}`).trim(),
+        correct: Boolean(a.correct)
+      };
+    });
+  } else if (Array.isArray(raw.options)) {
+    const correctIdx = raw.correctAnswerIndex !== undefined
+      ? Number(raw.correctAnswerIndex)
+      : (typeof raw.correctAnswer === "string" ? ["a", "b", "c", "d"].indexOf(raw.correctAnswer.toLowerCase().charAt(0)) : 0);
+
+    answers = raw.options.map((opt, i) => ({
+      id: String.fromCharCode(65 + i),
+      text: String(opt).trim(),
+      correct: i === correctIdx
+    }));
+  }
+
+  while (answers.length < 4) {
+    const id = String.fromCharCode(65 + answers.length);
+    answers.push({ id, text: `Lựa chọn ${id}`, correct: false });
+  }
+
+  return {
+    question,
+    answers: answers.slice(0, 4),
+    explanation
+  };
+}
+
+// 4. LETTER_DISCOVERY
+const LetterDiscoveryContentSchema = z.object({
+  letter: z.string().min(1),
+  uppercaseLetter: z.string().optional(),
+  keyword: z.string().min(1),
+  composition: z.string().optional(),
+  pronunciationHint: z.string().optional(),
+  visualQuery: z.string().optional()
+});
+
+function normalizeLetterDiscoveryContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+  const letter = String(raw.letter || raw.keyword || "n").trim();
+  const keyword = String(raw.example || raw.keyword || raw.exampleWord || letter).trim();
+  const uppercaseLetter = String(raw.uppercaseLetter || letter.toUpperCase()).trim();
+  const composition = raw.composition || raw.supportingText || raw.formula || (keyword !== letter ? `${letter} + ơ = ${keyword}` : undefined);
+  const pronunciationHint = raw.pronunciationHint ? String(raw.pronunciationHint).trim() : undefined;
+  const visualQuery = raw.visualQuery || keyword;
+
+  return {
+    letter,
+    uppercaseLetter,
+    keyword,
+    composition,
+    pronunciationHint,
+    visualQuery
+  };
+}
+
+// 5. WORD_BUILD
+const WordBuildContentSchema = z.object({
+  parts: z.array(z.string().min(1)).min(2).max(4),
+  result: z.string().min(1),
+  annotation: z.string().optional(),
+  visualQuery: z.string().optional()
+});
+
+function normalizeWordBuildContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+  let parts = [];
+
+  if (Array.isArray(raw.parts) && raw.parts.length >= 2) {
+    parts = raw.parts.map(p => String(p).trim());
+  } else if (raw.initial || raw.rhyme) {
+    parts = [String(raw.initial || "n").trim(), String(raw.rhyme || "ơ").trim()];
+  } else {
+    parts = ["n", "ơ"];
+  }
+
+  const result = String(raw.result || raw.word || parts.join("")).trim();
+  const annotation = raw.annotation || raw.meaning || raw.exampleSentence || undefined;
+  const visualQuery = raw.visualQuery || result;
+
+  return {
+    parts,
+    result,
+    annotation,
+    visualQuery
+  };
+}
+
+// 6. THREE_CARDS
+const ThreeCardsContentSchema = z.object({
+  cards: z.array(
+    z.object({
+      title: z.string().min(1),
+      desc: z.string().optional().default(""),
+      icon: z.string().optional()
+    })
+  ).min(1).max(4)
+});
+
+function normalizeThreeCardsContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+  let cards = [];
+
+  if (Array.isArray(raw.cards) && raw.cards.length > 0) {
+    cards = raw.cards.map((c, idx) => ({
+      title: String(c.title || `Mục ${idx + 1}`).trim(),
+      desc: String(c.desc || c.text || "").trim(),
+      icon: c.icon
+    }));
+  } else if (raw.objectives) {
+    if (Array.isArray(raw.objectives)) {
+      const defaultTitles = ["Kiến thức", "Kỹ năng", "Phẩm chất", "Mục tiêu bổ sung"];
+      cards = raw.objectives.map((obj, idx) => ({
+        title: defaultTitles[idx] || `Mục tiêu ${idx + 1}`,
+        desc: String(obj).trim(),
+        icon: idx === 0 ? "book-open" : (idx === 1 ? "check-circle" : "star")
+      }));
+    } else if (typeof raw.objectives === "object") {
+      const { knowledge, skills, qualities } = raw.objectives;
+      if (knowledge) {
+        cards.push({
+          title: "Kiến thức",
+          desc: Array.isArray(knowledge) ? knowledge.join("\n") : String(knowledge),
+          icon: "book-open"
+        });
+      }
+      if (skills) {
+        cards.push({
+          title: "Kỹ năng",
+          desc: Array.isArray(skills) ? skills.join("\n") : String(skills),
+          icon: "check-circle"
+        });
+      }
+      if (qualities) {
+        cards.push({
+          title: "Phẩm chất",
+          desc: Array.isArray(qualities) ? qualities.join("\n") : String(qualities),
+          icon: "star"
+        });
+      }
+    }
+  }
+
+  if (cards.length === 0) {
+    cards = [
+      { title: "Kiến thức", desc: "Nắm vững nội dung trọng tâm bài học.", icon: "book-open" },
+      { title: "Kỹ năng", desc: "Thực hành giải bài tập và vận dụng linh hoạt.", icon: "check-circle" },
+      { title: "Phẩm chất", desc: "Chăm chỉ, tích cực tham gia các hoạt động học tập.", icon: "star" }
+    ];
+  }
+
+  return { cards: cards.slice(0, 4) };
+}
+
+// 7. HERO_KEYWORD
+const HeroKeywordContentSchema = z.object({
+  keyword: z.string().min(1),
+  supportingText: z.string().optional().default(""),
+  badge: z.string().optional()
+});
+
+function normalizeHeroKeywordContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+  return {
+    keyword: String(raw.keyword || raw.title || "Từ khóa trọng tâm").trim(),
+    supportingText: String(raw.supportingText || raw.subtitle || raw.desc || "").trim(),
+    badge: raw.badge ? String(raw.badge).trim() : undefined
+  };
+}
+
+// 8. HERO_IMAGE
+const HeroImageContentSchema = z.object({
+  headline: z.string().optional().default(""),
+  caption: z.string().optional().default(""),
+  callout: z.string().optional()
+});
+
+function normalizeHeroImageContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+  return {
+    headline: String(raw.headline || raw.title || "").trim(),
+    caption: String(raw.caption || raw.text || raw.supportingText || "").trim(),
+    callout: raw.callout ? String(raw.callout).trim() : undefined
+  };
+}
+
+// 9. IMAGE_LEFT & IMAGE_RIGHT
+const ImageSplitContentSchema = z.object({
+  text: z.string().optional().default(""),
+  bulletPoints: z.array(z.string()).optional().default([])
+});
+
+function normalizeImageSplitContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+  const text = String(raw.text || raw.body || raw.supportingText || "").trim();
+  const bulletPoints = Array.isArray(raw.bulletPoints)
+    ? raw.bulletPoints.map(p => String(p).trim())
+    : (Array.isArray(raw.items) ? raw.items.map(p => String(p).trim()) : []);
+
+  return { text, bulletPoints };
+}
+
+// 10. TWO_COLUMN
+const TwoColumnContentSchema = z.object({
+  col1Title: z.string().optional().default("Cột 1"),
+  col1Text: z.string().optional().default(""),
+  col2Title: z.string().optional().default("Cột 2"),
+  col2Text: z.string().optional().default("")
+});
+
+function normalizeTwoColumnContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+  return {
+    col1Title: String(raw.col1Title || raw.title1 || "Nội dung 1").trim(),
+    col1Text: String(raw.col1Text || raw.text1 || "").trim(),
+    col2Title: String(raw.col2Title || raw.title2 || "Nội dung 2").trim(),
+    col2Text: String(raw.col2Text || raw.text2 || "").trim()
+  };
+}
+
+// 11. COMPARE
+const CompareContentSchema = z.object({
+  col1Title: z.string().min(1),
+  col1Points: z.array(z.string()).min(1),
+  col2Title: z.string().min(1),
+  col2Points: z.array(z.string()).min(1)
+});
+
+function normalizeCompareContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+  const col1Title = String(raw.col1Title || raw.title1 || "Đối tượng A").trim();
+  const col2Title = String(raw.col2Title || raw.title2 || "Đối tượng B").trim();
+
+  const col1Points = Array.isArray(raw.col1Points) && raw.col1Points.length > 0
+    ? raw.col1Points.map(p => String(p).trim())
+    : [String(raw.col1Text || "Đặc điểm 1")];
+
+  const col2Points = Array.isArray(raw.col2Points) && raw.col2Points.length > 0
+    ? raw.col2Points.map(p => String(p).trim())
+    : [String(raw.col2Text || "Đặc điểm 2")];
+
+  return { col1Title, col1Points, col2Title, col2Points };
+}
+
+// 12. IMAGE_GRID
+const ImageGridContentSchema = z.object({
+  items: z.array(
+    z.object({
+      label: z.string().optional().default(""),
+      desc: z.string().optional().default("")
+    })
+  ).min(2).max(6)
+});
+
+function normalizeImageGridContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+  const rawList = Array.isArray(raw.items) ? raw.items : (Array.isArray(raw.images) ? raw.images : []);
+  let items = rawList.map((item, idx) => {
+    if (typeof item === "string") return { label: item.trim(), desc: "" };
+    return {
+      label: String(item.label || item.title || `Hình ${idx + 1}`).trim(),
+      desc: String(item.desc || item.caption || "").trim()
+    };
+  });
+
+  if (items.length < 2) {
+    items = [
+      { label: "Hình minh họa 1", desc: "Mô tả chi tiết hình 1" },
+      { label: "Hình minh họa 2", desc: "Mô tả chi tiết hình 2" }
+    ];
+  }
+
+  return { items: items.slice(0, 6) };
+}
+
+// 13. SUMMARY
+const SummaryContentSchema = z.object({
+  takeaways: z.array(z.string().min(1)).min(1).max(5)
+});
+
+function normalizeSummaryContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+  let takeaways = [];
+
+  if (Array.isArray(raw.takeaways) && raw.takeaways.length > 0) {
+    takeaways = raw.takeaways.map(t => String(t).trim());
+  } else if (Array.isArray(raw.points) && raw.points.length > 0) {
+    takeaways = raw.points.map(t => String(t).trim());
+  } else if (raw.text) {
+    takeaways = String(raw.text).split("\n").map(l => l.trim()).filter(Boolean);
+  }
+
+  if (takeaways.length === 0) {
+    takeaways = [
+      "Ghi nhớ các kiến thức trọng tâm của bài học.",
+      "Vận dụng kiến thức đã học vào thực tế và bài tập mở rộng."
+    ];
+  }
+
+  return { takeaways: takeaways.slice(0, 5) };
+}
+
+// 14. HOMEWORK
+const HomeworkContentSchema = z.object({
+  tasks: z.array(
+    z.object({
+      title: z.string().min(1),
+      desc: z.string().optional().default(""),
+      deadline: z.string().optional()
+    })
+  ).min(1).max(4)
+});
+
+function normalizeHomeworkContent(raw) {
+  if (!raw || typeof raw !== "object") raw = {};
+  let tasks = [];
+
+  if (Array.isArray(raw.tasks) && raw.tasks.length > 0) {
+    tasks = raw.tasks.map((t, idx) => {
+      if (typeof t === "string") return { title: t.trim(), desc: "" };
+      return {
+        title: String(t.title || `Nhiệm vụ ${idx + 1}`).trim(),
+        desc: String(t.desc || t.description || "").trim(),
+        deadline: t.deadline ? String(t.deadline).trim() : undefined
+      };
+    });
+  } else if (Array.isArray(raw.items)) {
+    tasks = raw.items.map((t, idx) => ({
+      title: String(typeof t === "string" ? t : (t.title || `Nhiệm vụ ${idx + 1}`)).trim(),
+      desc: String(typeof t === "object" ? (t.desc || "") : "").trim()
+    }));
+  }
+
+  if (tasks.length === 0) {
+    tasks = [
+      { title: "Ôn lại bài học", desc: "Đọc lại nội dung bài học trong sách giáo khoa." },
+      { title: "Làm bài tập", desc: "Hoàn thành các bài tập trong vở bài tập." }
+    ];
+  }
+
+  return { tasks: tasks.slice(0, 4) };
+}
+
+module.exports = {
+  VocabularyContentSchema,
+  normalizeVocabularyContent,
+  Process3StepContentSchema,
+  normalizeProcess3StepContent,
+  Quiz4OptionsContentSchema,
+  normalizeQuiz4OptionsContent,
+  LetterDiscoveryContentSchema,
+  normalizeLetterDiscoveryContent,
+  WordBuildContentSchema,
+  normalizeWordBuildContent,
+  ThreeCardsContentSchema,
+  normalizeThreeCardsContent,
+  HeroKeywordContentSchema,
+  normalizeHeroKeywordContent,
+  HeroImageContentSchema,
+  normalizeHeroImageContent,
+  ImageSplitContentSchema,
+  normalizeImageSplitContent,
+  TwoColumnContentSchema,
+  normalizeTwoColumnContent,
+  CompareContentSchema,
+  normalizeCompareContent,
+  ImageGridContentSchema,
+  normalizeImageGridContent,
+  SummaryContentSchema,
+  normalizeSummaryContent,
+  HomeworkContentSchema,
+  normalizeHomeworkContent
+};
