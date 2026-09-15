@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "Office 2019 Web Add-in integrating Gemini and 9router AI",
   "main": "server.js",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "start": "node server.js",
     "certs": "npx office-addin-dev-certs install --days 365",

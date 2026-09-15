@@ -343,6 +343,20 @@ function formatSafeSearchSnippet(snippet) {
     .replace(/\[\[\/H\]\]/g, "</mark>");
 }
 
+/**
+ * Verifies that candidatePath is strictly inside parentDir (or identical to parentDir).
+ * Prevents path prefix confusion (e.g. /app/storage-evil vs /app/storage)
+ * and directory traversal attacks.
+ */
+function isPathInside(parentDir, candidatePath) {
+  if (!parentDir || !candidatePath) return false;
+  const absParent = path.resolve(parentDir);
+  const absCandidate = path.resolve(candidatePath);
+  const rel = path.relative(absParent, absCandidate);
+  if (rel === "") return true;
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 module.exports = {
   normalizePeriodLabel,
   normalizeLessonTitle,
@@ -358,5 +372,6 @@ module.exports = {
   normalizeTextbookPageText,
   escapeHtml,
   escapeAttribute,
-  formatSafeSearchSnippet
+  formatSafeSearchSnippet,
+  isPathInside
 };

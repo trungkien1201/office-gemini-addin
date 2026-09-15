@@ -185,7 +185,12 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         }
       } else if (subResource === "cancel") {
         if (req.method === "POST") {
+          const job = db.getJob(id);
           queue.cancelJob(id);
+          const targetId = job && (job.project_id || job.target_id);
+          if (targetId) {
+            reservedIndexJobs.delete(targetId);
+          }
           return sendJson(res, 200, { success: true });
         }
       } else if (subResource === "events") {
@@ -549,7 +554,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             const job = db.createJob(id, "index_textbook");
             const indexer = dependencies.indexer || new TextbookIndexer({ db, storage });
 
-            queue.runJob(job.id, "index_textbook", async (progress) => {
+            const runPromise = queue.runJob(job.id, "index_textbook", async (progress) => {
               try {
                 return await indexer.indexTextbook(id, {
                   renderImages: req.body && req.body.renderImages,
@@ -560,6 +565,10 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
               } finally {
                 reservedIndexJobs.delete(id);
               }
+            });
+
+            Promise.resolve(runPromise).finally(() => {
+              reservedIndexJobs.delete(id);
             });
 
             return sendJson(res, 202, {

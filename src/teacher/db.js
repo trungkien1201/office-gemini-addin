@@ -13,7 +13,8 @@ const {
   getTemplateResolutionType,
   normalizeSubjectName,
   slugifyVietnamese,
-  isValidSlug
+  isValidSlug,
+  isPathInside
 } = require("./utils");
 
 const DB_SCHEMA_VERSION = 4;
@@ -1074,13 +1075,16 @@ class TeacherDatabase {
   }
 
   updateTextbookIndexStatus(id, status, options = {}) {
+    const pageCount = options.pageCount !== undefined
+      ? options.pageCount
+      : (options.page_count !== undefined ? options.page_count : undefined);
     return this.updateTextbook(id, {
       index_status: status,
       index_error: options.error !== undefined ? options.error : (options.indexError !== undefined ? options.indexError : null),
-      index_started_at: options.indexStartedAt || options.index_started_at,
-      index_completed_at: options.indexCompletedAt || options.index_completed_at,
-      indexer_version: options.indexerVersion || options.indexer_version,
-      page_count: options.pageCount || options.page_count
+      index_started_at: options.indexStartedAt !== undefined ? options.indexStartedAt : options.index_started_at,
+      index_completed_at: options.indexCompletedAt !== undefined ? options.indexCompletedAt : options.index_completed_at,
+      indexer_version: options.indexerVersion !== undefined ? options.indexerVersion : options.indexer_version,
+      page_count: pageCount
     });
   }
 
@@ -1092,37 +1096,22 @@ class TeacherDatabase {
       this.db.prepare("DELETE FROM fts_textbook_pages WHERE textbook_id = ?").run(String(id));
     } catch (_) {}
 
-    // Section XXI: Safe physical cleanup strictly within TeacherStorage root
+    // Section XVI & XVII: Safe physical cleanup strictly within TeacherStorage root
     if (tb) {
       try {
         const storage = (options && options.storage) || this.storage || getTeacherStorage();
         const root = storage.baseDir || storage.root || (storage.paths && storage.paths.root);
-        const resolvedStorageRoot = path.resolve(root);
-        const resolvedDbParent = (this.dbPath && this.dbPath !== ":memory:") ? path.resolve(path.dirname(this.dbPath)) : null;
-
-        const isSafePath = (p) => {
-          if (!p) return false;
-          const resolved = path.resolve(p);
-          if (resolved.includes("..")) return false;
-          if (resolved.startsWith(resolvedStorageRoot)) return true;
-          if (resolvedDbParent && resolved.startsWith(resolvedDbParent)) return true;
-          return false;
-        };
 
         if (tb.pdf_path && fs.existsSync(tb.pdf_path)) {
-          if (isSafePath(tb.pdf_path)) {
+          if (isPathInside(root, tb.pdf_path)) {
             fs.unlinkSync(path.resolve(tb.pdf_path));
+          } else {
+            console.warn(`[deleteTextbook] PHYSICAL_FILE_OUTSIDE_STORAGE_ROOT: ${tb.pdf_path}`);
           }
         }
         const pagesDir = storage.getTextbookPagesDir ? storage.getTextbookPagesDir(id, false) : path.join(storage.paths.pages, "textbooks", id);
-        if (fs.existsSync(pagesDir) && isSafePath(pagesDir)) {
+        if (fs.existsSync(pagesDir) && isPathInside(root, pagesDir)) {
           fs.rmSync(path.resolve(pagesDir), { recursive: true, force: true });
-        }
-        if (resolvedDbParent) {
-          const localPagesDir = path.resolve(resolvedDbParent, "storage", "pages", "textbooks", id);
-          if (fs.existsSync(localPagesDir) && localPagesDir.startsWith(resolvedDbParent)) {
-            fs.rmSync(localPagesDir, { recursive: true, force: true });
-          }
         }
       } catch (_) {
         // Physical cleanup failure does not fail DB deletion
@@ -1190,7 +1179,7 @@ class TeacherDatabase {
     return id;
   }
 
-  replaceTextbookPagesAtomic(textbookId, pagesData = []) {
+  replaceTextbookPagesAtomic(textbookId, pagesData = [], options = {}) {
     this.db.exec("BEGIN IMMEDIATE;");
     try {
       this.db.prepare("DELETE FROM textbook_pages WHERE textbook_id = ?").run(textbookId);
@@ -1208,6 +1197,18 @@ class TeacherDatabase {
           imagePath: page.imagePath,
           metadata: page.metadata
         });
+      }
+
+      // Section IV: Final DB QA while transaction is still OPEN before COMMIT
+      if (typeof options.validateBeforeCommit === "function") {
+        const qaResult = options.validateBeforeCommit();
+        if (qaResult && !qaResult.isValid) {
+          const firstErr = (qaResult.fatalErrors && qaResult.fatalErrors[0]) || { message: "Final DB QA failed" };
+          const fatalErr = new Error(`Final QA thất bại trước khi commit DB: ${firstErr.message}`);
+          fatalErr.code = firstErr.code || "INDEX_QA_FAILED";
+          fatalErr.fatalErrors = qaResult.fatalErrors;
+          throw fatalErr;
+        }
       }
 
       this.db.exec("COMMIT;");

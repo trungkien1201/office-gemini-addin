@@ -15,6 +15,9 @@ class TextbookIndexQA {
   static validate(textbookId, expectedPageCount, db, options = {}) {
     const fatalErrors = [];
     const warnings = [];
+    const minChars = options.minCharsPerUsablePage !== undefined
+      ? options.minCharsPerUsablePage
+      : DEFAULT_QA_THRESHOLDS.minCharsPerUsablePage;
 
     if (!expectedPageCount || expectedPageCount <= 0) {
       fatalErrors.push({ code: "ZERO_PAGES", message: "Số lượng trang SGK phải lớn hơn 0." });
@@ -55,6 +58,7 @@ class TextbookIndexQA {
 
     // 3. Inspect individual page warnings & text coverage
     let emptyCount = 0;
+    let usableCount = 0;
     let nonEmptySearchableCount = 0;
 
     for (const page of pages) {
@@ -69,8 +73,14 @@ class TextbookIndexQA {
         warnings.push({ code: "EMPTY_PAGE", pageNumber: page.page_number, message: `Trang ${page.page_number} không có văn bản.` });
       } else {
         nonEmptySearchableCount++;
-        if (text.length < 25) {
-          warnings.push({ code: "LOW_TEXT_QUALITY", pageNumber: page.page_number, message: `Trang ${page.page_number} có ít hơn 25 ký tự.` });
+        if (text.length >= minChars) {
+          usableCount++;
+        } else {
+          warnings.push({
+            code: "LOW_TEXT_QUALITY",
+            pageNumber: page.page_number,
+            message: `Trang ${page.page_number} có ít hơn ${minChars} ký tự usable.`
+          });
         }
       }
 
@@ -88,11 +98,11 @@ class TextbookIndexQA {
       }
     }
 
-    // Section III: All empty pages is FATAL!
-    if (pages.length > 0 && emptyCount === pages.length) {
+    // Section III: Usable text check: If no pages have usable text (length >= minChars), fatal error!
+    if (pages.length > 0 && usableCount === 0) {
       fatalErrors.push({
         code: "NO_USABLE_TEXT",
-        message: "Không trích xuất được văn bản usable từ SGK."
+        message: `Không trích xuất được văn bản usable từ SGK (không trang nào đạt tối thiểu ${minChars} ký tự).`
       });
     } else if (pages.length > 0 && (emptyCount / pages.length) > (options.maxEmptyPageRatio || DEFAULT_QA_THRESHOLDS.maxEmptyPageRatioForWarning)) {
       // Section IV: Quality threshold warning
@@ -126,6 +136,9 @@ class TextbookIndexQA {
   static validateStagedPages(stagedPages, expectedPageCount, options = {}) {
     const fatalErrors = [];
     const warnings = [];
+    const minChars = options.minCharsPerUsablePage !== undefined
+      ? options.minCharsPerUsablePage
+      : DEFAULT_QA_THRESHOLDS.minCharsPerUsablePage;
 
     if (!expectedPageCount || expectedPageCount <= 0) {
       fatalErrors.push({ code: "ZERO_PAGES", message: "Số lượng trang SGK phải lớn hơn 0." });
@@ -139,18 +152,25 @@ class TextbookIndexQA {
     }
 
     let emptyCount = 0;
+    let usableCount = 0;
     for (const p of stagedPages) {
       const text = (p.searchableText || p.textContent || "").trim();
       if (!text || text.length === 0) {
         emptyCount++;
         warnings.push({ code: "EMPTY_PAGE", pageNumber: p.pageNumber });
+      } else {
+        if (text.length >= minChars) {
+          usableCount++;
+        } else {
+          warnings.push({ code: "LOW_TEXT_QUALITY", pageNumber: p.pageNumber });
+        }
       }
     }
 
-    if (stagedPages.length > 0 && emptyCount === stagedPages.length) {
+    if (stagedPages.length > 0 && usableCount === 0) {
       fatalErrors.push({
         code: "NO_USABLE_TEXT",
-        message: "Không trích xuất được văn bản usable từ SGK."
+        message: `Không trích xuất được văn bản usable từ SGK (không trang nào đạt tối thiểu ${minChars} ký tự).`
       });
     }
 

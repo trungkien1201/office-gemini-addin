@@ -15,6 +15,21 @@ const { getTeacherStorage } = require("../storage");
 const activeIndexingLocks = new Set();
 
 const INDEXER_VERSION = "1.0.0";
+const MIN_OCR_CONFIDENCE_FOR_AUTO_ACCEPT = 0.70;
+
+function safeMoveDir(src, dest) {
+  if (!fs.existsSync(src)) return;
+  try {
+    fs.renameSync(src, dest);
+  } catch (err) {
+    if (err.code === "EXDEV") {
+      fs.cpSync(src, dest, { recursive: true });
+      fs.rmSync(src, { recursive: true, force: true });
+    } else {
+      throw err;
+    }
+  }
+}
 
 class TextbookIndexer {
   constructor(options = {}) {
@@ -30,7 +45,8 @@ class TextbookIndexer {
   /**
    * Indexes a textbook from its uploaded PDF.
    * Staged & Transactional: extracts all pages in-memory first, validates preliminary QA,
-   * then atomically replaces database records.
+   * stages page images in a temporary directory, atomically swaps images with backup,
+   * runs final DB QA inside the SQLite transaction, and rolls back both DB and filesystem if QA fails.
    * Preserves old index if reindexing fails or is cancelled.
    */
   async indexTextbook(textbookId, options = {}) {
@@ -67,6 +83,13 @@ class TextbookIndexer {
 
     let pdfDoc = null;
     const tempImagesToCleanup = [];
+    const jobToken = `idx_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const stagingBaseDir = path.join(this.storage.paths.temp, "textbook-index", String(textbookId));
+    const stagingImgDir = path.join(stagingBaseDir, jobToken);
+    const backupDir = path.join(stagingBaseDir, `backup_${jobToken}`);
+    const finalPagesDir = this.storage.getTextbookPagesDir(textbookId, false);
+    let swapPerformed = false;
+    let swapCommitted = false;
 
     try {
       progressCallback(5, "Đang mở và xác thực tệp PDF SGK...");
@@ -121,6 +144,8 @@ class TextbookIndexer {
         let finalSearchableText = nativeText;
         let extractionMethod = nativeText.length > 0 ? "pdf-text" : "none";
         let ocrUsed = false;
+        let ocrConfidence = null;
+        let ocrNeedsReview = false;
         let imageRendered = false;
         let pageImagePath = "";
 
@@ -130,15 +155,13 @@ class TextbookIndexer {
 
         if (needsOcr) {
           if (ocrAvailable) {
-            // Render image cho OCR
+            // Render image cho OCR vào staging dir (hoặc os.tmpdir nếu renderImages=false)
             let targetImgPath = "";
-            let isTemp = false;
-
             if (options.renderImages) {
-              targetImgPath = this.storage.getTextbookPageImagePath(textbookId, pageNum);
+              fs.mkdirSync(stagingImgDir, { recursive: true });
+              targetImgPath = path.join(stagingImgDir, `page_${pageNum}.png`);
             } else {
               targetImgPath = path.join(os.tmpdir(), `ocr_temp_${textbookId}_${pageNum}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.png`);
-              isTemp = true;
               tempImagesToCleanup.push(targetImgPath);
             }
 
@@ -147,7 +170,7 @@ class TextbookIndexer {
 
             if (rendered) {
               if (options.renderImages) {
-                pageImagePath = rendered.imagePath || String(rendered);
+                pageImagePath = path.join(finalPagesDir, `page_${pageNum}.png`);
                 imageRendered = true;
                 imagePagesCount++;
               }
@@ -159,6 +182,15 @@ class TextbookIndexer {
                 extractionMethod = "ocr";
                 ocrUsed = true;
                 ocrPagesCount++;
+
+                const conf = (typeof ocrRes.confidence === "number") ? ocrRes.confidence : null;
+                ocrConfidence = conf;
+                let needsRev = Boolean(ocrRes.needsReview);
+                if (conf !== null && conf < MIN_OCR_CONFIDENCE_FOR_AUTO_ACCEPT) {
+                  needsRev = true;
+                  pageWarnings.push("LOW_OCR_CONFIDENCE");
+                }
+                ocrNeedsReview = needsRev;
               } else {
                 extractionMethod = nativeText.length > 0 ? "pdf-text" : "none";
                 if (ocrRes && ocrRes.warnings) pageWarnings.push(...ocrRes.warnings);
@@ -173,11 +205,12 @@ class TextbookIndexer {
           }
         } else if (options.renderImages) {
           // Trang đủ native text nhưng người dùng muốn render ảnh toàn bộ SGK
+          fs.mkdirSync(stagingImgDir, { recursive: true });
+          const targetImgPath = path.join(stagingImgDir, `page_${pageNum}.png`);
           const pageObj = await pdfDoc.getPage(pageNum);
-          const targetImgPath = this.storage.getTextbookPageImagePath(textbookId, pageNum);
           const rendered = await renderPageToImage(pageObj, targetImgPath);
           if (rendered) {
-            pageImagePath = rendered.imagePath || String(rendered);
+            pageImagePath = path.join(finalPagesDir, `page_${pageNum}.png`);
             imageRendered = true;
             imagePagesCount++;
           }
@@ -199,8 +232,10 @@ class TextbookIndexer {
           nativeTextLength: nativeText.length,
           searchableTextLength: finalSearchableText.length,
           ocrUsed,
+          ocrConfidence,
+          ocrNeedsReview,
           imageRendered,
-          needsReview: (needsOcr && extractionMethod !== "ocr") || pageWarnings.includes("PDF_TEXT_EXTRACTION_FAILED"),
+          needsReview: ocrNeedsReview || (needsOcr && extractionMethod !== "ocr") || pageWarnings.includes("PDF_TEXT_EXTRACTION_FAILED"),
           warnings: pageWarnings
         };
 
@@ -233,21 +268,53 @@ class TextbookIndexer {
         throw fatalErr;
       }
 
-      progressCallback(92, "Đang ghi nhận dữ liệu vào CSDL (Atomic Transaction)...");
+      progressCallback(92, "Đang hoán đổi thư mục ảnh và ghi CSDL...");
 
-      // 5. Section X: Thay thế dữ liệu nguyên tử trong SQLite transaction
-      this.db.replaceTextbookPagesAtomic(textbookId, stagedPages);
+      // 5. Atomic image directory swap with backup
+      try {
+        if (fs.existsSync(finalPagesDir)) {
+          fs.mkdirSync(stagingBaseDir, { recursive: true });
+          safeMoveDir(finalPagesDir, backupDir);
+          swapPerformed = true;
+        }
 
-      progressCallback(96, "Đang kiểm tra tính toàn vẹn CSDL (Final QA)...");
+        if (options.renderImages && fs.existsSync(stagingImgDir)) {
+          fs.mkdirSync(path.dirname(finalPagesDir), { recursive: true });
+          safeMoveDir(stagingImgDir, finalPagesDir);
+          swapPerformed = true;
+        }
 
-      // 6. Section XIX & XX: Kiểm tra QA sau khi chèn DB & FTS
-      const qaResult = TextbookIndexQA.validate(textbookId, pageCount, this.db, options);
-      if (!qaResult.isValid) {
-        const firstError = qaResult.fatalErrors[0];
-        const fatalErr = new Error(`QA index thất bại: ${firstError.message}`);
-        fatalErr.code = firstError.code || "INDEX_QA_FAILED";
-        fatalErr.fatalErrors = qaResult.fatalErrors;
-        throw fatalErr;
+        progressCallback(95, "Đang ghi nhận dữ liệu vào CSDL và kiểm tra toàn vẹn...");
+
+        // 6. Section X & IV: Thay thế dữ liệu nguyên tử trong SQLite transaction
+        // Final QA chạy trực tiếp TRƯỚC COMMIT trong transaction
+        this.db.replaceTextbookPagesAtomic(textbookId, stagedPages, {
+          validateBeforeCommit: () => {
+            return TextbookIndexQA.validate(textbookId, pageCount, this.db, options);
+          }
+        });
+
+        swapCommitted = true;
+
+        // Transaction committed successfully: dọn dẹp backupDir và staging
+        if (fs.existsSync(backupDir)) {
+          try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch (_) {}
+        }
+        if (fs.existsSync(stagingImgDir)) {
+          try { fs.rmSync(stagingImgDir, { recursive: true, force: true }); } catch (_) {}
+        }
+      } catch (dbErr) {
+        // Rollback filesystem if swap was performed
+        if (swapPerformed && !swapCommitted) {
+          if (fs.existsSync(finalPagesDir)) {
+            try { fs.rmSync(finalPagesDir, { recursive: true, force: true }); } catch (_) {}
+          }
+          if (fs.existsSync(backupDir)) {
+            try { safeMoveDir(backupDir, finalPagesDir); } catch (_) {}
+          }
+          swapPerformed = false;
+        }
+        throw dbErr;
       }
 
       const completedAt = new Date().toISOString();
@@ -280,6 +347,18 @@ class TextbookIndexer {
       const completedAt = new Date().toISOString();
       const isCancelled = (err && err.code === "INDEX_CANCELLED");
       const errMsg = err.message || "Lỗi không xác định khi index SGK.";
+
+      // Make sure filesystem is restored if swap occurred
+      if (swapPerformed && !swapCommitted) {
+        try {
+          if (fs.existsSync(finalPagesDir)) {
+            fs.rmSync(finalPagesDir, { recursive: true, force: true });
+          }
+          if (fs.existsSync(backupDir)) {
+            safeMoveDir(backupDir, finalPagesDir);
+          }
+        } catch (_) {}
+      }
 
       try {
         const errorDetail = (err && err.code) ? `[${err.code}] ${errMsg}` : errMsg;
@@ -315,6 +394,31 @@ class TextbookIndexer {
         } catch (_) {}
       }
 
+      // Cleanup staging dir if leftover
+      try {
+        if (fs.existsSync(stagingImgDir)) {
+          fs.rmSync(stagingImgDir, { recursive: true, force: true });
+        }
+      } catch (_) {}
+
+      // Cleanup backup dir if leftover and finalPagesDir already exists
+      try {
+        if (fs.existsSync(backupDir)) {
+          if (!fs.existsSync(finalPagesDir)) {
+            safeMoveDir(backupDir, finalPagesDir);
+          } else {
+            fs.rmSync(backupDir, { recursive: true, force: true });
+          }
+        }
+      } catch (_) {}
+
+      // Dọn dẹp parent staging folder nếu rỗng
+      try {
+        if (fs.existsSync(stagingBaseDir) && fs.readdirSync(stagingBaseDir).length === 0) {
+          fs.rmdirSync(stagingBaseDir);
+        }
+      } catch (_) {}
+
       // Section XXIII: Giải phóng tài nguyên PDF
       await destroyPdfDoc(pdfDoc);
     }
@@ -324,5 +428,6 @@ class TextbookIndexer {
 module.exports = {
   TextbookIndexer,
   INDEXER_VERSION,
+  MIN_OCR_CONFIDENCE_FOR_AUTO_ACCEPT,
   activeIndexingLocks
 };

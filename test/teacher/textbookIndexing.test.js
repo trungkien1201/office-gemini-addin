@@ -10,7 +10,9 @@ const { PDFDocument, StandardFonts, rgb } = require("pdf-lib");
 const { TeacherDatabase } = require("../../src/teacher/db");
 const { TeacherStorage } = require("../../src/teacher/storage");
 const { JobQueue } = require("../../src/teacher/jobQueue");
-const { handleTeacherApi } = require("../../src/teacher/apiRouter");
+const { handleTeacherApi, reservedIndexJobs } = require("../../src/teacher/apiRouter");
+const { isPathInside } = require("../../src/teacher/utils");
+const { MIN_OCR_CONFIDENCE_FOR_AUTO_ACCEPT } = require("../../src/teacher/textbooks/textbookIndexer");
 const {
   TextbookIndexStatus,
   TextbookIndexer,
@@ -318,9 +320,9 @@ test("Phase 3 - TextbookIndexQA: Phát hiện lỗ hổng số trang (sequence g
 
   // Sửa lại cho đủ trang 1, 2, 3
   db.clearTextbookPages(tb.id);
-  db.addTextbookPage({ textbookId: tb.id, pageNumber: 1, rawText: "Trang 1 hop le" });
-  db.addTextbookPage({ textbookId: tb.id, pageNumber: 2, rawText: "Trang 2 hop le" });
-  db.addTextbookPage({ textbookId: tb.id, pageNumber: 3, rawText: "Trang 3 hop le" });
+  db.addTextbookPage({ textbookId: tb.id, pageNumber: 1, rawText: "Trang 1 hop le voi day du noi dung chuan" });
+  db.addTextbookPage({ textbookId: tb.id, pageNumber: 2, rawText: "Trang 2 hop le voi day du noi dung chuan" });
+  db.addTextbookPage({ textbookId: tb.id, pageNumber: 3, rawText: "Trang 3 hop le voi day du noi dung chuan" });
 
   const validQA = TextbookIndexQA.validate(tb.id, 3, db);
   assert.equal(validQA.isValid, true);
@@ -456,7 +458,10 @@ test("Phase 3 - Schedule Availability: Trước index ready: false (TEXTBOOK_NOT
   });
 
   // Tạo tệp PDF Toán 3
-  const pdfBuf = await createSyntheticPdf(["Toan 3 bai 1", "Toan 3 bai 2"]);
+  const pdfBuf = await createSyntheticPdf([
+    "Toan 3 bai 1: On tap cac so den 1000 trong pham vi toan hoc tieu hoc.",
+    "Toan 3 bai 2: Cong tru co nho trong pham vi 1000 nang cao."
+  ]);
   const pdfPath = path.join(tmpDir, "toan3.pdf");
   fs.writeFileSync(pdfPath, pdfBuf);
 
@@ -847,4 +852,380 @@ test("Phase 3.1 - Safe physical file cleanup on deleteTextbook", async () => {
 
   db.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// ============================================================
+// PHASE 3.2 REGRESSION TESTS
+// ============================================================
+
+// 17. Queued Reservation Leak & Cancel
+test("Phase 3.2 - Queued reservation leak: cancel queued job releases reservation and allows retry 202", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb_leak_test_"));
+  const db = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const storage = new TeacherStorage(path.join(tmpDir, "storage"));
+  // maxCpuJobs = 1: job 1 blocks the queue
+  const queue = new JobQueue({ db, maxCpuJobs: 1 });
+
+  const pdfBuf1 = await createSyntheticPdf(["Noi dung sach so 1 de chiem slot CPU dai han."]);
+  const pdfPath1 = path.join(tmpDir, "book1.pdf");
+  fs.writeFileSync(pdfPath1, pdfBuf1);
+  const tb1 = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 1,
+    subject: "Tiếng Việt",
+    title: "Tiếng Việt 1",
+    pdfPath: pdfPath1,
+    indexStatus: "uploaded"
+  });
+
+  const pdfBuf2 = await createSyntheticPdf(["Noi dung sach so 2 dang cho trong hang doi de test cancel."]);
+  const pdfPath2 = path.join(tmpDir, "book2.pdf");
+  fs.writeFileSync(pdfPath2, pdfBuf2);
+  const tb2 = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 2,
+    subject: "Tiếng Việt",
+    title: "Tiếng Việt 2",
+    pdfPath: pdfPath2,
+    indexStatus: "uploaded"
+  });
+
+  // Tạo mock indexer có job 1 block lâu
+  let unblockJob1;
+  const job1Blocker = new Promise(resolve => { unblockJob1 = resolve; });
+  const mockIndexer = {
+    async indexTextbook(id) {
+      if (id === tb1.id) {
+        await job1Blocker;
+        return { status: "indexed" };
+      }
+      return { status: "indexed" };
+    }
+  };
+
+  // Khởi chạy job 1 (chiếm slot CPU)
+  const req1 = mockRequest("POST", {}, `/api/teacher/textbooks/${tb1.id}/index`);
+  const res1 = mockResponse();
+  await handleTeacherApi(req1, res1, `/api/teacher/textbooks/${tb1.id}/index`, {}, { db, storage, queue, indexer: mockIndexer });
+  assert.equal(res1.statusCode, 202);
+
+  // Khởi chạy job 2 (bị nghẽn trong hàng đợi)
+  const req2 = mockRequest("POST", {}, `/api/teacher/textbooks/${tb2.id}/index`);
+  const res2 = mockResponse();
+  await handleTeacherApi(req2, res2, `/api/teacher/textbooks/${tb2.id}/index`, {}, { db, storage, queue, indexer: mockIndexer });
+  assert.equal(res2.statusCode, 202);
+  const job2Id = res2.json().jobId;
+
+  // tb2 phải nằm trong reservedIndexJobs khi đang chờ
+  assert.equal(reservedIndexJobs.has(tb2.id), true, "tb2 phải được đặt chỗ khi đang xếp hàng");
+
+  // Hủy job 2 khi VẪN ĐANG TRONG HÀNG ĐỢI (taskFn chưa bao giờ chạy)
+  const cancelReq = mockRequest("POST", {}, `/api/teacher/jobs/${job2Id}/cancel`);
+  const cancelRes = mockResponse();
+  await handleTeacherApi(cancelReq, cancelRes, `/api/teacher/jobs/${job2Id}/cancel`, {}, { db, storage, queue });
+  assert.equal(cancelRes.statusCode, 200);
+
+  // Chờ ngắn để promise resolve
+  await new Promise(r => setTimeout(r, 50));
+
+  // Kiểm tra: reservedIndexJobs KHÔNG được rò rỉ!
+  assert.equal(reservedIndexJobs.has(tb2.id), false, "Cancel queued job phải lập tức giải phóng reservedIndexJobs");
+
+  // Retry POST /index cho tb2 phải thành công 202 (không bị 409)
+  const retryReq = mockRequest("POST", {}, `/api/teacher/textbooks/${tb2.id}/index`);
+  const retryRes = mockResponse();
+  await handleTeacherApi(retryReq, retryRes, `/api/teacher/textbooks/${tb2.id}/index`, {}, { db, storage, queue, indexer: mockIndexer });
+  assert.equal(retryRes.statusCode, 202, "Retry lập chỉ mục sau khi hủy queue phải trả về 202 không bị khóa 409");
+
+  // Giải phóng job 1 và dọn dẹp
+  unblockJob1();
+  const j1Id = res1.json().jobId;
+  const j2RetryId = retryRes.json().jobId;
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 50));
+    const j1 = db.getJob(j1Id);
+    const j2 = db.getJob(j2RetryId);
+    if (j1 && (j1.status === "completed" || j1.status === "failed") &&
+        j2 && (j2.status === "completed" || j2.status === "failed")) {
+      break;
+    }
+  }
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 18. Final DB QA failure rollback inside transaction
+test("Phase 3.2 - Final QA failure transaction rollback: giữ nguyên old DB pages và OLD_STABLE_MARKER FTS", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb_qa_rollback_"));
+  const db = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const storage = new TeacherStorage(path.join(tmpDir, "storage"));
+
+  // 1. Index ban đầu ổn định có OLD_STABLE_MARKER
+  const initialPdf = await createSyntheticPdf([
+    "OLD_STABLE_MARKER: Bai hoc so 1 cu rat on dinh va chuan muc.",
+    "OLD_STABLE_MARKER: Bai hoc so 2 tiep tuc duy tri noi dung cu."
+  ]);
+  const pdfPath = path.join(tmpDir, "stable.pdf");
+  fs.writeFileSync(pdfPath, initialPdf);
+
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 5,
+    subject: "Lịch sử",
+    title: "Lịch sử 5",
+    pdfPath: pdfPath,
+    indexStatus: "uploaded"
+  });
+
+  const indexer = new TextbookIndexer({ db, storage });
+  const firstIndexRes = await indexer.indexTextbook(tb.id);
+  assert.equal(firstIndexRes.status, "indexed");
+
+  // Xác minh DB và FTS có OLD_STABLE_MARKER
+  const oldPages = db.getTextbookPages(tb.id);
+  assert.equal(oldPages.length, 2);
+  assert.ok(oldPages[0].searchable_text.includes("OLD_STABLE_MARKER"));
+
+  const ftsMatchBefore = db.searchTextbookPagesFts(tb.id, "OLD_STABLE_MARKER");
+  assert.equal(ftsMatchBefore.length, 2, "FTS phải chứa 2 trang có OLD_STABLE_MARKER");
+
+  // 2. Mock validateBeforeCommit để cố tình thất bại QA cuối trong transaction
+  const newPdf = await createSyntheticPdf([
+    "NEW_UNSTABLE_DATA: Trang moi 1 voi du ky tu hop le de qua preliminary QA.",
+    "NEW_UNSTABLE_DATA: Trang moi 2 voi du ky tu hop le de qua preliminary QA."
+  ]);
+  fs.writeFileSync(pdfPath, newPdf);
+
+  const origValidate = TextbookIndexQA.validate;
+  TextbookIndexQA.validate = () => {
+    return {
+      isValid: false,
+      fatalErrors: [{ code: "SIMULATED_FINAL_QA_FAIL", message: "Mô phỏng lỗi QA trong transaction trước commit" }],
+      warnings: []
+    };
+  };
+
+  try {
+    await assert.rejects(async () => {
+      await indexer.indexTextbook(tb.id);
+    }, (err) => {
+      assert.ok(err.code === "SIMULATED_FINAL_QA_FAIL" || err.message.includes("Final QA thất bại") || err.code === "INDEX_QA_FAILED");
+      return true;
+    });
+  } finally {
+    TextbookIndexQA.validate = origValidate;
+  }
+
+  // 3. Kiểm tra DB sau khi rollback: old pages và old FTS KHÔNG bị thay đổi!
+  const pagesAfterRollback = db.getTextbookPages(tb.id);
+  assert.equal(pagesAfterRollback.length, 2, "Số trang sau rollback phải giữ nguyên 2 trang cũ");
+  assert.ok(pagesAfterRollback[0].searchable_text.includes("OLD_STABLE_MARKER"), "Dữ liệu trang cũ phải được bảo tồn");
+  assert.equal(pagesAfterRollback[0].searchable_text.includes("NEW_UNSTABLE_DATA"), false, "Dữ liệu mới không được lọt vào DB");
+
+  const ftsAfterRollback = db.searchTextbookPagesFts(tb.id, "OLD_STABLE_MARKER");
+  assert.equal(ftsAfterRollback.length, 2, "FTS cũ với OLD_STABLE_MARKER phải được giữ nguyên vẹn");
+
+  const ftsNewQuery = db.searchTextbookPagesFts(tb.id, "NEW_UNSTABLE_DATA");
+  assert.equal(ftsNewQuery.length, 0, "FTS không được chứa NEW_UNSTABLE_DATA");
+
+  // Trạng thái textbook vẫn là indexed với index_error ghi nhận reindex thất bại
+  const tbAfter = db.getTextbook(tb.id);
+  assert.equal(tbAfter.index_status, "indexed");
+  assert.ok(tbAfter.index_error.includes("REINDEX_FAILED"));
+
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 19. Non-destructive page image reindexing
+test("Phase 3.2 - Non-destructive image reindexing: bảo tồn ảnh cũ khi fail và dọn ảnh cũ khi renderImages=false", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb_img_atomicity_"));
+  const storage = new TeacherStorage(path.join(tmpDir, "storage"));
+  const db = new TeacherDatabase(path.join(tmpDir, "test.db"), { storage });
+
+  const pdfBuf = await createSyntheticPdf([
+    "Trang 1: Sach Khoa hoc tu nhien lop 6 voi day du thong tin tieu chuan.",
+    "Trang 2: Bai hoc ve te bao sinh hoc thuc vat va dong vat pho bien."
+  ]);
+  const pdfPath = path.join(tmpDir, "khtn6.pdf");
+  fs.writeFileSync(pdfPath, pdfBuf);
+
+  const tb = db.createTextbook({
+    bookSeriesId: "canh-dieu",
+    grade: 6,
+    subject: "Khoa học tự nhiên",
+    title: "KHTN 6",
+    pdfPath: pdfPath,
+    indexStatus: "uploaded"
+  });
+
+  const indexer = new TextbookIndexer({ db, storage });
+
+  // Bước 1: Index lần đầu với renderImages = true
+  await indexer.indexTextbook(tb.id, { renderImages: true });
+  const finalPagesDir = storage.getTextbookPagesDir(tb.id, false);
+  const oldImg1Path = path.join(finalPagesDir, "page_1.png");
+  assert.equal(fs.existsSync(oldImg1Path), true, "Ảnh trang 1 phải tồn tại");
+
+  // Ghi đè chữ ký đặc biệt vào file ảnh cũ để theo dõi
+  fs.writeFileSync(oldImg1Path, Buffer.from("SPECIAL_OLD_IMAGE_SIGNATURE_12345"));
+
+  // Bước 2: Thử re-index nhưng làm cho QA fail -> xác minh ảnh cũ KHÔNG bị ghi đè hay mất
+  const origValidate = TextbookIndexQA.validate;
+  TextbookIndexQA.validate = () => {
+    return {
+      isValid: false,
+      fatalErrors: [{ code: "FAIL_QA_ON_PURPOSE", message: "Lỗi cố tình để test rollback ảnh" }],
+      warnings: []
+    };
+  };
+
+  try {
+    await assert.rejects(async () => {
+      await indexer.indexTextbook(tb.id, { renderImages: true });
+    });
+  } finally {
+    TextbookIndexQA.validate = origValidate;
+  }
+
+  // File ảnh cũ vẫn phải giữ nguyên chữ ký
+  assert.equal(fs.existsSync(oldImg1Path), true, "File ảnh cũ vẫn phải tồn tại sau rollback");
+  const preservedContent = fs.readFileSync(oldImg1Path).toString();
+  assert.equal(preservedContent, "SPECIAL_OLD_IMAGE_SIGNATURE_12345", "Nội dung ảnh cũ phải được bảo tồn chính xác");
+
+  // Bước 3: Re-index với renderImages = false thành công -> ảnh cũ trong finalDir phải được dọn dẹp
+  await indexer.indexTextbook(tb.id, { renderImages: false });
+  assert.equal(fs.existsSync(finalPagesDir), false, "Khi re-index renderImages=false thành công, thư mục ảnh cũ phải bị dọn dẹp");
+
+  // Kiểm tra DB trang có image_path rỗng
+  const pagesAfterNoImg = db.getTextbookPages(tb.id);
+  assert.equal(pagesAfterNoImg[0].image_path, "");
+
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 20. Usable text threshold & tiny garbage text
+test("Phase 3.2 - QA Usable text threshold: tiny garbage text ('1', '2', '3') -> FATAL NO_USABLE_TEXT", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb_garbage_test_"));
+  const db = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const storage = new TeacherStorage(path.join(tmpDir, "storage"));
+
+  // PDF chứa rác tí hon "1", "2", "3" (đều < 15 ký tự)
+  const garbagePdf = await createSyntheticPdf(["1", "2", "3"]);
+  const pdfPath = path.join(tmpDir, "garbage.pdf");
+  fs.writeFileSync(pdfPath, garbagePdf);
+
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 1,
+    subject: "Âm nhạc",
+    title: "Âm nhạc 1 Rác",
+    pdfPath: pdfPath,
+    indexStatus: "uploaded"
+  });
+
+  const indexer = new TextbookIndexer({ db, storage });
+
+  await assert.rejects(async () => {
+    await indexer.indexTextbook(tb.id);
+  }, (err) => {
+    assert.equal(err.code, "NO_USABLE_TEXT");
+    return true;
+  });
+
+  const tbAfter = db.getTextbook(tb.id);
+  assert.equal(tbAfter.index_status, "error", "Trạng thái không được thành indexed khi toàn chữ rác");
+  assert.ok(tbAfter.index_error.includes("NO_USABLE_TEXT"));
+
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 21. OCR provenance & confidence threshold
+test("Phase 3.2 - OCR provenance & confidence threshold (0.70): ghi nhận metadata và warning LOW_OCR_CONFIDENCE", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb_ocr_conf_"));
+  const db = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const storage = new TeacherStorage(path.join(tmpDir, "storage"));
+
+  // PDF trang rỗng để ép OCR
+  const emptyPdf = await createSyntheticPdf([""]);
+  const pdfPath = path.join(tmpDir, "ocr_test.pdf");
+  fs.writeFileSync(pdfPath, emptyPdf);
+
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 2,
+    subject: "Mỹ thuật",
+    title: "Mỹ thuật 2 OCR",
+    pdfPath: pdfPath,
+    indexStatus: "uploaded"
+  });
+
+  // Mock OCR provider trả về văn bản với confidence 0.55 (< 0.70)
+  const mockLowConfOcr = {
+    async recognize() {
+      return {
+        text: "Trang my thuat 2 duoc nhan dang boi OCR kem do tin cay thap.",
+        confidence: 0.55
+      };
+    }
+  };
+
+  const indexer = new TextbookIndexer({ db, storage });
+  const indexRes = await indexer.indexTextbook(tb.id, { ocrProvider: mockLowConfOcr });
+
+  assert.equal(indexRes.status, "indexed");
+  const pages = db.getTextbookPages(tb.id);
+  assert.equal(pages.length, 1);
+
+  const meta = JSON.parse(pages[0].metadata_json);
+  assert.equal(meta.ocrUsed, true);
+  assert.equal(meta.ocrConfidence, 0.55);
+  assert.equal(meta.ocrNeedsReview, true);
+  assert.equal(meta.needsReview, true);
+  assert.ok(meta.warnings.includes("LOW_OCR_CONFIDENCE"));
+
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 22. Safe path containment against path prefix attack
+test("Phase 3.2 - Safe path containment: isPathInside ngăn chặn prefix attack và deleteTextbook chỉ xóa trong root", () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "safe_path_"));
+  const realStorageDir = path.join(tmpBase, "storage");
+  const evilSiblingDir = path.join(tmpBase, "storage-evil");
+  fs.mkdirSync(realStorageDir, { recursive: true });
+  fs.mkdirSync(evilSiblingDir, { recursive: true });
+
+  const insideFile = path.join(realStorageDir, "legit.pdf");
+  const outsideFile = path.join(evilSiblingDir, "evil.pdf");
+  fs.writeFileSync(insideFile, "legit");
+  fs.writeFileSync(outsideFile, "evil");
+
+  // 1. isPathInside test
+  assert.equal(isPathInside(realStorageDir, insideFile), true);
+  assert.equal(isPathInside(realStorageDir, outsideFile), false, "storage-evil không được coi là inside storage");
+  assert.equal(isPathInside(realStorageDir, path.join(realStorageDir, "..", "storage-evil", "evil.pdf")), false);
+
+  // 2. deleteTextbook test: không xóa file ngoài storage root
+  const storage = new TeacherStorage(realStorageDir);
+  const db = new TeacherDatabase(path.join(realStorageDir, "test.db"), { storage });
+
+  const tb = db.createTextbook({
+    bookSeriesId: "canh-dieu",
+    grade: 7,
+    subject: "Tin học",
+    title: "Tin học 7",
+    pdfPath: outsideFile, // Tệp nằm ở storage-evil!
+    indexStatus: "uploaded"
+  });
+
+  db.deleteTextbook(tb.id);
+
+  // evil.pdf KHÔNG được bị xóa!
+  assert.equal(fs.existsSync(outsideFile), true, "File nằm ngoài storage root tuyệt đối không bị xóa");
+
+  db.close();
+  fs.rmSync(tmpBase, { recursive: true, force: true });
 });

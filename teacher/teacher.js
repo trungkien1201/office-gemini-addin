@@ -304,7 +304,7 @@ async function pollTextbookJob(jobId, textbookId) {
       consecutiveErrors++;
       if (consecutiveErrors >= 3) {
         clearInterval(timer);
-        showToast("warning", "Mất kết nối kiểm tra tiến trình lập chỉ mục sau 3 lần thử. Vui lòng làm mới trang.");
+        showToast("warning", "Không kết nối được để theo dõi tiến trình. Tác vụ trên máy chủ có thể vẫn đang chạy.");
       }
     }
   }, 1200);
