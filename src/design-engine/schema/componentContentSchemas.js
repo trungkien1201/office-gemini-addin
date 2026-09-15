@@ -476,8 +476,10 @@ function normalizeHomeworkContent(raw) {
  */
 function getComponentPageCapacity(componentId, { grade = 1, variant = "default" } = {}) {
   const comp = String(componentId || "").toUpperCase();
+  const gStr = String(grade || "");
+  const isEarlyPrimary = /lớp\s*[1-2]|tiểu học/i.test(gStr) || gStr === "1" || gStr === "2" || (Number(gStr) > 0 && Number(gStr) <= 2);
   if (comp === "VOCABULARY") {
-    return grade <= 2 ? 3 : 4;
+    return isEarlyPrimary ? 3 : 4;
   }
   if (comp === "SUMMARY") {
     return 4;

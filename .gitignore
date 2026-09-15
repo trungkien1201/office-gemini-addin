@@ -1,4 +1,4 @@
-﻿node_modules/
+node_modules/
 
 .vs/
 **/bin/
@@ -20,6 +20,7 @@ new_engine_*.pptx
 new_engine_*.png
 *.pptx
 *.docx
+!test/fixtures/**
 
 *.db
 *.sqlite

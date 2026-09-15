@@ -24,7 +24,10 @@ class TeacherStorage {
       artifacts: path.join(this.root, "artifacts"),
       templates: path.join(this.root, "templates"),
       images: path.join(this.root, "images"),
-      temp: path.join(this.root, "temp")
+      temp: path.join(this.root, "temp"),
+      textbooks: path.join(this.root, "textbooks"),
+      schedules: path.join(this.root, "schedules"),
+      lessonPlans: path.join(this.root, "lesson-plans")
     });
     this.ensureDirectories();
   }
@@ -63,6 +66,36 @@ class TeacherStorage {
 
   getTemplatePath(filename) {
     return path.join(this.paths.templates, filename);
+  }
+
+  getTextbookPath(seriesSlug, grade, subject, filename) {
+    const safeSeries = String(seriesSlug || "common").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const safeGrade = `grade-${grade || 1}`;
+    const safeSubject = String(subject || "general").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const dir = path.join(this.paths.textbooks, safeSeries, safeGrade, safeSubject);
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, filename);
+  }
+
+  getTextbookPageImagePath(textbookId, pageNumber) {
+    const dir = path.join(this.paths.pages, "textbooks", String(textbookId));
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, `page_${pageNumber}.png`);
+  }
+
+  getSchedulePath(filename) {
+    return path.join(this.paths.schedules, filename);
+  }
+
+  getSubjectTemplatePath(subject, filename) {
+    const safeSub = String(subject || "general").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const dir = path.join(this.paths.templates, safeSub);
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, filename);
+  }
+
+  getGeneratedLessonPlanPath(filename) {
+    return path.join(this.paths.lessonPlans, filename);
   }
 }
 

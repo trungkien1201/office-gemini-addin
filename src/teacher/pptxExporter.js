@@ -447,7 +447,8 @@ async function exportSlideDeckPptx(projectId, optionsOrDeckRecord = {}, maybeSto
           initialScore: qaBefore.averageScore,
           finalScore: qaAfter.averageScore,
           modelRebuilt,
-          modelRebuildReason
+          modelRebuildReason,
+          model: finalExportModel
         }
       };
     }
