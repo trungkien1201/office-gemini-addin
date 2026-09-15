@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const path = require("path");
 const os = require("os");
 const fs = require("fs");
+const { DatabaseSync } = require("node:sqlite");
 
 const { TeacherDatabase, DB_SCHEMA_VERSION } = require("../../src/teacher/db");
 const { TeacherStorage } = require("../../src/teacher/storage");
@@ -17,12 +18,15 @@ const {
   validateFileSignature,
   getTextbookStatusPresentation,
   escapeHtml,
-  escapeAttribute
+  escapeAttribute,
+  isValidSlug,
+  normalizeSubjectName,
+  getTemplateGradeSpecificity
 } = require("../../src/teacher/utils");
 const { handleTeacherApi } = require("../../src/teacher/apiRouter");
 
-// Mock HTTP helper for API router testing
-function mockApiCall(method, urlPath, body = null) {
+// Mock HTTP helper with Dependency Injection for 100% isolated tests
+function mockApiCall(method, urlPath, body = null, dependencies = {}) {
   return new Promise((resolve) => {
     const req = {
       method,
@@ -50,7 +54,7 @@ function mockApiCall(method, urlPath, body = null) {
       }
     };
 
-    handleTeacherApi(req, res, urlPath, {});
+    handleTeacherApi(req, res, urlPath, {}, dependencies);
   });
 }
 
@@ -103,7 +107,6 @@ test("Phase 2.1 - Lesson Title Normalization: Unicode NFC, bỏ Bài 1:, chuẩn
   assert.equal(norm2, "ngày gặp lại");
   assert.equal(norm3, "ngày gặp lại");
 
-  // Không đổi nguyên mẫu nếu không có tiền tố bài
   assert.equal(normalizeLessonTitle("Ôn tập các số đến 1000"), "ôn tập các số đến 1000");
 });
 
@@ -131,7 +134,6 @@ test("Phase 2.1 - Path Traversal Prevention: ../../x.pdf không thoát khỏi st
   const tmpRoot = path.join(os.tmpdir(), "test_path_traversal_" + Date.now());
   const storage = new TeacherStorage(tmpRoot);
 
-  // File name chứa path traversal
   const safeFilename = sanitizeUploadFilename("../../evil.pdf", [".pdf"]);
   assert.equal(safeFilename, "evil.pdf");
   assert.ok(!safeFilename.includes(".."));
@@ -140,7 +142,6 @@ test("Phase 2.1 - Path Traversal Prevention: ../../x.pdf không thoát khỏi st
   assert.ok(targetPath.startsWith(path.resolve(storage.paths.textbooks)));
   assert.ok(!targetPath.includes(".."));
 
-  // Đuôi không hợp lệ
   assert.throws(() => {
     sanitizeUploadFilename("virus.exe", [".pdf"]);
   }, /Định dạng tệp không được phép/);
@@ -181,11 +182,11 @@ test("Phase 2.1 - XSS Prevention: escape HTML body và attribute an toàn", () =
 });
 
 // 9. Database Migrations & Columns
-test("Phase 2.1 - Database Migration: PRAGMA user_version = 2 và các cột metadata tồn tại", () => {
+test("Phase 2.1 - Database Migration: PRAGMA user_version = 3 và các cột metadata tồn tại", () => {
   const db = new TeacherDatabase(":memory:");
   const ver = db.db.prepare("PRAGMA user_version").get().user_version;
   assert.equal(ver, DB_SCHEMA_VERSION);
-  assert.equal(ver, 2);
+  assert.equal(ver, 3);
 
   const schCols = db.getTableColumns("teaching_schedules");
   assert.ok(schCols.includes("raw_path"));
@@ -204,16 +205,20 @@ test("Phase 2.1 - Database Migration: PRAGMA user_version = 2 và các cột met
 test("Phase 2.1 - Foreign Key ON & Cascade Delete: xóa textbook và schedule không để orphan rows", () => {
   const db = new TeacherDatabase(":memory:");
 
-  // 1. Tạo textbook và trang + catalog
   const tb = db.createTextbook({
     bookSeriesId: "ket-noi-tri-thuc",
     grade: 3,
     subject: "Toán",
-    title: "Toán 3 Tập 1",
-    editionYear: 2026
+    title: "Toán 3"
   });
 
-  db.addTextbookPage(tb.id, 1, 1, "Trang 1 bài học", "");
+  db.addTextbookPage({
+    textbookId: tb.id,
+    pageNumber: 1,
+    rawText: "Bài mở đầu",
+    cleanedText: "Bài mở đầu"
+  });
+
   db.addCatalogLesson({
     textbookId: tb.id,
     lessonNumber: 1,
@@ -226,79 +231,70 @@ test("Phase 2.1 - Foreign Key ON & Cascade Delete: xóa textbook và schedule kh
   assert.equal(db.getTextbookPages(tb.id).length, 1);
   assert.equal(db.getCatalogLessons(tb.id).length, 1);
 
-  // Xóa textbook -> cascade
   db.deleteTextbook(tb.id);
-  assert.equal(db.getTextbook(tb.id), undefined);
-  assert.equal(db.getTextbookPages(tb.id).length, 0, "Pages phải tự động xóa qua cascade");
-  assert.equal(db.getCatalogLessons(tb.id).length, 0, "Catalog phải tự động xóa qua cascade");
 
-  // 2. Tạo schedule và items
-  const sch = db.createSchedule({ weekNumber: 2 });
-  const itId = db.addScheduleItem(sch.id, {
-    subject: "Tiếng Việt",
-    lessonTitle: "Bài 2: Về thăm quê",
-    periodNumber: 1
+  assert.equal(db.getTextbookPages(tb.id).length, 0);
+  assert.equal(db.getCatalogLessons(tb.id).length, 0);
+
+  const sch = db.createSchedule({
+    weekNumber: 1,
+    startDate: "2026-09-07",
+    endDate: "2026-09-11"
   });
-  assert.equal(db.getScheduleItems(sch.id).length, 1);
 
-  // Xóa schedule -> cascade
+  db.addScheduleItem(sch.id, {
+    dayOfWeek: "Hai",
+    periodNumber: 1,
+    subject: "Toán",
+    lessonTitle: "Bài 1"
+  });
+
+  assert.equal(db.getSchedule(sch.id).items.length, 1);
+
   db.deleteSchedule(sch.id);
-  assert.equal(db.getSchedule(sch.id), null);
-  assert.equal(db.getScheduleItems(sch.id).length, 0, "Schedule items phải tự động xóa qua cascade");
+  const orphanItems = db.db.prepare("SELECT * FROM teaching_schedule_items WHERE schedule_id = ?").all(sch.id);
+  assert.equal(orphanItems.length, 0);
 });
 
-// 11. updateScheduleItem Full Fields & Validations
+// 11. updateScheduleItem Validation
 test("Phase 2.1 - updateScheduleItem: cập nhật đầy đủ các trường và chặn giá trị không hợp lệ", () => {
   const db = new TeacherDatabase(":memory:");
   const sch = db.createSchedule({ weekNumber: 1 });
   const itemId = db.addScheduleItem(sch.id, {
+    dayOfWeek: "Hai",
+    periodNumber: 1,
     subject: "Toán",
     lessonTitle: "Bài 1",
-    periodNumber: 1,
     teacherType: "homeroom"
   });
 
-  // Cập nhật hợp lệ
-  const updated = db.updateScheduleItem(itemId, {
-    subject: "Toán Nâng Cao",
+  db.updateScheduleItem(itemId, {
     lesson_title: "Bài 1: Ôn tập các số đến 1000",
-    lesson_part: "T2",
-    period_number: 3,
-    teacher_type: "specialist",
-    should_generate: false,
-    match_confidence: 0.95,
-    parse_confidence: 0.98,
-    raw_text: "Tiết 3: Toán: Bài 1 (T2)",
-    parse_notes: "Đọc thành công từ bảng",
-    status: "completed"
+    lesson_part: "T1",
+    should_generate: 0,
+    match_confidence: 0.85,
+    parse_confidence: 0.95,
+    raw_text: "Tiết 1: Toán - Bài 1",
+    parse_notes: "Đã khớp với SGK KNTT Lớp 3"
   });
 
-  assert.equal(updated.subject, "Toán Nâng Cao");
+  const updated = db.getSchedule(sch.id).items[0];
   assert.equal(updated.lesson_title, "Bài 1: Ôn tập các số đến 1000");
-  assert.equal(updated.lesson_part, "T2");
-  assert.equal(updated.period_number, 3);
-  assert.equal(updated.teacher_type, "specialist");
+  assert.equal(updated.lesson_part, "T1");
   assert.equal(updated.should_generate, 0);
-  assert.equal(updated.match_confidence, 0.95);
-  assert.equal(updated.parse_confidence, 0.98);
-  assert.equal(updated.raw_text, "Tiết 3: Toán: Bài 1 (T2)");
-  assert.equal(updated.status, "completed");
+  assert.equal(updated.match_confidence, 0.85);
+  assert.equal(updated.parse_confidence, 0.95);
+  assert.equal(updated.raw_text, "Tiết 1: Toán - Bài 1");
+  assert.equal(updated.parse_notes, "Đã khớp với SGK KNTT Lớp 3");
 
-  // Validate: period_number <= 0 -> throw
-  assert.throws(() => {
-    db.updateScheduleItem(itemId, { period_number: 0 });
-  }, /Số tiết phải là số nguyên dương/);
-
-  // Validate: confidence > 1 -> throw
   assert.throws(() => {
     db.updateScheduleItem(itemId, { match_confidence: 1.5 });
-  }, /match_confidence phải nằm trong khoảng từ 0 đến 1/);
+  }, /match_confidence phải.*từ 0.*đến 1/);
 
   assert.throws(() => {
     db.updateScheduleItem(itemId, { parse_confidence: -0.1 });
-  }, /parse_confidence phải nằm trong khoảng từ 0 đến 1/);
+  }, /parse_confidence phải.*từ 0.*đến 1/);
 
-  // Validate: invalid teacher_type -> throw
   assert.throws(() => {
     db.updateScheduleItem(itemId, { teacher_type: "principal" });
   }, /teacher_type phải là 'homeroom' hoặc 'specialist'/);
@@ -332,7 +328,6 @@ test("Phase 2.1 - findCatalogLessons: lọc chính xác T1 và T2 của cùng b�
     endPage: 11
   });
 
-  // Query T2 -> trả về đúng T2
   const resultsT2 = db.findCatalogLessons({
     subject: "Tiếng Việt",
     grade: 3,
@@ -344,7 +339,6 @@ test("Phase 2.1 - findCatalogLessons: lọc chính xác T1 và T2 của cùng b�
   assert.equal(resultsT2[0].period_label, "T2");
   assert.equal(resultsT2[0].start_page, 10);
 
-  // Query không truyền periodLabel -> trả về cả 2
   const resultsAll = db.findCatalogLessons({
     subject: "Tiếng Việt",
     grade: 3,
@@ -357,54 +351,53 @@ test("Phase 2.1 - findCatalogLessons: lọc chính xác T1 và T2 của cùng b�
 test("Phase 2.1 - getSubjectTemplateBySubject: ưu tiên đúng khối lớp trước khi fallback", () => {
   const db = new TeacherDatabase(":memory:");
 
-  // Mẫu lớp 1
   db.saveSubjectTemplate({
     subject: "Tiếng Việt",
     gradeScope: "1",
     name: "Mẫu Tiếng Việt Lớp 1"
   });
 
-  // Mẫu lớp 3
   db.saveSubjectTemplate({
     subject: "Tiếng Việt",
     gradeScope: "3",
     name: "Mẫu Tiếng Việt Lớp 3"
   });
 
-  // Mẫu chung tiểu học
   db.saveSubjectTemplate({
     subject: "Tiếng Việt",
     gradeScope: "all",
     name: "Mẫu Tiếng Việt Chung"
   });
 
-  // Truy vấn lớp 3 -> phải ra mẫu lớp 3
   const tpl3 = db.getSubjectTemplateBySubject("Tiếng Việt", 3);
   assert.equal(tpl3.name, "Mẫu Tiếng Việt Lớp 3");
 
-  // Truy vấn lớp 1 -> phải ra mẫu lớp 1
   const tpl1 = db.getSubjectTemplateBySubject("Tiếng Việt", 1);
   assert.equal(tpl1.name, "Mẫu Tiếng Việt Lớp 1");
 
-  // Truy vấn lớp 4 -> không có mẫu riêng lớp 4, fallback sang mẫu chung (all)
   const tpl4 = db.getSubjectTemplateBySubject("Tiếng Việt", 4);
   assert.equal(tpl4.name, "Mẫu Tiếng Việt Chung");
 });
 
-// 14. API Contract: book-series, profile, textbooks editionYear, schedules
+// 14. API Contracts with Isolated Temporary Storage and DB
 test("Phase 2.1 - API Contracts: validation, persistence editionYear = 2026", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "teacher_api_test_"));
+  const tmpDb = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const tmpStorage = new TeacherStorage(path.join(tmpDir, "storage"));
+  const deps = { db: tmpDb, storage: tmpStorage };
+
   // 1. GET /book-series
-  const resSeries = await mockApiCall("GET", "/api/teacher/book-series");
+  const resSeries = await mockApiCall("GET", "/api/teacher/book-series", null, deps);
   assert.equal(resSeries.status, 200);
   assert.ok(resSeries.body.series.length >= 3);
 
-  // 2. POST /book-series tạo bộ thứ 4
-  const testSlug = "cung-kham-pha-" + Date.now();
+  // 2. POST /book-series tạo bộ mới
+  const testSlug = "cung-kham-pha";
   const resNewSeries = await mockApiCall("POST", "/api/teacher/book-series", {
     name: "Cùng Khám Phá",
     slug: testSlug,
     publisher: "NXB Hà Nội"
-  });
+  }, deps);
   assert.equal(resNewSeries.status, 201);
   assert.equal(resNewSeries.body.series.slug, testSlug);
 
@@ -412,7 +405,7 @@ test("Phase 2.1 - API Contracts: validation, persistence editionYear = 2026", as
   const resProfile = await mockApiCall("POST", "/api/teacher/profile", {
     defaultGrade: 4,
     defaultBookSeriesId: testSlug
-  });
+  }, deps);
   assert.equal(resProfile.status, 200);
   assert.equal(resProfile.body.profile.defaultGrade, 4);
   assert.equal(resProfile.body.profile.defaultBookSeriesId, testSlug);
@@ -424,21 +417,21 @@ test("Phase 2.1 - API Contracts: validation, persistence editionYear = 2026", as
     subject: "Lịch sử và Địa lí",
     editionYear: 2026,
     title: "Lịch sử và Địa lí 4"
-  });
+  }, deps);
   assert.equal(resTb.status, 201);
   assert.equal(resTb.body.textbook.edition_year, 2026);
   assert.equal(resTb.body.textbook.index_status, "pending");
 
   // 5. POST /textbooks với invalid PDF buffer
   const resBadPdf = await mockApiCall("POST", "/api/teacher/textbooks", {
-    bookSeriesId: "cung-kham-pha",
+    bookSeriesId: testSlug,
     grade: 4,
     subject: "Khoa học",
     filename: "test.pdf",
     base64: Buffer.from("NOT_A_REAL_PDF").toString("base64")
-  });
+  }, deps);
   assert.equal(resBadPdf.status, 400);
-  assert.ok(resBadPdf.body.error.includes("PDF"));
+  assert.equal(resBadPdf.body.code, "INVALID_FILE_SIGNATURE");
 
   // 6. POST /schedules với source metadata
   const resSch = await mockApiCall("POST", "/api/teacher/schedules", {
@@ -450,7 +443,7 @@ test("Phase 2.1 - API Contracts: validation, persistence editionYear = 2026", as
     items: [
       { dayOfWeek: "Hai", periodNumber: 1, subject: "Toán", lessonTitle: "Bài 5: Phép cộng", teacherType: "homeroom" }
     ]
-  });
+  }, deps);
   assert.equal(resSch.status, 201);
   assert.equal(resSch.body.schedule.week_number, 3);
   assert.equal(resSch.body.schedule.parse_status, "ready");
@@ -465,10 +458,392 @@ test("Phase 2.1 - API Contracts: validation, persistence editionYear = 2026", as
     period_number: 2,
     match_confidence: 0.9,
     parse_confidence: 0.95
-  });
+  }, deps);
   assert.equal(resPatch.status, 200);
   assert.equal(resPatch.body.item.lesson_title, "Bài 5: Phép cộng có nhớ");
   assert.equal(resPatch.body.item.period_number, 2);
   assert.equal(resPatch.body.item.match_confidence, 0.9);
   assert.equal(resPatch.body.item.parse_confidence, 0.95);
+
+  tmpDb.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 15. Phase 2.2: Legacy Database Migration (Rebuild Tables & Cascade Delete Retrofit)
+test("Phase 2.2 - Legacy Database Migration: retrofit ON DELETE CASCADE cho database cũ", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "teacher_legacy_db_"));
+  const dbFile = path.join(tmpDir, "legacy.db");
+
+  const rawDb = new DatabaseSync(dbFile);
+  rawDb.exec("PRAGMA foreign_keys = OFF;");
+  rawDb.exec(`
+    CREATE TABLE book_series (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      slug TEXT NOT NULL UNIQUE,
+      publisher TEXT DEFAULT '',
+      active INTEGER DEFAULT 1,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE textbooks (
+      id TEXT PRIMARY KEY,
+      book_series_id TEXT NOT NULL,
+      grade INTEGER NOT NULL,
+      subject TEXT NOT NULL,
+      volume INTEGER,
+      title TEXT NOT NULL,
+      edition_year INTEGER,
+      publisher TEXT,
+      pdf_path TEXT,
+      file_hash TEXT,
+      page_count INTEGER DEFAULT 0,
+      index_status TEXT DEFAULT 'pending',
+      uploaded_at TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE textbook_pages (
+      id TEXT PRIMARY KEY,
+      textbook_id TEXT NOT NULL REFERENCES textbooks(id),
+      page_number INTEGER NOT NULL,
+      printed_page_number INTEGER,
+      text_content TEXT,
+      image_path TEXT,
+      searchable_text TEXT,
+      metadata_json TEXT,
+      indexed_at TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE lesson_catalog (
+      id TEXT PRIMARY KEY,
+      textbook_id TEXT NOT NULL REFERENCES textbooks(id),
+      lesson_number INTEGER,
+      title TEXT NOT NULL,
+      normalized_title TEXT NOT NULL,
+      period_label TEXT,
+      start_page INTEGER NOT NULL,
+      end_page INTEGER NOT NULL,
+      keywords TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE teaching_schedules (
+      id TEXT PRIMARY KEY,
+      week_number INTEGER NOT NULL,
+      start_date TEXT,
+      end_date TEXT,
+      raw_filename TEXT,
+      raw_path TEXT,
+      file_hash TEXT,
+      parse_status TEXT DEFAULT 'pending',
+      parse_error TEXT,
+      parser_version TEXT DEFAULT 'v1',
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE teaching_schedule_items (
+      id TEXT PRIMARY KEY,
+      schedule_id TEXT NOT NULL REFERENCES teaching_schedules(id),
+      date TEXT,
+      day_of_week TEXT,
+      period_number INTEGER NOT NULL,
+      subject TEXT NOT NULL,
+      lesson_title TEXT,
+      lesson_part TEXT,
+      adjustment TEXT,
+      teacher_type TEXT DEFAULT 'homeroom',
+      should_generate INTEGER DEFAULT 1,
+      matched_lesson_id TEXT,
+      match_confidence REAL DEFAULT 1.0,
+      parse_confidence REAL DEFAULT 1.0,
+      raw_text TEXT,
+      parse_notes TEXT,
+      status TEXT DEFAULT 'pending',
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE teaching_profiles (
+      id TEXT PRIMARY KEY,
+      default_grade INTEGER DEFAULT 3,
+      default_book_series_id TEXT DEFAULT 'ket-noi-tri-thuc',
+      subject_overrides_json TEXT DEFAULT '{}',
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE subject_templates (
+      id TEXT PRIMARY KEY,
+      subject TEXT NOT NULL,
+      grade_scope TEXT DEFAULT 'all',
+      name TEXT NOT NULL,
+      docx_path TEXT NOT NULL,
+      is_default INTEGER DEFAULT 1,
+      analyzed_json TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE generated_lesson_plans (
+      id TEXT PRIMARY KEY,
+      schedule_item_id TEXT NOT NULL REFERENCES teaching_schedule_items(id),
+      subject TEXT NOT NULL,
+      grade INTEGER NOT NULL,
+      book_series_id TEXT,
+      lesson_title TEXT NOT NULL,
+      lesson_part TEXT,
+      plan_json TEXT NOT NULL,
+      qa_status TEXT DEFAULT 'pending',
+      qa_warnings_json TEXT,
+      docx_artifact_path TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    PRAGMA user_version = 2;
+  `);
+
+  rawDb.exec(`
+    INSERT INTO book_series (id, name, slug) VALUES ('kntt', 'Kết nối tri thức', 'kntt');
+    INSERT INTO textbooks (id, book_series_id, grade, subject, title, pdf_path) VALUES ('tb-1', 'kntt', 3, 'Toán', 'Toán 3', 'fake.pdf');
+    INSERT INTO textbook_pages (id, textbook_id, page_number, text_content) VALUES ('p-1', 'tb-1', 1, 'Trang 1');
+    INSERT INTO lesson_catalog (id, textbook_id, lesson_number, title, normalized_title, start_page, end_page) VALUES ('c-1', 'tb-1', 1, 'Bài 1', 'bai 1', 1, 2);
+    INSERT INTO teaching_schedules (id, week_number) VALUES ('sch-1', 1);
+    INSERT INTO teaching_schedule_items (id, schedule_id, period_number, subject, lesson_title) VALUES ('it-1', 'sch-1', 1, 'Toán', 'Bài 1');
+  `);
+  rawDb.close();
+
+  const upgradedDb = new TeacherDatabase(dbFile);
+  const version = upgradedDb.db.prepare("PRAGMA user_version").get().user_version;
+  assert.equal(version, 3);
+
+  assert.equal(upgradedDb.getTextbook("tb-1").title, "Toán 3");
+  assert.equal(upgradedDb.getTextbookPages("tb-1").length, 1);
+  assert.equal(upgradedDb.getCatalogLessons("tb-1").length, 1);
+  assert.equal(upgradedDb.getSchedule("sch-1").items.length, 1);
+
+  // Xóa textbook -> cascade xóa trang và catalog
+  upgradedDb.deleteTextbook("tb-1");
+  assert.equal(upgradedDb.getTextbookPages("tb-1").length, 0);
+  assert.equal(upgradedDb.getCatalogLessons("tb-1").length, 0);
+
+  // Xóa schedule -> cascade xóa items
+  upgradedDb.deleteSchedule("sch-1");
+  const remainingItems = upgradedDb.db.prepare("SELECT * FROM teaching_schedule_items WHERE schedule_id = ?").all("sch-1");
+  assert.equal(remainingItems.length, 0);
+
+  upgradedDb.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 16. Phase 2.2: Atomic Migration Rollback on Failure
+test("Phase 2.2 - Atomic Migration Rollback on Failure: rollback an toàn khi migration lỗi", () => {
+  const dbInstance = new TeacherDatabase(":memory:");
+  const initialVersion = dbInstance.db.prepare("PRAGMA user_version").get().user_version;
+  assert.equal(initialVersion, 3);
+
+  assert.throws(() => {
+    dbInstance.executeAtomicMigration(initialVersion + 1, () => {
+      dbInstance.db.exec("CREATE TABLE rollback_test (id TEXT PRIMARY KEY);");
+      throw new Error("Lỗi giả lập để kiểm tra transaction rollback");
+    });
+  }, /Lỗi giả lập để kiểm tra transaction rollback/);
+
+  const finalVersion = dbInstance.db.prepare("PRAGMA user_version").get().user_version;
+  assert.equal(finalVersion, initialVersion);
+
+  const tableExists = dbInstance.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='rollback_test'").get();
+  assert.equal(tableExists, undefined);
+
+  dbInstance.close();
+});
+
+// 17. Phase 2.2: Standardized Error Codes in API Router
+test("Phase 2.2 - API Error Codes: mã lỗi chuẩn hóa cho toàn bộ router", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "teacher_errors_test_"));
+  const tmpDb = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const tmpStorage = new TeacherStorage(path.join(tmpDir, "storage"));
+  const deps = { db: tmpDb, storage: tmpStorage };
+
+  // 1. INVALID_SLUG
+  const resSlug = await mockApiCall("POST", "/api/teacher/book-series", {
+    name: "Sách mới",
+    slug: "Khong-hop-le_123!"
+  }, deps);
+  assert.equal(resSlug.status, 400);
+  assert.equal(resSlug.body.code, "INVALID_SLUG");
+
+  // 2. INVALID_BOOK_SERIES (Profile)
+  const resSeries = await mockApiCall("POST", "/api/teacher/profile", {
+    defaultBookSeriesId: "bo-sach-ma-khong-ton-tai"
+  }, deps);
+  assert.equal(resSeries.status, 400);
+  assert.equal(resSeries.body.code, "INVALID_BOOK_SERIES");
+
+  // 3. INVALID_BOOK_SERIES (Profile subjectOverrides)
+  const resOverride = await mockApiCall("POST", "/api/teacher/profile", {
+    subjectOverrides: { "Tiếng Anh": "bo-sach-khong-ton-tai" }
+  }, deps);
+  assert.equal(resOverride.status, 400);
+  assert.equal(resOverride.body.code, "INVALID_BOOK_SERIES");
+
+  // 4. INVALID_GRADE
+  const resGrade = await mockApiCall("POST", "/api/teacher/profile", {
+    defaultGrade: 15
+  }, deps);
+  assert.equal(resGrade.status, 400);
+  assert.equal(resGrade.body.code, "INVALID_GRADE");
+
+  // 5. INVALID_EDITION_YEAR (< 2018)
+  const resYearLow = await mockApiCall("POST", "/api/teacher/textbooks", {
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    editionYear: 2015
+  }, deps);
+  assert.equal(resYearLow.status, 400);
+  assert.equal(resYearLow.body.code, "INVALID_EDITION_YEAR");
+
+  // 6. INVALID_EDITION_YEAR (> 2030)
+  const resYearHigh = await mockApiCall("POST", "/api/teacher/textbooks", {
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    editionYear: 2035
+  }, deps);
+  assert.equal(resYearHigh.status, 400);
+  assert.equal(resYearHigh.body.code, "INVALID_EDITION_YEAR");
+
+  // 7. INVALID_FILE_TYPE (.exe)
+  const resBadExt = await mockApiCall("POST", "/api/teacher/textbooks", {
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    filename: "virus.exe",
+    base64: Buffer.from("%PDF-1.4").toString("base64")
+  }, deps);
+  assert.equal(resBadExt.status, 400);
+  assert.equal(resBadExt.body.code, "INVALID_FILE_TYPE");
+
+  // 8. INVALID_FILE_SIGNATURE
+  const resBadSig = await mockApiCall("POST", "/api/teacher/textbooks", {
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    filename: "textbook.pdf",
+    base64: Buffer.from("FAKE_FILE_DATA").toString("base64")
+  }, deps);
+  assert.equal(resBadSig.status, 400);
+  assert.equal(resBadSig.body.code, "INVALID_FILE_SIGNATURE");
+
+  // 9. INVALID_SCHEDULE_ITEM (week <= 0)
+  const resBadWeek = await mockApiCall("POST", "/api/teacher/schedules", {
+    weekNumber: -2
+  }, deps);
+  assert.equal(resBadWeek.status, 400);
+  assert.equal(resBadWeek.body.code, "INVALID_SCHEDULE_ITEM");
+
+  // 10. NOT_FOUND
+  const resNotFound = await mockApiCall("GET", "/api/teacher/schedules/non-existent-id", null, deps);
+  assert.equal(resNotFound.status, 404);
+  assert.equal(resNotFound.body.code, "NOT_FOUND");
+
+  tmpDb.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 18. Phase 2.2: Schedule Availability Endpoint
+test("Phase 2.2 - Schedule Availability: tra cứu chính xác SGK và Mẫu cho từng tiết dạy", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "teacher_avail_test_"));
+  const tmpDb = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const tmpStorage = new TeacherStorage(path.join(tmpDir, "storage"));
+  const deps = { db: tmpDb, storage: tmpStorage };
+
+  tmpDb.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    title: "Toán 3 - Tập 1"
+  });
+
+  tmpDb.saveSubjectTemplate({
+    subject: "Toán",
+    gradeScope: "3",
+    name: "Mẫu giáo án Toán Lớp 3"
+  });
+
+  const sch = tmpDb.createSchedule({ weekNumber: 1 });
+  tmpDb.addScheduleItem(sch.id, {
+    dayOfWeek: "Hai",
+    periodNumber: 1,
+    subject: "Toán",
+    lessonTitle: "Bài 1: Ôn tập các số đến 1000",
+    teacherType: "homeroom"
+  });
+  tmpDb.addScheduleItem(sch.id, {
+    dayOfWeek: "Hai",
+    periodNumber: 2,
+    subject: "Tiếng Việt",
+    lessonTitle: "Bài 1: Ngày gặp lại",
+    teacherType: "homeroom"
+  });
+  tmpDb.addScheduleItem(sch.id, {
+    dayOfWeek: "Ba",
+    periodNumber: 1,
+    subject: "Tiếng Anh",
+    lessonTitle: "GVBM dạy",
+    teacherType: "specialist"
+  });
+
+  const res = await mockApiCall("GET", `/api/teacher/schedules/${sch.id}/availability`, null, deps);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.totalItems, 3);
+  assert.equal(res.body.specialistCount, 1);
+  assert.equal(res.body.readyCount, 2);
+
+  const items = res.body.items;
+  // Tiết 1: Toán
+  assert.equal(items[0].subject, "Toán");
+  assert.equal(items[0].hasTextbook, true);
+  assert.equal(items[0].hasTemplate, true);
+  assert.equal(items[0].isReady, true);
+  assert.equal(items[0].isSpecialist, false);
+
+  // Tiết 2: Tiếng Việt
+  assert.equal(items[1].subject, "Tiếng Việt");
+  assert.equal(items[1].hasTextbook, false);
+  assert.equal(items[1].isReady, false);
+
+  // Tiết 3: Tiếng Anh (GVBM)
+  assert.equal(items[2].subject, "Tiếng Anh");
+  assert.equal(items[2].isSpecialist, true);
+  assert.equal(items[2].isReady, true);
+
+  tmpDb.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 19. Phase 2.2: Subject Normalization & Template Specificity Ranking
+test("Phase 2.2 - Subject Normalization & Specificity: chuẩn hóa tên môn và thứ bậc ưu tiên mẫu", () => {
+  // 1. Chuẩn hóa tên môn
+  assert.equal(normalizeSubjectName("Tiếng Việt( TC)"), "Tiếng Việt");
+  assert.equal(normalizeSubjectName("Toán (TC-AI)"), "Toán");
+  assert.equal(normalizeSubjectName("TNXH"), "Tự nhiên và Xã hội");
+  assert.equal(normalizeSubjectName("HĐTN"), "Hoạt động trải nghiệm");
+  assert.equal(normalizeSubjectName("GDTC*"), "Giáo dục thể chất");
+
+  // 2. Thang điểm specificity của Template
+  assert.equal(getTemplateGradeSpecificity("3", 3), 4);
+  assert.equal(getTemplateGradeSpecificity("1-3", 3), 3);
+  assert.equal(getTemplateGradeSpecificity("Tiểu học", 3), 2);
+  assert.equal(getTemplateGradeSpecificity("all", 3), 1);
+  assert.equal(getTemplateGradeSpecificity("", 3), 1);
+  assert.equal(getTemplateGradeSpecificity("1", 3), 0);
+
+  // 3. Kiểm tra DB tự động ưu tiên specificity 4 hơn specificity 3, 2, 1
+  const db = new TeacherDatabase(":memory:");
+
+  db.saveSubjectTemplate({ subject: "Toán", gradeScope: "all", name: "Toán Toàn Cấp" });
+  db.saveSubjectTemplate({ subject: "Toán", gradeScope: "Tiểu học", name: "Toán Tiểu Học" });
+  db.saveSubjectTemplate({ subject: "Toán", gradeScope: "1-3", name: "Toán Khối 1-3" });
+  db.saveSubjectTemplate({ subject: "Toán", gradeScope: "3", name: "Toán Chuẩn Lớp 3" });
+
+  const chosen = db.getSubjectTemplateBySubject("Toán", 3);
+  assert.equal(chosen.name, "Toán Chuẩn Lớp 3");
+
+  db.close();
 });

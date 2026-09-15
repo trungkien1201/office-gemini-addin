@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const { getTeacherDatabase } = require("./db");
 const { getTeacherStorage } = require("./storage");
 const { getJobQueue } = require("./jobQueue");
@@ -9,8 +10,13 @@ const { processSourceFile } = require("./pdfProcessor");
 const { getTeacherAiService, setSessionKeys, getSessionKeys } = require("./aiService");
 const { exportLessonPlanDocx } = require("./docxExporter");
 const { exportSlideDeckPptx } = require("./pptxExporter");
-const crypto = require("crypto");
-const { sanitizeUploadFilename, validateFileSignature, slugifyVietnamese } = require("./utils");
+const {
+  sanitizeUploadFilename,
+  validateFileSignature,
+  slugifyVietnamese,
+  isValidSlug,
+  normalizeSubjectName
+} = require("./utils");
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
@@ -28,11 +34,11 @@ function sendText(res, status, text) {
   res.end(text);
 }
 
-async function handleTeacherApi(req, res, pathname, serverConfig) {
-  const db = getTeacherDatabase();
-  const queue = getJobQueue();
-  const storage = getTeacherStorage();
-  const aiService = getTeacherAiService(serverConfig);
+async function handleTeacherApi(req, res, pathname, serverConfig, dependencies = {}) {
+  const db = dependencies.db || getTeacherDatabase();
+  const queue = dependencies.queue || getJobQueue();
+  const storage = dependencies.storage || getTeacherStorage();
+  const aiService = dependencies.aiService || getTeacherAiService(serverConfig);
 
   const parts = pathname.replace(/^\/api\/teacher\/?/, "").split("/");
   const [resource, id, subResource, subId] = parts;
@@ -52,7 +58,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
       if (!subResource) {
         if (req.method === "GET") {
           const project = db.getProject(id);
-          if (!project) return sendJson(res, 404, { error: "Không tìm thấy bài giảng." });
+          if (!project) return sendJson(res, 404, { error: "Không tìm thấy bài giảng.", code: "NOT_FOUND" });
           const plan = db.getLessonPlan(id);
           const slides = db.getSlideDeck(id);
           const sources = db.getSources(id);
@@ -76,7 +82,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
         if (req.method === "POST") {
           const body = req.body || {};
           if (!body.filename || !body.base64) {
-            return sendJson(res, 400, { error: "Cần cung cấp filename và base64." });
+            return sendJson(res, 400, { error: "Cần cung cấp filename và base64.", code: "INVALID_FILE_TYPE" });
           }
           const buffer = Buffer.from(body.base64.replace(/^data:[^;]+;base64,/, ""), "base64");
           const result = await processSourceFile(id, body.filename, buffer, body.fileType);
@@ -126,14 +132,13 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
       if (req.method === "POST") {
         const body = req.body || {};
         const projectId = body.projectId;
-        const jobType = body.type; // 'plan_generate', 'slide_generate', 'export_docx', 'export_pptx', 'image_generate'
+        const jobType = body.type;
         if (!projectId || !jobType) {
-          return sendJson(res, 400, { error: "Thiếu projectId hoặc type của tác vụ." });
+          return sendJson(res, 400, { error: "Thiếu projectId hoặc type của tác vụ.", code: "INVALID_SCHEDULE_ITEM" });
         }
 
         const job = db.createJob(projectId, jobType);
 
-        // Run asynchronously in JobQueue
         queue.runJob(job.id, jobType, async (progress) => {
           if (jobType === "plan_generate") {
             progress(15, "Đang phân tích SGK và trích xuất nội dung...");
@@ -171,7 +176,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
       if (!subResource) {
         if (req.method === "GET") {
           const job = db.getJob(id);
-          if (!job) return sendJson(res, 404, { error: "Không tìm thấy tác vụ." });
+          if (!job) return sendJson(res, 404, { error: "Không tìm thấy tác vụ.", code: "NOT_FOUND" });
           return sendJson(res, 200, { job });
         }
       } else if (subResource === "cancel") {
@@ -180,7 +185,6 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
           return sendJson(res, 200, { success: true });
         }
       } else if (subResource === "events") {
-        // SSE connection
         res.writeHead(200, {
           "Content-Type": "text/event-stream",
           "Cache-Control": "no-cache",
@@ -193,15 +197,14 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
     }
   }
 
-  // 3. Artifacts (Download files)
+  // 3. Artifacts
   if (resource === "artifacts" && id) {
     const artifact = db.getArtifact(id);
     if (!artifact || !fs.existsSync(artifact.local_path)) {
-      return sendJson(res, 404, { error: "Không tìm thấy tệp xuất." });
+      return sendJson(res, 404, { error: "Không tìm thấy tệp xuất.", code: "NOT_FOUND" });
     }
 
     if (subResource === "base64") {
-      // Return base64 for PowerPoint.createPresentation(base64)
       const buffer = fs.readFileSync(artifact.local_path);
       return sendJson(res, 200, {
         filename: artifact.filename,
@@ -228,7 +231,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
   if (resource === "images" && id && subResource) {
     const imgPath = storage.getImagePath(id, subResource);
     if (!fs.existsSync(imgPath)) {
-      return sendJson(res, 404, { error: "Không tìm thấy ảnh." });
+      return sendJson(res, 404, { error: "Không tìm thấy ảnh.", code: "NOT_FOUND" });
     }
     res.writeHead(200, { "Content-Type": "image/svg+xml" });
     fs.createReadStream(imgPath).pipe(res);
@@ -287,18 +290,22 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
       const filename = body.filename || `template_${Date.now()}.docx`;
       const base64Data = body.base64 || "";
       if (!base64Data) {
-        return sendJson(res, 400, { error: "Thiếu dữ liệu tệp Word." });
+        return sendJson(res, 400, { error: "Thiếu dữ liệu tệp Word.", code: "INVALID_FILE_TYPE" });
       }
 
       const cleanBase64 = base64Data.replace(/^data:.*?;base64,/, "");
       const buffer = Buffer.from(cleanBase64, "base64");
+
+      if (!validateFileSignature(buffer, "docx")) {
+        return sendJson(res, 400, { error: "Tệp tải lên không phải là tệp Word .docx hợp lệ.", code: "INVALID_FILE_SIGNATURE" });
+      }
 
       const { parseDocxTemplate } = require("./docxExporter");
       let parsed;
       try {
         parsed = parseDocxTemplate(buffer);
       } catch (err) {
-        return sendJson(res, 400, { error: "Lỗi phân tích tệp Word: " + err.message });
+        return sendJson(res, 400, { error: "Lỗi phân tích tệp Word: " + err.message, code: "INVALID_FILE_TYPE" });
       }
 
       const safeFilename = `${Date.now()}_${path.basename(filename).replace(/[^a-zA-Z0-9._-]/g, "_")}`;
@@ -328,7 +335,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
 
     if (id && req.method === "GET") {
       const template = db.getTemplate(id);
-      if (!template) return sendJson(res, 404, { error: "Không tìm thấy mẫu." });
+      if (!template) return sendJson(res, 404, { error: "Không tìm thấy mẫu.", code: "NOT_FOUND" });
       return sendJson(res, 200, { template });
     }
 
@@ -347,17 +354,22 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
       try {
         const body = req.body || {};
         if (!body.name || !body.name.trim()) {
-          return sendJson(res, 400, { error: "Tên bộ sách không được để trống." });
+          return sendJson(res, 400, { error: "Tên bộ sách không được để trống.", code: "INVALID_BOOK_SERIES" });
+        }
+        if (body.slug !== undefined && body.slug !== null && body.slug !== "") {
+          if (!isValidSlug(body.slug)) {
+            return sendJson(res, 400, { error: "Mã định danh bộ sách (slug) không hợp lệ.", code: "INVALID_SLUG" });
+          }
         }
         const created = db.createBookSeries(body);
         return sendJson(res, 201, { series: created });
       } catch (err) {
-        return sendJson(res, 400, { error: err.message });
+        return sendJson(res, 400, { error: err.message, code: "INVALID_BOOK_SERIES" });
       }
     }
   }
 
-  // 8. Teaching Profile (Cấu hình lớp và bộ sách mặc định)
+  // 8. Teaching Profile
   if (resource === "profile") {
     if (req.method === "GET") {
       return sendJson(res, 200, { profile: db.getTeachingProfile() });
@@ -368,25 +380,36 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
         if (body.defaultGrade !== undefined || body.default_grade !== undefined) {
           const g = Number(body.defaultGrade !== undefined ? body.defaultGrade : body.default_grade);
           if (isNaN(g) || g < 1 || g > 12) {
-            return sendJson(res, 400, { error: "Khối lớp mặc định phải từ 1 đến 12." });
+            return sendJson(res, 400, { error: "Khối lớp mặc định phải từ 1 đến 12.", code: "INVALID_GRADE" });
           }
         }
         const seriesId = body.defaultBookSeriesId || body.default_book_series_id;
         if (seriesId) {
           const s = db.getBookSeries(seriesId);
           if (!s) {
-            return sendJson(res, 400, { error: `Bộ sách mặc định '${seriesId}' không tồn tại trong hệ thống.` });
+            return sendJson(res, 400, { error: `Bộ sách mặc định '${seriesId}' không tồn tại trong hệ thống.`, code: "INVALID_BOOK_SERIES" });
+          }
+        }
+        const overrides = body.subjectOverrides || body.subject_overrides;
+        if (overrides && typeof overrides === "object") {
+          for (const [subj, sid] of Object.entries(overrides)) {
+            if (sid && !db.getBookSeries(sid)) {
+              return sendJson(res, 400, {
+                error: `Bộ sách '${sid}' cho môn '${subj}' không tồn tại trong hệ thống.`,
+                code: "INVALID_BOOK_SERIES"
+              });
+            }
           }
         }
         const updated = db.updateTeachingProfile(body);
         return sendJson(res, 200, { profile: updated });
       } catch (err) {
-        return sendJson(res, 400, { error: err.message });
+        return sendJson(res, 400, { error: err.message, code: "INVALID_BOOK_SERIES" });
       }
     }
   }
 
-  // 9. Textbooks Library (Thư viện SGK)
+  // 9. Textbooks Library
   if (resource === "textbooks") {
     if (!id) {
       if (req.method === "GET") {
@@ -404,46 +427,62 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
           const body = req.body || {};
           const subject = body.subject ? String(body.subject).trim() : "";
           if (!subject) {
-            return sendJson(res, 400, { error: "Môn học không được để trống." });
+            return sendJson(res, 400, { error: "Môn học không được để trống.", code: "INVALID_BOOK_SERIES" });
           }
           const grade = Number(body.grade);
           if (isNaN(grade) || grade < 1 || grade > 12) {
-            return sendJson(res, 400, { error: "Khối lớp phải là số từ 1 đến 12." });
+            return sendJson(res, 400, { error: "Khối lớp phải là số từ 1 đến 12.", code: "INVALID_GRADE" });
           }
           const seriesId = body.bookSeriesId || "ket-noi-tri-thuc";
           const s = db.getBookSeries(seriesId);
           if (!s) {
-            return sendJson(res, 400, { error: `Bộ sách '${seriesId}' không tồn tại trong hệ thống.` });
+            return sendJson(res, 400, { error: `Bộ sách '${seriesId}' không tồn tại trong hệ thống.`, code: "INVALID_BOOK_SERIES" });
           }
           let volume = null;
           if (body.volume !== undefined && body.volume !== null && body.volume !== "") {
             const v = Number(body.volume);
             if (isNaN(v) || v <= 0) {
-              return sendJson(res, 400, { error: "Tập phải là số nguyên dương (> 0)." });
+              return sendJson(res, 400, { error: "Tập phải là số nguyên dương (> 0).", code: "INVALID_BOOK_SERIES" });
             }
             volume = v;
           }
+          const rawYear = body.editionYear !== undefined ? body.editionYear : body.edition_year;
+          let editionYear = null;
+          if (rawYear !== undefined && rawYear !== null && rawYear !== "") {
+            const yr = Number(rawYear);
+            if (isNaN(yr) || yr < 2018 || yr > 2030) {
+              return sendJson(res, 400, { error: "Năm xuất bản phải là năm hợp lệ từ 2018 đến 2030.", code: "INVALID_EDITION_YEAR" });
+            }
+            editionYear = yr;
+          }
+
           let pdfPath = body.pdfPath || "";
           let fileHash = "";
+          if (body.filename) {
+            if (!body.filename.toLowerCase().endsWith(".pdf")) {
+              return sendJson(res, 400, { error: "Định dạng tệp không được hỗ trợ. Chỉ chấp nhận .pdf.", code: "INVALID_FILE_TYPE" });
+            }
+          }
           if (body.base64 && body.filename) {
             const safeName = sanitizeUploadFilename(body.filename, [".pdf"]);
             const cleanBase64 = body.base64.replace(/^data:.*?;base64,/, "");
             const buffer = Buffer.from(cleanBase64, "base64");
             if (!validateFileSignature(buffer, "pdf")) {
-              return sendJson(res, 400, { error: "Tệp tải lên không phải là tệp PDF hợp lệ (thiếu chữ ký %PDF)." });
+              return sendJson(res, 400, { error: "Tệp tải lên không phải là tệp PDF hợp lệ (thiếu chữ ký %PDF).", code: "INVALID_FILE_SIGNATURE" });
             }
             const safeFilename = `${Date.now()}_${safeName}`;
             pdfPath = storage.getTextbookPath(seriesId, grade, subject, safeFilename);
             fs.writeFileSync(pdfPath, buffer);
             fileHash = crypto.createHash("sha256").update(buffer).digest("hex");
           }
+
           const created = db.createTextbook({
             bookSeriesId: seriesId,
             grade,
             subject,
             volume,
             title: body.title || `${subject} Lớp ${grade}${volume ? ` - Tập ${volume}` : ""}`,
-            editionYear: body.editionYear !== undefined ? body.editionYear : (body.edition_year !== undefined ? body.edition_year : null),
+            editionYear,
             publisher: body.publisher || (s && s.publisher) || "",
             pdfPath: pdfPath,
             fileHash: fileHash,
@@ -452,13 +491,14 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
           });
           return sendJson(res, 201, { textbook: created });
         } catch (err) {
-          return sendJson(res, 400, { error: err.message });
+          const errCode = err.message && err.message.includes("Định dạng tệp") ? "INVALID_FILE_TYPE" : "INVALID_BOOK_SERIES";
+          return sendJson(res, 400, { error: err.message, code: errCode });
         }
       }
     } else {
       if (req.method === "GET") {
         const tb = db.getTextbook(id);
-        if (!tb) return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa." });
+        if (!tb) return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa.", code: "NOT_FOUND" });
         const pages = db.getTextbookPages(id);
         const lessons = db.getCatalogLessons(id);
         return sendJson(res, 200, { textbook: tb, pages, lessons });
@@ -470,7 +510,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
     }
   }
 
-  // 10. Subject Templates (Mẫu giáo án theo môn)
+  // 10. Subject Templates
   if (resource === "subject-templates") {
     if (!id) {
       if (req.method === "GET") {
@@ -481,15 +521,20 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
           const body = req.body || {};
           const subject = body.subject ? String(body.subject).trim() : "";
           if (!subject) {
-            return sendJson(res, 400, { error: "Môn học cho mẫu giáo án không được để trống." });
+            return sendJson(res, 400, { error: "Môn học cho mẫu giáo án không được để trống.", code: "INVALID_SCHEDULE_ITEM" });
           }
           let docxPath = body.docxPath || "";
+          if (body.filename) {
+            if (!body.filename.toLowerCase().endsWith(".docx")) {
+              return sendJson(res, 400, { error: "Định dạng tệp không được hỗ trợ. Chỉ chấp nhận .docx.", code: "INVALID_FILE_TYPE" });
+            }
+          }
           if (body.base64 && body.filename) {
             const safeName = sanitizeUploadFilename(body.filename, [".docx"]);
             const cleanBase64 = body.base64.replace(/^data:.*?;base64,/, "");
             const buffer = Buffer.from(cleanBase64, "base64");
             if (!validateFileSignature(buffer, "docx")) {
-              return sendJson(res, 400, { error: "Tệp tải lên không phải là tệp Word .docx hợp lệ." });
+              return sendJson(res, 400, { error: "Tệp tải lên không phải là tệp Word .docx hợp lệ.", code: "INVALID_FILE_SIGNATURE" });
             }
             const safeFilename = `${Date.now()}_${safeName}`;
             docxPath = storage.getSubjectTemplatePath(subject, safeFilename);
@@ -505,13 +550,13 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
           });
           return sendJson(res, 201, { template: created });
         } catch (err) {
-          return sendJson(res, 400, { error: err.message });
+          return sendJson(res, 400, { error: err.message, code: "INVALID_SCHEDULE_ITEM" });
         }
       }
     } else {
       if (req.method === "GET") {
         const tpl = db.getSubjectTemplate(id);
-        if (!tpl) return sendJson(res, 404, { error: "Không tìm thấy mẫu môn học." });
+        if (!tpl) return sendJson(res, 404, { error: "Không tìm thấy mẫu môn học.", code: "NOT_FOUND" });
         return sendJson(res, 200, { template: tpl });
       }
       if (req.method === "DELETE") {
@@ -521,7 +566,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
     }
   }
 
-  // 11. Teaching Schedules (Kế hoạch dạy học tuần)
+  // 11. Teaching Schedules
   if (resource === "schedules") {
     if (!id) {
       if (req.method === "GET") {
@@ -532,19 +577,23 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
           const body = req.body || {};
           const weekNumber = Number(body.weekNumber !== undefined ? body.weekNumber : (body.week_number !== undefined ? body.week_number : 1));
           if (isNaN(weekNumber) || weekNumber <= 0) {
-            return sendJson(res, 400, { error: "Số thứ tự tuần phải là số nguyên dương (> 0)." });
+            return sendJson(res, 400, { error: "Số thứ tự tuần phải là số nguyên dương (> 0).", code: "INVALID_SCHEDULE_ITEM" });
           }
           let rawFilename = body.filename || "";
           let rawPath = "";
           let fileHash = "";
           let parseStatus = "pending";
           if (body.base64 && body.filename) {
+            const lowerName = body.filename.toLowerCase();
+            if (!lowerName.endsWith(".docx") && !lowerName.endsWith(".pdf")) {
+              return sendJson(res, 400, { error: "Định dạng tệp không được hỗ trợ. Chỉ chấp nhận .docx hoặc .pdf.", code: "INVALID_FILE_TYPE" });
+            }
             const safeName = sanitizeUploadFilename(body.filename, [".docx", ".pdf"]);
             const cleanBase64 = body.base64.replace(/^data:.*?;base64,/, "");
             const buffer = Buffer.from(cleanBase64, "base64");
             const ext = safeName.endsWith(".pdf") ? "pdf" : "docx";
             if (!validateFileSignature(buffer, ext)) {
-              return sendJson(res, 400, { error: `Tệp tải lên không phải là định dạng ${ext.toUpperCase()} hợp lệ.` });
+              return sendJson(res, 400, { error: `Tệp tải lên không phải là định dạng ${ext.toUpperCase()} hợp lệ.`, code: "INVALID_FILE_SIGNATURE" });
             }
             const safeFilename = `${Date.now()}_${safeName}`;
             rawPath = storage.getSchedulePath(safeFilename);
@@ -570,19 +619,86 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
           }
           return sendJson(res, 201, { schedule: db.getSchedule(schedule.id) });
         } catch (err) {
-          return sendJson(res, 400, { error: err.message });
+          return sendJson(res, 400, { error: err.message, code: "INVALID_SCHEDULE_ITEM" });
         }
       }
     } else {
       if (!subResource) {
         if (req.method === "GET") {
           const sch = db.getSchedule(id);
-          if (!sch) return sendJson(res, 404, { error: "Không tìm thấy kế hoạch tuần." });
+          if (!sch) return sendJson(res, 404, { error: "Không tìm thấy kế hoạch tuần.", code: "NOT_FOUND" });
           return sendJson(res, 200, { schedule: sch });
         }
         if (req.method === "DELETE") {
           db.deleteSchedule(id);
           return sendJson(res, 200, { success: true });
+        }
+      } else if (subResource === "availability") {
+        if (req.method === "GET") {
+          const sch = db.getSchedule(id);
+          if (!sch) return sendJson(res, 404, { error: "Không tìm thấy kế hoạch tuần.", code: "NOT_FOUND" });
+
+          const profile = db.getTeachingProfile() || {};
+          const defaultGrade = profile.defaultGrade || 3;
+          const defaultSeries = profile.defaultBookSeriesId || "ket-noi-tri-thuc";
+          const overrides = profile.subjectOverrides || {};
+
+          const allTextbooks = db.listTextbooks();
+          const itemsAvailability = (sch.items || []).map((it) => {
+            const normSubj = normalizeSubjectName(it.subject);
+            const grade = it.grade || defaultGrade;
+            const targetSeries = overrides[normSubj] || defaultSeries;
+
+            const matchedTb = allTextbooks.find((tb) => {
+              const tbNormSubj = normalizeSubjectName(tb.subject);
+              return (
+                (tbNormSubj === normSubj || tb.subject === it.subject) &&
+                Number(tb.grade) === Number(grade) &&
+                tb.book_series_id === targetSeries
+              );
+            });
+
+            const template = db.getSubjectTemplateBySubject(normSubj, grade);
+            const isSpecialist = Boolean(it.is_specialist || it.teacher_type === "specialist" || (it.lesson_title && it.lesson_title.toLowerCase().includes("gvbm")));
+
+            return {
+              itemId: it.id,
+              rawSubject: it.subject,
+              subject: normSubj,
+              grade,
+              periodNumber: it.period_number,
+              lessonTitle: it.lesson_title,
+              isSpecialist,
+              targetBookSeriesId: targetSeries,
+              hasTextbook: Boolean(matchedTb),
+              textbook: matchedTb
+                ? {
+                    id: matchedTb.id,
+                    title: matchedTb.title,
+                    bookSeriesId: matchedTb.book_series_id,
+                    editionYear: matchedTb.edition_year
+                  }
+                : null,
+              hasTemplate: Boolean(template),
+              template: template
+                ? {
+                    id: template.id,
+                    name: template.name,
+                    gradeScope: template.grade_scope
+                  }
+                : null,
+              isReady: Boolean(isSpecialist || (matchedTb && template))
+            };
+          });
+
+          return sendJson(res, 200, {
+            scheduleId: sch.id,
+            weekNumber: sch.week_number,
+            totalItems: itemsAvailability.length,
+            readyCount: itemsAvailability.filter((i) => i.isReady).length,
+            specialistCount: itemsAvailability.filter((i) => i.isSpecialist).length,
+            items: itemsAvailability
+          });
         }
       } else if (subResource === "items") {
         if (!subId) {
@@ -591,7 +707,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
               const itemId = db.addScheduleItem(id, req.body || {});
               return sendJson(res, 201, { itemId });
             } catch (err) {
-              return sendJson(res, 400, { error: err.message });
+              return sendJson(res, 400, { error: err.message, code: "INVALID_SCHEDULE_ITEM" });
             }
           }
         } else {
@@ -600,7 +716,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
               const updated = db.updateScheduleItem(subId, req.body || {});
               return sendJson(res, 200, { item: updated });
             } catch (err) {
-              return sendJson(res, 400, { error: err.message });
+              return sendJson(res, 400, { error: err.message, code: "INVALID_SCHEDULE_ITEM" });
             }
           }
         }
@@ -626,7 +742,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
     });
   }
 
-  return sendJson(res, 404, { error: "Không tìm thấy API yêu cầu." });
+  return sendJson(res, 404, { error: "Không tìm thấy API yêu cầu.", code: "NOT_FOUND" });
 }
 
 module.exports = { handleTeacherApi };

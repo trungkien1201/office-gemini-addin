@@ -80,10 +80,101 @@ function templateAppliesToGrade(gradeScope, targetGrade) {
 }
 
 /**
- * Generates a deterministic, URL/filesystem-safe slug from Vietnamese text.
- * E.g. "Tiếng Việt" -> "tieng-viet"
- *      "Tự nhiên và Xã hội" -> "tu-nhien-va-xa-hoi"
+ * Calculates grade specificity score for template ranking:
+ * 4: Exact grade match (e.g. grade_scope = "3")
+ * 3: Explicit numeric range (e.g. "1-5", "1-3")
+ * 2: Educational level (e.g. "Tiểu học", "THCS")
+ * 1: All / global / empty (e.g. "all", "*", "")
+ * 0: Does not apply to target grade
  */
+function getTemplateGradeSpecificity(gradeScope, targetGrade) {
+  if (!templateAppliesToGrade(gradeScope, targetGrade)) return 0;
+  if (!gradeScope || gradeScope === "all" || gradeScope === "*") return 1;
+
+  const scope = String(gradeScope).trim().toLowerCase();
+  if (/^\d+$/.test(scope)) {
+    return 4; // Exact single grade match
+  }
+  if (/^\d+\s*[-..]\s*\d+$/.test(scope)) {
+    return 3; // Explicit range
+  }
+  if (scope === "tiểu học" || scope === "tieu hoc" || scope === "primary" ||
+      scope === "thcs" || scope === "secondary" || scope === "thpt" || scope === "high") {
+    return 2; // Educational level
+  }
+  return 1;
+}
+
+/**
+ * Validates a slug against ^[a-z0-9]+(?:-[a-z0-9]+)*$
+ */
+function isValidSlug(slug) {
+  if (!slug || typeof slug !== "string") return false;
+  return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug);
+}
+
+/**
+ * Normalizes subject names across various schedule notation aliases to canonical names.
+ */
+function normalizeSubjectName(rawSubject) {
+  if (!rawSubject || typeof rawSubject !== "string") return "";
+  const s = rawSubject.trim().replace(/\s+/g, " ");
+
+  // Tiếng Việt family (bao gồm Tiếng Việt( TC), T.Việt-TC, etc.)
+  if (/^(?:tiếng việt|t\.việt|tieng viet|t việt)(?:\s*\(.*?\)|-.*?)?$/i.test(s) || /luyện từ và câu|tập đọc|chính tả/i.test(s)) {
+    return "Tiếng Việt";
+  }
+  // Toán family (bao gồm Toán (TC-AI), Toán(TC), etc.)
+  if (/^(?:toán|toan)(?:\s*\(.*?\)|-.*?)?$/i.test(s)) {
+    return "Toán";
+  }
+  // Tự nhiên và Xã hội family
+  if (/^(?:tnxh|tự nhiên và xã hội|tự nhiên & xã hội|tu nhien va xa hoi)$/i.test(s)) {
+    return "Tự nhiên và Xã hội";
+  }
+  // Hoạt động trải nghiệm family
+  if (/^(?:hđtn|hdtn|hoạt động trải nghiệm|hoat dong trai nghiem)$/i.test(s)) {
+    return "Hoạt động trải nghiệm";
+  }
+  // Đạo đức
+  if (/^(?:đạo đức|dao duc)$/i.test(s)) {
+    return "Đạo đức";
+  }
+  // Công nghệ
+  if (/^(?:công nghệ|cong nghe)$/i.test(s)) {
+    return "Công nghệ";
+  }
+  // Tin học
+  if (/^(?:tin học|tin hoc)$/i.test(s)) {
+    return "Tin học";
+  }
+  // Mĩ thuật
+  if (/^(?:mĩ thuật|mỹ thuật|mi thuat|my thuat)$/i.test(s)) {
+    return "Mĩ thuật";
+  }
+  // Âm nhạc
+  if (/^(?:âm nhạc|am nhac)$/i.test(s)) {
+    return "Âm nhạc";
+  }
+  // Giáo dục thể chất
+  if (/^(?:gdtc\*?|giáo dục thể chất|giao duc the chat)$/i.test(s)) {
+    return "Giáo dục thể chất";
+  }
+  // Tiếng Anh
+  if (/^(?:tiếng anh|tieng anh|english)$/i.test(s)) {
+    return "Tiếng Anh";
+  }
+  // Lịch sử và Địa lí
+  if (/^(?:ls&đl|ls&dl|lịch sử và địa lí|lịch sử & địa lí|lich su va dia li)$/i.test(s)) {
+    return "Lịch sử và Địa lí";
+  }
+  // Khoa học
+  if (/^(?:khoa học|khoa hoc)$/i.test(s)) {
+    return "Khoa học";
+  }
+
+  return s;
+}
 function slugifyVietnamese(text) {
   if (!text || typeof text !== "string") return "general";
   let str = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
@@ -203,7 +294,10 @@ module.exports = {
   normalizePeriodLabel,
   normalizeLessonTitle,
   templateAppliesToGrade,
+  getTemplateGradeSpecificity,
   slugifyVietnamese,
+  isValidSlug,
+  normalizeSubjectName,
   sanitizeUploadFilename,
   validateFileSignature,
   getTextbookStatusPresentation,
