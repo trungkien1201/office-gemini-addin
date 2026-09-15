@@ -35,6 +35,14 @@ function escapeAttribute(str) {
     .replace(/>/g, "&gt;");
 }
 
+function formatSafeSearchSnippet(snippet) {
+  if (!snippet) return "";
+  const escaped = escapeHtml(String(snippet));
+  return escaped
+    .replace(/\[\[H\]\]/g, "<mark>")
+    .replace(/\[\[\/H\]\]/g, "</mark>");
+}
+
 // --- Status Presentation Mapping (uploaded !== indexed) ---
 function getTextbookStatusPresentation(status) {
   switch (status) {
@@ -254,9 +262,11 @@ async function startIndexingTextbook(textbookId) {
 
 async function pollTextbookJob(jobId, textbookId) {
   await loadTextbooks();
+  let consecutiveErrors = 0;
   const timer = setInterval(async () => {
     try {
       const jobRes = await apiCall(`/api/teacher/jobs/${jobId}`);
+      consecutiveErrors = 0;
       const job = jobRes.job;
       if (!job) {
         clearInterval(timer);
@@ -291,7 +301,11 @@ async function pollTextbookJob(jobId, textbookId) {
         }
       }
     } catch (_) {
-      clearInterval(timer);
+      consecutiveErrors++;
+      if (consecutiveErrors >= 3) {
+        clearInterval(timer);
+        showToast("warning", "Mất kết nối kiểm tra tiến trình lập chỉ mục sau 3 lần thử. Vui lòng làm mới trang.");
+      }
     }
   }, 1200);
 }
@@ -338,13 +352,36 @@ async function fetchAndRenderPages(page = 1) {
 
     if (listEl) {
       listEl.innerHTML = data.pages.map(p => {
-        const excerpt = p.raw_text ? escapeHtml(p.raw_text.substring(0, 300)) + (p.raw_text.length > 300 ? "..." : "") : "<i>(Trang không có chữ hoặc chỉ chứa ảnh)</i>";
-        const ocrBadge = p.ocr_applied ? '<span class="badge-status badge-warning" style="font-size: 11px;">OCR</span>' : '<span class="badge-status badge-success" style="font-size: 11px;">Native Text</span>';
+        const textToDisplay = p.searchable_text || p.text_content || p.raw_text || "";
+        const excerpt = textToDisplay ? escapeHtml(textToDisplay.substring(0, 300)) + (textToDisplay.length > 300 ? "..." : "") : "<i>(Trang không có chữ hoặc chỉ chứa ảnh)</i>";
+        
+        let metadata = {};
+        if (p.metadata_json) {
+          try {
+            metadata = typeof p.metadata_json === "string" ? JSON.parse(p.metadata_json) : p.metadata_json;
+          } catch (_) {
+            metadata = {};
+          }
+        }
+
+        const isOcr = p.extraction_method === "ocr" || p.ocr_applied || metadata.method === "ocr";
+        const ocrBadge = isOcr
+          ? '<span class="badge-status badge-warning" style="font-size: 11px;">OCR</span>'
+          : '<span class="badge-status badge-success" style="font-size: 11px;">Native Text</span>';
+
+        const reviewBadge = (p.needs_review === 1 || p.needs_review === true)
+          ? '<span class="badge-status badge-danger" style="font-size: 11px; margin-left: 4px;">Cần kiểm tra</span>'
+          : '';
+
+        const printedPageStr = (p.printed_page_number !== null && p.printed_page_number !== undefined)
+          ? `Trang in: ${escapeHtml(p.printed_page_number)} (PDF: ${escapeHtml(p.page_number)})`
+          : `PDF trang ${escapeHtml(p.page_number)}`;
+
         return `
           <div style="border: 1px solid var(--border-color, #e0e0e0); border-radius: 6px; padding: 10px; margin-bottom: 8px; background: var(--bg-card, #fff);">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-              <strong>Trang ${p.page_number}</strong>
-              ${ocrBadge}
+              <strong>${printedPageStr}</strong>
+              <div>${ocrBadge}${reviewBadge}</div>
             </div>
             <div style="font-size: 13px; color: var(--text-color, #333); white-space: pre-wrap; max-height: 120px; overflow-y: auto; line-height: 1.5; background: #fafafa; padding: 8px; border-radius: 4px;">${excerpt}</div>
           </div>
@@ -388,11 +425,17 @@ async function searchTextbookPages() {
 
     if (listEl) {
       listEl.innerHTML = results.map(p => {
-        const snippet = p.match_snippet || (p.raw_text ? escapeHtml(p.raw_text.substring(0, 200)) : "");
+        const textToDisplay = p.searchable_text || p.text_content || p.raw_text || "";
+        const snippet = p.match_snippet
+          ? formatSafeSearchSnippet(p.match_snippet)
+          : (textToDisplay ? escapeHtml(textToDisplay.substring(0, 200)) : "");
+        const printedPageStr = (p.printed_page_number !== null && p.printed_page_number !== undefined)
+          ? `Trang in: ${escapeHtml(p.printed_page_number)} (PDF: ${escapeHtml(p.page_number)})`
+          : `PDF trang ${escapeHtml(p.page_number)}`;
         return `
           <div style="border: 1px solid var(--border-color, #e0e0e0); border-radius: 6px; padding: 10px; margin-bottom: 8px; background: var(--bg-card, #fff);">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-              <strong>Trang ${p.page_number}</strong>
+              <strong>${printedPageStr}</strong>
               <span class="badge-status badge-success" style="font-size: 11px;">Khớp FTS</span>
             </div>
             <div style="font-size: 13px; line-height: 1.5; background: #fafafa; padding: 8px; border-radius: 4px;">...${snippet}...</div>
@@ -1102,3 +1145,13 @@ document.addEventListener("DOMContentLoaded", function () {
   // Khởi động ứng dụng tuần tự, chống race conditions
   bootstrapTeacherApp();
 });
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    TeacherState,
+    escapeHtml,
+    escapeAttribute,
+    formatSafeSearchSnippet,
+    getTextbookStatusPresentation
+  };
+}

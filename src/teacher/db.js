@@ -1,5 +1,7 @@
 "use strict";
 
+const fs = require("fs");
+const path = require("path");
 const { DatabaseSync } = require("node:sqlite");
 const { getTeacherStorage } = require("./storage");
 const crypto = require("crypto");
@@ -16,9 +18,35 @@ const {
 
 const DB_SCHEMA_VERSION = 4;
 
+function formatTextbookPageRow(row) {
+  if (!row) return row;
+  let meta = {};
+  if (row.metadata_json) {
+    try {
+      meta = typeof row.metadata_json === "string" ? JSON.parse(row.metadata_json) : row.metadata_json;
+    } catch (_) {
+      meta = {};
+    }
+  }
+  if (row.raw_text === undefined) {
+    row.raw_text = row.text_content !== undefined ? row.text_content : "";
+  }
+  if (row.extraction_method === undefined) {
+    row.extraction_method = meta.extractionMethod || (row.image_path ? "ocr" : "pdfjs");
+  }
+  if (row.ocr_applied === undefined) {
+    row.ocr_applied = (row.extraction_method === "ocr" || Boolean(meta.ocrConfidence));
+  }
+  if (row.needs_review === undefined) {
+    row.needs_review = meta.needsReview !== undefined ? (meta.needsReview ? 1 : 0) : 0;
+  }
+  return row;
+}
+
 class TeacherDatabase {
-  constructor(dbPath) {
-    const storage = getTeacherStorage();
+  constructor(dbPath, options = {}) {
+    const storage = (options && options.storage) || getTeacherStorage();
+    this.storage = storage;
     this.dbPath = dbPath || storage.paths.dbFile;
     this.db = new DatabaseSync(this.dbPath);
     // Bật foreign keys cho mọi kết nối
@@ -990,7 +1018,8 @@ class TeacherDatabase {
   }
 
   getTextbook(id) {
-    return this.db.prepare("SELECT * FROM textbooks WHERE id = ?").get(id);
+    const row = this.db.prepare("SELECT * FROM textbooks WHERE id = ?").get(id);
+    return row || null;
   }
 
   listTextbooks(filter = {}) {
@@ -1044,30 +1073,96 @@ class TeacherDatabase {
     } catch (_) {}
   }
 
-  deleteTextbook(id) {
+  updateTextbookIndexStatus(id, status, options = {}) {
+    return this.updateTextbook(id, {
+      index_status: status,
+      index_error: options.error !== undefined ? options.error : (options.indexError !== undefined ? options.indexError : null),
+      index_started_at: options.indexStartedAt || options.index_started_at,
+      index_completed_at: options.indexCompletedAt || options.index_completed_at,
+      indexer_version: options.indexerVersion || options.indexer_version,
+      page_count: options.pageCount || options.page_count
+    });
+  }
+
+  deleteTextbook(id, options = {}) {
+    const tb = this.getTextbook(id);
     // Với PRAGMA foreign_keys = ON và ON DELETE CASCADE, xóa textbook sẽ tự động xóa textbook_pages và lesson_catalog
     this.db.prepare("DELETE FROM textbooks WHERE id = ?").run(id);
     try {
       this.db.prepare("DELETE FROM fts_textbook_pages WHERE textbook_id = ?").run(String(id));
     } catch (_) {}
+
+    // Section XXI: Safe physical cleanup strictly within TeacherStorage root
+    if (tb) {
+      try {
+        const storage = (options && options.storage) || this.storage || getTeacherStorage();
+        const root = storage.baseDir || storage.root || (storage.paths && storage.paths.root);
+        const resolvedStorageRoot = path.resolve(root);
+        const resolvedDbParent = (this.dbPath && this.dbPath !== ":memory:") ? path.resolve(path.dirname(this.dbPath)) : null;
+
+        const isSafePath = (p) => {
+          if (!p) return false;
+          const resolved = path.resolve(p);
+          if (resolved.includes("..")) return false;
+          if (resolved.startsWith(resolvedStorageRoot)) return true;
+          if (resolvedDbParent && resolved.startsWith(resolvedDbParent)) return true;
+          return false;
+        };
+
+        if (tb.pdf_path && fs.existsSync(tb.pdf_path)) {
+          if (isSafePath(tb.pdf_path)) {
+            fs.unlinkSync(path.resolve(tb.pdf_path));
+          }
+        }
+        const pagesDir = storage.getTextbookPagesDir ? storage.getTextbookPagesDir(id, false) : path.join(storage.paths.pages, "textbooks", id);
+        if (fs.existsSync(pagesDir) && isSafePath(pagesDir)) {
+          fs.rmSync(path.resolve(pagesDir), { recursive: true, force: true });
+        }
+        if (resolvedDbParent) {
+          const localPagesDir = path.resolve(resolvedDbParent, "storage", "pages", "textbooks", id);
+          if (fs.existsSync(localPagesDir) && localPagesDir.startsWith(resolvedDbParent)) {
+            fs.rmSync(localPagesDir, { recursive: true, force: true });
+          }
+        }
+      } catch (_) {
+        // Physical cleanup failure does not fail DB deletion
+      }
+    }
     return true;
   }
 
   // --- Textbook Pages & FTS ---
   addTextbookPage(textbookIdOrData, pageNumber, printedPageNumber, textContent, imagePath, metadata = {}) {
-    let textbookId, pNum, prNum, text, img, meta;
+    let textbookId, pNum, prNum, textContentVal, searchableTextVal, img, meta;
     if (typeof textbookIdOrData === "object" && textbookIdOrData !== null) {
       textbookId = textbookIdOrData.textbookId || textbookIdOrData.textbook_id;
       pNum = Number(textbookIdOrData.pageNumber || textbookIdOrData.page_number || 1);
-      prNum = Number(textbookIdOrData.printedPageNumber || textbookIdOrData.printed_page_number || pNum);
-      text = textbookIdOrData.rawText || textbookIdOrData.textContent || textbookIdOrData.text_content || "";
+
+      // Section VIII: explicit undefined/null check. Do NOT fallback to pNum when null/undefined!
+      if (textbookIdOrData.printedPageNumber !== undefined) {
+        prNum = textbookIdOrData.printedPageNumber === null ? null : Number(textbookIdOrData.printedPageNumber);
+      } else if (textbookIdOrData.printed_page_number !== undefined) {
+        prNum = textbookIdOrData.printed_page_number === null ? null : Number(textbookIdOrData.printed_page_number);
+      } else {
+        prNum = null;
+      }
+
+      // Section VI & VII: Backward compatibility & rawText vs textContent vs searchableText
+      const rawText = textbookIdOrData.rawText !== undefined ? textbookIdOrData.rawText : null;
+      const explicitText = textbookIdOrData.textContent !== undefined ? textbookIdOrData.textContent : textbookIdOrData.text_content;
+      textContentVal = explicitText !== undefined ? (explicitText || "") : (rawText !== null ? rawText : "");
+
+      const explicitSearchable = textbookIdOrData.searchableText !== undefined ? textbookIdOrData.searchableText : textbookIdOrData.searchable_text;
+      searchableTextVal = explicitSearchable !== undefined ? (explicitSearchable || "") : textContentVal;
+
       img = textbookIdOrData.imagePath || textbookIdOrData.image_path || "";
       meta = textbookIdOrData.metadata || {};
     } else {
       textbookId = textbookIdOrData;
       pNum = Number(pageNumber || 1);
-      prNum = printedPageNumber !== undefined && printedPageNumber !== null ? Number(printedPageNumber) : pNum;
-      text = textContent || "";
+      prNum = printedPageNumber !== undefined ? (printedPageNumber === null ? null : Number(printedPageNumber)) : null;
+      textContentVal = textContent || "";
+      searchableTextVal = textContentVal;
       img = imagePath || "";
       meta = metadata || {};
     }
@@ -1082,29 +1177,69 @@ class TeacherDatabase {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id, textbookId, pNum, prNum,
-      text, img, text, metaJson, now
+      textContentVal, img, searchableTextVal, metaJson, now
     );
 
-    if (text && text.trim()) {
+    // Section VI: FTS must index searchable_text!
+    if (searchableTextVal && searchableTextVal.trim()) {
       this.db.prepare(`
         INSERT INTO fts_textbook_pages (page_id, textbook_id, page_number, content)
         VALUES (?, ?, ?, ?)
-      `).run(id, String(textbookId), String(pNum), text);
+      `).run(id, String(textbookId), String(pNum), searchableTextVal);
     }
     return id;
   }
 
+  replaceTextbookPagesAtomic(textbookId, pagesData = []) {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      this.db.prepare("DELETE FROM textbook_pages WHERE textbook_id = ?").run(textbookId);
+      try {
+        this.db.prepare("DELETE FROM fts_textbook_pages WHERE textbook_id = ?").run(String(textbookId));
+      } catch (_) {}
+
+      for (const page of pagesData) {
+        this.addTextbookPage({
+          textbookId,
+          pageNumber: page.pageNumber,
+          printedPageNumber: page.printedPageNumber !== undefined ? page.printedPageNumber : null,
+          textContent: page.textContent,
+          searchableText: page.searchableText,
+          imagePath: page.imagePath,
+          metadata: page.metadata
+        });
+      }
+
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      try { this.db.exec("ROLLBACK;"); } catch (_) {}
+      throw err;
+    }
+  }
+
+  countTextbookFtsRows(textbookId) {
+    try {
+      const row = this.db.prepare("SELECT COUNT(*) as count FROM fts_textbook_pages WHERE textbook_id = ?").get(String(textbookId));
+      return row ? row.count : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
   getTextbookPages(textbookId, startPage, endPage) {
+    let rows;
     if (startPage !== undefined && endPage !== undefined) {
-      return this.db.prepare(`
+      rows = this.db.prepare(`
         SELECT * FROM textbook_pages
         WHERE textbook_id = ? AND page_number >= ? AND page_number <= ?
         ORDER BY page_number ASC
       `).all(textbookId, Number(startPage), Number(endPage));
+    } else {
+      rows = this.db.prepare(`
+        SELECT * FROM textbook_pages WHERE textbook_id = ? ORDER BY page_number ASC
+      `).all(textbookId);
     }
-    return this.db.prepare(`
-      SELECT * FROM textbook_pages WHERE textbook_id = ? ORDER BY page_number ASC
-    `).all(textbookId);
+    return rows.map(formatTextbookPageRow);
   }
 
   getTextbookPagesPaginated(textbookId, page = 1, pageSize = 20) {
@@ -1124,33 +1259,34 @@ class TeacherDatabase {
       page: p,
       pageSize: ps,
       totalPages: Math.ceil(total / ps),
-      pages: rows
+      pages: rows.map(formatTextbookPageRow)
     };
   }
 
   getTextbookPageByNumber(textbookId, pageNumber) {
-    return this.db.prepare("SELECT * FROM textbook_pages WHERE textbook_id = ? AND page_number = ?").get(textbookId, Number(pageNumber));
+    const row = this.db.prepare("SELECT * FROM textbook_pages WHERE textbook_id = ? AND page_number = ?").get(textbookId, Number(pageNumber));
+    return formatTextbookPageRow(row);
   }
 
   searchTextbookPagesFts(textbookId, queryText, limit = 10) {
     if (!queryText || !queryText.trim()) return [];
     try {
-      const sanitized = queryText.replace(/['"*]/g, " ").trim().split(/\s+/).filter(Boolean).map(w => `"${w}"*`).join(" OR ");
+      const sanitized = queryText.replace(/['"*]/g, " ").trim().split(/\s+/).filter(Boolean).map(w => `"${w}"*`).join(" ");
       if (!sanitized) return [];
       const stmt = this.db.prepare(`
-        SELECT tp.*, snippet(fts_textbook_pages, 3, '<b>', '</b>', '...', 20) AS match_snippet
+        SELECT tp.*, snippet(fts_textbook_pages, 3, '[[H]]', '[[/H]]', '...', 20) AS match_snippet
         FROM fts_textbook_pages fts
         JOIN textbook_pages tp ON fts.page_id = tp.id
-        WHERE fts.textbook_id = ? AND fts MATCH ?
+        WHERE fts.textbook_id = ? AND fts_textbook_pages MATCH ?
         LIMIT ?
       `);
-      return stmt.all(String(textbookId), sanitized, limit);
+      return stmt.all(String(textbookId), sanitized, limit).map(formatTextbookPageRow);
     } catch (_) {
       return this.db.prepare(`
         SELECT * FROM textbook_pages
-        WHERE textbook_id = ? AND text_content LIKE ? 
+        WHERE textbook_id = ? AND (searchable_text LIKE ? OR text_content LIKE ?)
         LIMIT ?
-      `).all(textbookId, `%${queryText.slice(0, 50)}%`, limit);
+      `).all(textbookId, `%${queryText.slice(0, 50)}%`, `%${queryText.slice(0, 50)}%`, limit).map(formatTextbookPageRow);
     }
   }
 

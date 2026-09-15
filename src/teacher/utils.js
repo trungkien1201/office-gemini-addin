@@ -330,6 +330,19 @@ function normalizeTextbookPageText(text) {
   return norm.trim();
 }
 
+/**
+ * Safely formats FTS search snippet for UI display, preventing XSS.
+ * 1. Escapes HTML from the snippet (including any malicious injected tags in PDF).
+ * 2. Replaces safe match markers [[H]] and [[/H]] with <mark> and </mark>.
+ */
+function formatSafeSearchSnippet(snippet) {
+  if (!snippet || typeof snippet !== "string") return "";
+  const escaped = escapeHtml(snippet);
+  return escaped
+    .replace(/\[\[H\]\]/g, "<mark>")
+    .replace(/\[\[\/H\]\]/g, "</mark>");
+}
+
 module.exports = {
   normalizePeriodLabel,
   normalizeLessonTitle,
@@ -344,5 +357,6 @@ module.exports = {
   getTextbookStatusPresentation,
   normalizeTextbookPageText,
   escapeHtml,
-  escapeAttribute
+  escapeAttribute,
+  formatSafeSearchSnippet
 };

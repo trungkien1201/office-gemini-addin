@@ -45,7 +45,7 @@ async function validatePdf(pdfPath) {
   let pdfDoc;
   try {
     const loadingTask = pdfjs.getDocument({
-      data: new Uint8Array(fileBytes),
+      data: new Uint8Array(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength),
       useSystemFonts: true
     });
     pdfDoc = await loadingTask.promise;
@@ -72,14 +72,27 @@ async function validatePdf(pdfPath) {
 
 /**
  * Extracts native text from a specific PDF page.
- * Preserves page boundary and applies safe normalization.
+ * Preserves line structure (item.hasEOL) and page boundary, and applies safe normalization.
  */
 async function extractPageText(pdfDoc, pageNumber) {
   try {
     const page = await pdfDoc.getPage(pageNumber);
     const textContent = await page.getTextContent();
     const rawItems = textContent.items || [];
-    const rawText = rawItems.map(it => it.str).join(" ");
+
+    let rawText = "";
+    for (let i = 0; i < rawItems.length; i++) {
+      const it = rawItems[i];
+      if (typeof it.str === "string") {
+        rawText += it.str;
+        if (it.hasEOL) {
+          rawText += "\n";
+        } else if (i < rawItems.length - 1) {
+          rawText += " ";
+        }
+      }
+    }
+
     const normalizedText = normalizeTextbookPageText(rawText);
 
     return {
@@ -96,7 +109,19 @@ async function extractPageText(pdfDoc, pageNumber) {
   }
 }
 
+/**
+ * Safely destroys PDF document resources to prevent memory leaks.
+ */
+async function destroyPdfDoc(pdfDoc) {
+  if (pdfDoc && typeof pdfDoc.destroy === "function") {
+    try {
+      await pdfDoc.destroy();
+    } catch (_) {}
+  }
+}
+
 module.exports = {
   validatePdf,
-  extractPageText
+  extractPageText,
+  destroyPdfDoc
 };

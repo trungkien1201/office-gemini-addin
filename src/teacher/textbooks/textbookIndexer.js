@@ -1,8 +1,11 @@
 "use strict";
 
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
 const { TextbookIndexStatus } = require("./status");
-const { validatePdf, extractPageText } = require("./textbookPdfExtractor");
-const { shouldUseOcr, ocrPage } = require("./textbookOcr");
+const { validatePdf, extractPageText, destroyPdfDoc } = require("./textbookPdfExtractor");
+const { shouldUseOcr, ocrPage, hasOcrProvider } = require("./textbookOcr");
 const { renderPageToImage } = require("./textbookPageRenderer");
 const { TextbookIndexQA } = require("./textbookIndexQa");
 const { getTeacherDatabase } = require("../db");
@@ -26,14 +29,16 @@ class TextbookIndexer {
 
   /**
    * Indexes a textbook from its uploaded PDF.
-   * Idempotent: safely clears existing pages and FTS entries before rebuilding.
+   * Staged & Transactional: extracts all pages in-memory first, validates preliminary QA,
+   * then atomically replaces database records.
+   * Preserves old index if reindexing fails or is cancelled.
    */
   async indexTextbook(textbookId, options = {}) {
     if (!textbookId) {
       throw new Error("textbookId không được để trống.");
     }
 
-    // 1. Kiểm tra khóa index (lock)
+    // 1. Kiểm tra khóa index (active lock)
     if (activeIndexingLocks.has(textbookId)) {
       const err = new Error(`Sách giáo khoa '${textbookId}' đang trong quá trình index.`);
       err.code = "TEXTBOOK_ALREADY_INDEXING";
@@ -47,6 +52,8 @@ class TextbookIndexer {
       throw err;
     }
 
+    const wasPreviouslyIndexed = (tb.index_status === "indexed");
+
     // Kiểm tra trạng thái và assert transition
     const currentStatus = tb.index_status || "uploaded";
     TextbookIndexStatus.assertTransition(currentStatus, "indexing");
@@ -57,6 +64,9 @@ class TextbookIndexer {
     const progressCallback = typeof options.progressCallback === "function"
       ? options.progressCallback
       : () => {};
+
+    let pdfDoc = null;
+    const tempImagesToCleanup = [];
 
     try {
       progressCallback(5, "Đang mở và xác thực tệp PDF SGK...");
@@ -69,67 +79,113 @@ class TextbookIndexer {
       });
 
       // 2. Validate PDF
-      const { pdfDoc, pageCount } = await validatePdf(tb.pdf_path);
-      progressCallback(10, `Đã xác thực PDF (${pageCount} trang). Đang chuẩn bị cơ sở dữ liệu...`);
+      const pdfValidation = await validatePdf(tb.pdf_path);
+      pdfDoc = pdfValidation.pdfDoc;
+      const pageCount = pdfValidation.pageCount;
+      progressCallback(10, `Đã xác thực PDF (${pageCount} trang). Đang trích xuất nội dung...`);
 
-      // 3. Xóa dữ liệu index cũ (Idempotent reindex)
-      this.db.clearTextbookPages(textbookId);
-
+      const stagedPages = [];
       let textPagesCount = 0;
       let ocrPagesCount = 0;
       let emptyPagesCount = 0;
       let imagePagesCount = 0;
       const allWarnings = [];
 
-      // 4. Duyệt và xử lý từng trang
+      // 3. Duyệt và trích xuất từng trang vào Staging (chưa ghi DB)
       for (let pageNum = 1; pageNum <= pageCount; pageNum++) {
-        // Kiểm tra hủy tác vụ nếu có signal
+        // Section XV: Kiểm tra hủy tác vụ
         if (options.isCancelled && options.isCancelled()) {
-          throw new Error("Tác vụ index đã bị người dùng hủy.");
+          const cancelErr = new Error("Tác vụ index đã bị người dùng hủy.");
+          cancelErr.code = "INDEX_CANCELLED";
+          throw cancelErr;
         }
 
-        // Trích xuất native text
-        const pageTextRes = await extractPageText(pdfDoc, pageNum);
-        let finalSearchableText = pageTextRes.normalizedText;
-        let extractionMethod = "pdf-text";
+        const pageWarnings = [];
+
+        // Section V: Per-page extraction failure resilience
+        let pageTextRes;
+        try {
+          pageTextRes = await extractPageText(pdfDoc, pageNum);
+        } catch (extractErr) {
+          pageWarnings.push("PDF_TEXT_EXTRACTION_FAILED");
+          pageTextRes = {
+            pageNumber: pageNum,
+            rawText: "",
+            normalizedText: "",
+            textLength: 0,
+            hasText: false
+          };
+        }
+
+        const nativeText = pageTextRes.normalizedText || "";
+        let finalSearchableText = nativeText;
+        let extractionMethod = nativeText.length > 0 ? "pdf-text" : "none";
         let ocrUsed = false;
         let imageRendered = false;
         let pageImagePath = "";
-        const pageWarnings = [];
 
-        // Kiểm tra heuristic có cần OCR không
+        // Section I: Heuristic kiểm tra xem trang có cần OCR không
         const needsOcr = shouldUseOcr(pageTextRes, options);
+        const ocrAvailable = hasOcrProvider(options);
+
         if (needsOcr) {
-          // Render page image nếu cần OCR hoặc nếu options yêu cầu
-          if (options.renderImages) {
+          if (ocrAvailable) {
+            // Render image cho OCR
+            let targetImgPath = "";
+            let isTemp = false;
+
+            if (options.renderImages) {
+              targetImgPath = this.storage.getTextbookPageImagePath(textbookId, pageNum);
+            } else {
+              targetImgPath = path.join(os.tmpdir(), `ocr_temp_${textbookId}_${pageNum}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.png`);
+              isTemp = true;
+              tempImagesToCleanup.push(targetImgPath);
+            }
+
             const pageObj = await pdfDoc.getPage(pageNum);
-            const imgTarget = this.storage.getTextbookPageImagePath(textbookId, pageNum);
-            const rendered = await renderPageToImage(pageObj, imgTarget);
+            const rendered = await renderPageToImage(pageObj, targetImgPath);
+
             if (rendered) {
-              pageImagePath = rendered;
-              imageRendered = true;
-              imagePagesCount++;
+              if (options.renderImages) {
+                pageImagePath = rendered.imagePath || String(rendered);
+                imageRendered = true;
+                imagePagesCount++;
+              }
+
+              // Chạy OCR
+              const ocrRes = await ocrPage(targetImgPath, options);
+              if (ocrRes && ocrRes.text && ocrRes.text.trim()) {
+                finalSearchableText = ocrRes.text.trim();
+                extractionMethod = "ocr";
+                ocrUsed = true;
+                ocrPagesCount++;
+              } else {
+                extractionMethod = nativeText.length > 0 ? "pdf-text" : "none";
+                if (ocrRes && ocrRes.warnings) pageWarnings.push(...ocrRes.warnings);
+              }
             } else {
               pageWarnings.push("PAGE_IMAGE_RENDER_FAILED");
             }
-          }
-
-          // Chạy OCR fallback
-          const ocrRes = await ocrPage(pageImagePath, options);
-          if (ocrRes && ocrRes.text && ocrRes.text.trim()) {
-            finalSearchableText = ocrRes.text.trim();
-            extractionMethod = "ocr";
-            ocrUsed = true;
-            ocrPagesCount++;
           } else {
-            extractionMethod = pageTextRes.hasText ? "pdf-text" : "none";
-            if (ocrRes && ocrRes.warnings) pageWarnings.push(...ocrRes.warnings);
+            // OCR không khả dụng -> không bịa đặt text, báo cảnh báo
+            pageWarnings.push("OCR_UNAVAILABLE");
+            extractionMethod = nativeText.length > 0 ? "pdf-text" : "none";
+          }
+        } else if (options.renderImages) {
+          // Trang đủ native text nhưng người dùng muốn render ảnh toàn bộ SGK
+          const pageObj = await pdfDoc.getPage(pageNum);
+          const targetImgPath = this.storage.getTextbookPageImagePath(textbookId, pageNum);
+          const rendered = await renderPageToImage(pageObj, targetImgPath);
+          if (rendered) {
+            pageImagePath = rendered.imagePath || String(rendered);
+            imageRendered = true;
+            imagePagesCount++;
           }
         }
 
-        if (finalSearchableText.length > 0 && extractionMethod === "pdf-text") {
+        if (finalSearchableText.length > 0) {
           textPagesCount++;
-        } else if (!finalSearchableText || finalSearchableText.length === 0) {
+        } else {
           emptyPagesCount++;
           pageWarnings.push("EMPTY_PAGE");
         }
@@ -140,20 +196,20 @@ class TextbookIndexer {
 
         const metadata = {
           extractionMethod,
-          rawTextLength: (pageTextRes.rawText || "").length,
+          nativeTextLength: nativeText.length,
           searchableTextLength: finalSearchableText.length,
           ocrUsed,
           imageRendered,
-          needsReview: needsOcr && extractionMethod === "none",
+          needsReview: (needsOcr && extractionMethod !== "ocr") || pageWarnings.includes("PDF_TEXT_EXTRACTION_FAILED"),
           warnings: pageWarnings
         };
 
-        // Lưu vào DB và FTS5
-        this.db.addTextbookPage({
-          textbookId,
+        // Section VI, VII, VIII: Thu thập vào Staging
+        stagedPages.push({
           pageNumber: pageNum,
-          printedPageNumber: pageNum,
-          rawText: finalSearchableText,
+          printedPageNumber: null, // explicit null when not yet resolved
+          textContent: nativeText,
+          searchableText: finalSearchableText,
           imagePath: pageImagePath,
           metadata
         });
@@ -165,21 +221,38 @@ class TextbookIndexer {
         }
       }
 
-      progressCallback(90, "Đang kiểm tra chất lượng index (QA)...");
+      progressCallback(88, "Đang kiểm tra chất lượng sơ bộ (Preliminary QA)...");
 
-      // 5. Chạy QA
-      const qaResult = TextbookIndexQA.validate(textbookId, pageCount, this.db);
+      // 4. Section III & IV: Preliminary QA trên Staging
+      const prelimQa = TextbookIndexQA.validateStagedPages(stagedPages, pageCount, options);
+      if (!prelimQa.isValid) {
+        const firstErr = prelimQa.fatalErrors[0];
+        const fatalErr = new Error(`QA sơ bộ thất bại: ${firstErr.message}`);
+        fatalErr.code = firstErr.code || "INDEX_QA_FAILED";
+        fatalErr.fatalErrors = prelimQa.fatalErrors;
+        throw fatalErr;
+      }
+
+      progressCallback(92, "Đang ghi nhận dữ liệu vào CSDL (Atomic Transaction)...");
+
+      // 5. Section X: Thay thế dữ liệu nguyên tử trong SQLite transaction
+      this.db.replaceTextbookPagesAtomic(textbookId, stagedPages);
+
+      progressCallback(96, "Đang kiểm tra tính toàn vẹn CSDL (Final QA)...");
+
+      // 6. Section XIX & XX: Kiểm tra QA sau khi chèn DB & FTS
+      const qaResult = TextbookIndexQA.validate(textbookId, pageCount, this.db, options);
       if (!qaResult.isValid) {
         const firstError = qaResult.fatalErrors[0];
         const fatalErr = new Error(`QA index thất bại: ${firstError.message}`);
         fatalErr.code = firstError.code || "INDEX_QA_FAILED";
+        fatalErr.fatalErrors = qaResult.fatalErrors;
         throw fatalErr;
       }
 
-      progressCallback(98, "Đang hoàn tất trạng thái index...");
       const completedAt = new Date().toISOString();
 
-      // 6. Cập nhật trạng thái thành 'indexed'
+      // 7. Cập nhật trạng thái thành 'indexed'
       this.db.updateTextbook(textbookId, {
         page_count: pageCount,
         index_status: "indexed",
@@ -205,17 +278,45 @@ class TextbookIndexer {
       };
     } catch (err) {
       const completedAt = new Date().toISOString();
+      const isCancelled = (err && err.code === "INDEX_CANCELLED");
       const errMsg = err.message || "Lỗi không xác định khi index SGK.";
+
       try {
-        this.db.updateTextbook(textbookId, {
-          index_status: "error",
-          index_error: errMsg,
-          index_completed_at: completedAt
-        });
+        const errorDetail = (err && err.code) ? `[${err.code}] ${errMsg}` : errMsg;
+        if (wasPreviouslyIndexed) {
+          // Section XI & XV: Nếu là reindex thất bại hoặc bị hủy, bảo tồn trạng thái indexed và ghi lỗi reindex
+          const statusErrorMsg = isCancelled ? "INDEX_CANCELLED" : `REINDEX_FAILED: ${errorDetail}`;
+          this.db.updateTextbook(textbookId, {
+            index_status: "indexed",
+            index_error: statusErrorMsg,
+            index_completed_at: completedAt
+          });
+        } else {
+          // Nếu là index lần đầu:
+          const finalStatus = isCancelled ? "uploaded" : "error";
+          this.db.updateTextbook(textbookId, {
+            index_status: finalStatus,
+            index_error: isCancelled ? "INDEX_CANCELLED" : errorDetail,
+            index_completed_at: completedAt
+          });
+        }
       } catch (_) {}
+
       throw err;
     } finally {
       activeIndexingLocks.delete(textbookId);
+
+      // Section I: Dọn dẹp tệp ảnh temp OCR
+      for (const tempPath of tempImagesToCleanup) {
+        try {
+          if (fs.existsSync(tempPath)) {
+            fs.unlinkSync(tempPath);
+          }
+        } catch (_) {}
+      }
+
+      // Section XXIII: Giải phóng tài nguyên PDF
+      await destroyPdfDoc(pdfDoc);
     }
   }
 }

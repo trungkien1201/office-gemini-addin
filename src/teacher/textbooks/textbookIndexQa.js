@@ -1,11 +1,18 @@
 "use strict";
 
+const fs = require("fs");
+
+const DEFAULT_QA_THRESHOLDS = {
+  minCharsPerUsablePage: 15,
+  maxEmptyPageRatioForWarning: 0.50
+};
+
 class TextbookIndexQA {
   /**
    * Validates indexed textbook data in the database.
    * Returns { isValid, fatalErrors: [], warnings: [] }
    */
-  static validate(textbookId, expectedPageCount, db) {
+  static validate(textbookId, expectedPageCount, db, options = {}) {
     const fatalErrors = [];
     const warnings = [];
 
@@ -46,8 +53,10 @@ class TextbookIndexQA {
       });
     }
 
-    // 3. Inspect individual page warnings
+    // 3. Inspect individual page warnings & text coverage
     let emptyCount = 0;
+    let nonEmptySearchableCount = 0;
+
     for (const page of pages) {
       const text = (page.searchable_text || page.text_content || "").trim();
       let meta = {};
@@ -58,8 +67,18 @@ class TextbookIndexQA {
       if (!text || text.length === 0) {
         emptyCount++;
         warnings.push({ code: "EMPTY_PAGE", pageNumber: page.page_number, message: `Trang ${page.page_number} không có văn bản.` });
-      } else if (text.length < 25) {
-        warnings.push({ code: "LOW_TEXT_QUALITY", pageNumber: page.page_number, message: `Trang ${page.page_number} có ít hơn 25 ký tự.` });
+      } else {
+        nonEmptySearchableCount++;
+        if (text.length < 25) {
+          warnings.push({ code: "LOW_TEXT_QUALITY", pageNumber: page.page_number, message: `Trang ${page.page_number} có ít hơn 25 ký tự.` });
+        }
+      }
+
+      // Section XX: Image QA
+      if (meta.imageRendered && page.image_path) {
+        if (!fs.existsSync(page.image_path)) {
+          warnings.push({ code: "IMAGE_FILE_MISSING", pageNumber: page.page_number, message: `Tệp ảnh trang ${page.page_number} không tồn tại trên đĩa.` });
+        }
       }
 
       if (meta.warnings && Array.isArray(meta.warnings)) {
@@ -69,8 +88,70 @@ class TextbookIndexQA {
       }
     }
 
+    // Section III: All empty pages is FATAL!
     if (pages.length > 0 && emptyCount === pages.length) {
-      warnings.push({ code: "ALL_PAGES_EMPTY", message: "Toàn bộ các trang của SGK không có văn bản." });
+      fatalErrors.push({
+        code: "NO_USABLE_TEXT",
+        message: "Không trích xuất được văn bản usable từ SGK."
+      });
+    } else if (pages.length > 0 && (emptyCount / pages.length) > (options.maxEmptyPageRatio || DEFAULT_QA_THRESHOLDS.maxEmptyPageRatioForWarning)) {
+      // Section IV: Quality threshold warning
+      warnings.push({
+        code: "LOW_TEXT_COVERAGE",
+        message: `Tỷ lệ trang không có văn bản cao (${emptyCount}/${pages.length} trang rỗng).`
+      });
+    }
+
+    // Section XIX: FTS row count consistency check
+    if (db && typeof db.countTextbookFtsRows === "function") {
+      const ftsCount = db.countTextbookFtsRows(textbookId);
+      if (ftsCount !== nonEmptySearchableCount) {
+        fatalErrors.push({
+          code: "FTS_PAGE_MISMATCH",
+          message: `Số dòng FTS (${ftsCount}) không khớp với số trang có văn bản (${nonEmptySearchableCount}).`
+        });
+      }
+    }
+
+    return {
+      isValid: fatalErrors.length === 0,
+      fatalErrors,
+      warnings
+    };
+  }
+
+  /**
+   * Preliminary QA validation for in-memory staged pages before atomic DB commit.
+   */
+  static validateStagedPages(stagedPages, expectedPageCount, options = {}) {
+    const fatalErrors = [];
+    const warnings = [];
+
+    if (!expectedPageCount || expectedPageCount <= 0) {
+      fatalErrors.push({ code: "ZERO_PAGES", message: "Số lượng trang SGK phải lớn hơn 0." });
+    }
+
+    if (stagedPages.length !== expectedPageCount) {
+      fatalErrors.push({
+        code: "DB_PAGE_COUNT_MISMATCH",
+        message: `Số lượng trang trích xuất (${stagedPages.length}) không khớp với tổng số trang (${expectedPageCount}).`
+      });
+    }
+
+    let emptyCount = 0;
+    for (const p of stagedPages) {
+      const text = (p.searchableText || p.textContent || "").trim();
+      if (!text || text.length === 0) {
+        emptyCount++;
+        warnings.push({ code: "EMPTY_PAGE", pageNumber: p.pageNumber });
+      }
+    }
+
+    if (stagedPages.length > 0 && emptyCount === stagedPages.length) {
+      fatalErrors.push({
+        code: "NO_USABLE_TEXT",
+        message: "Không trích xuất được văn bản usable từ SGK."
+      });
     }
 
     return {
@@ -82,5 +163,6 @@ class TextbookIndexQA {
 }
 
 module.exports = {
-  TextbookIndexQA
+  TextbookIndexQA,
+  DEFAULT_QA_THRESHOLDS
 };

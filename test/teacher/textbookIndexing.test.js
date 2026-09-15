@@ -512,3 +512,339 @@ test("Phase 3 - Schedule Availability: Trước index ready: false (TEXTBOOK_NOT
   db.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+
+// ============================================================
+// PHASE 3.1 HARDENING TESTS
+// ============================================================
+
+// 9. All empty pages fatal: NO_USABLE_TEXT
+test("Phase 3.1 - All empty pages fatal: PDF không có chữ dẫn đến lỗi FATAL và không cập nhật indexed", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb_empty_fatal_"));
+  const db = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const storage = new TeacherStorage(path.join(tmpDir, "storage"));
+
+  // Tạo PDF 3 trang hoàn toàn rỗng
+  const pdfBuffer = await createSyntheticPdf(["", "", ""]);
+  const pdfPath = path.join(tmpDir, "empty.pdf");
+  fs.writeFileSync(pdfPath, pdfBuffer);
+
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 5,
+    subject: "Toán",
+    title: "Toán 5 Rỗng",
+    pdfPath: pdfPath,
+    indexStatus: "uploaded"
+  });
+
+  const indexer = new TextbookIndexer({ db, storage });
+  await assert.rejects(async () => {
+    await indexer.indexTextbook(tb.id);
+  }, (err) => {
+    assert.ok(["NO_USABLE_TEXT", "INDEX_QA_FAILED"].includes(err.code));
+    assert.ok(err.fatalErrors.some(e => e.code === "NO_USABLE_TEXT"));
+    return true;
+  });
+
+  const updatedTb = db.getTextbook(tb.id);
+  assert.equal(updatedTb.index_status, "error");
+  assert.ok(updatedTb.index_error.includes("NO_USABLE_TEXT"));
+
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 10. OCR Image Handoff: Nhận file ảnh thật và tự động dọn temp image khi renderImages=false
+test("Phase 3.1 - OCR Image Handoff: Nhận file ảnh thật và tự động dọn temp image khi renderImages=false", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb_ocr_handoff_"));
+  const db = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const storage = new TeacherStorage(path.join(tmpDir, "storage"));
+
+  // Trang 1: có chữ, Trang 2: rỗng (cần OCR)
+  const pdfBuffer = await createSyntheticPdf([
+    "Trang 1: Bai tap co nhieu chu toan hoc.",
+    ""
+  ]);
+  const pdfPath = path.join(tmpDir, "ocr_test.pdf");
+  fs.writeFileSync(pdfPath, pdfBuffer);
+
+  const tb = db.createTextbook({
+    bookSeriesId: "canh-dieu",
+    grade: 2,
+    subject: "Toán",
+    title: "Toán 2 OCR",
+    pdfPath: pdfPath,
+    indexStatus: "uploaded"
+  });
+
+  let receivedImagePath = null;
+  let fileExistedDuringOcr = false;
+  const mockOcr = {
+    recognize: async (imagePath) => {
+      receivedImagePath = imagePath;
+      fileExistedDuringOcr = fs.existsSync(imagePath);
+      return {
+        text: "Chu van ban nhan dien tu anh OCR qua file thuc te",
+        confidence: 0.92
+      };
+    }
+  };
+
+  const indexer = new TextbookIndexer({ db, storage });
+  // Case A: renderImages = false (phải tạo temp image, chuyển cho OCR, và xóa sau khi xong)
+  const result = await indexer.indexTextbook(tb.id, {
+    renderImages: false,
+    ocrProvider: mockOcr
+  });
+
+  assert.equal(result.status, "indexed");
+  assert.ok(receivedImagePath, "OCR provider phải nhận được đường dẫn ảnh");
+  assert.equal(fileExistedDuringOcr, true, "File ảnh phải tồn tại thật sự trên ổ đĩa khi OCR chạy");
+  assert.equal(fs.existsSync(receivedImagePath), false, "Temp image phải được tự động xóa sau khi OCR xong");
+
+  // Kiểm tra DB lưu đúng kết quả OCR cho trang 2
+  const page2 = db.getTextbookPageByNumber(tb.id, 2);
+  assert.equal(page2.extraction_method, "ocr");
+  assert.ok((page2.searchable_text || page2.text_content).includes("nhan dien tu anh OCR"));
+
+  // Case B: renderImages = true (ảnh được lưu vĩnh viễn trong storage)
+  const resultWithImages = await indexer.indexTextbook(tb.id, {
+    renderImages: true,
+    ocrProvider: mockOcr
+  });
+  assert.equal(resultWithImages.status, "indexed");
+  const storedImagePath = storage.getTextbookPageImagePath(tb.id, 2);
+  assert.equal(fs.existsSync(storedImagePath), true, "Khi renderImages=true, ảnh trang phải được lưu trong storage");
+
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 11. Non-destructive Reindexing: Giữ nguyên index cũ và FTS cũ khi re-index thất bại
+test("Phase 3.1 - Non-destructive Reindexing: Giữ nguyên index cũ và FTS cũ khi re-index thất bại", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb_nondestruct_"));
+  const db = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const storage = new TeacherStorage(path.join(tmpDir, "storage"));
+
+  // Bước 1: Index thành công lần đầu
+  const goodPdfBuffer = await createSyntheticPdf([
+    "Noi dung goc trang 1 lich su dia ly",
+    "Noi dung goc trang 2 van hoa dia phuong"
+  ]);
+  const pdfPath = path.join(tmpDir, "lsdl4.pdf");
+  fs.writeFileSync(pdfPath, goodPdfBuffer);
+
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 4,
+    subject: "Lịch sử và Địa lí",
+    title: "Lịch sử và Địa lí 4",
+    pdfPath: pdfPath,
+    indexStatus: "uploaded"
+  });
+
+  const indexer = new TextbookIndexer({ db, storage });
+  await indexer.indexTextbook(tb.id);
+
+  assert.equal(db.getTextbook(tb.id).index_status, "indexed");
+  assert.equal(db.getTextbookPages(tb.id).length, 2);
+  assert.equal(db.searchTextbookPagesFts(tb.id, "lich su").length, 1);
+
+  // Bước 2: Thay file PDF bằng file hỏng / toàn trang rỗng để reindex thất bại
+  const emptyPdfBuffer = await createSyntheticPdf(["", ""]);
+  fs.writeFileSync(pdfPath, emptyPdfBuffer);
+
+  await assert.rejects(async () => {
+    await indexer.indexTextbook(tb.id);
+  });
+
+  // Kiểm tra: Trạng thái sách vẫn là 'indexed', các trang cũ và FTS cũ vẫn nguyên vẹn 100%!
+  const tbAfterFail = db.getTextbook(tb.id);
+  assert.equal(tbAfterFail.index_status, "indexed", "Re-index thất bại không được làm mất trạng thái indexed");
+  assert.ok(tbAfterFail.index_error.includes("REINDEX_FAILED"));
+  
+  const pagesAfterFail = db.getTextbookPages(tb.id);
+  assert.equal(pagesAfterFail.length, 2, "2 trang ban đầu phải được bảo toàn");
+  assert.ok((pagesAfterFail[0].text_content || pagesAfterFail[0].raw_text).includes("Noi dung goc trang 1"));
+
+  const ftsAfterFail = db.searchTextbookPagesFts(tb.id, "lich su");
+  assert.equal(ftsAfterFail.length, 1, "FTS5 cũ phải được bảo toàn nguyên vẹn");
+
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 12. Separation of text_content and searchable_text, printed_page_number=null
+test("Phase 3.1 - Separation of text_content and searchable_text, printed_page_number=null", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb_fields_"));
+  const db = new TeacherDatabase(path.join(tmpDir, "test.db"));
+
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 1,
+    subject: "Âm nhạc",
+    title: "Âm nhạc 1",
+    indexStatus: "uploaded"
+  });
+
+  // Chèn trang thủ công với printed_page_number = null
+  db.addTextbookPage({
+    textbookId: tb.id,
+    pageNumber: 1,
+    printedPageNumber: null,
+    textContent: "Not nhac Do Re Mi",
+    searchableText: "Not nhac Do Re Mi Fa Sol La Si Do Am Nhac Lop 1",
+    extractionMethod: "pdfjs"
+  });
+
+  const page = db.getTextbookPageByNumber(tb.id, 1);
+  assert.equal(page.printed_page_number, null, "printed_page_number phải là null không bị ép thành 1");
+  assert.equal(page.text_content, "Not nhac Do Re Mi");
+  assert.equal(page.searchable_text, "Not nhac Do Re Mi Fa Sol La Si Do Am Nhac Lop 1");
+  assert.equal(page.raw_text, "Not nhac Do Re Mi", "raw_text tương thích ngược phải khớp text_content");
+
+  // FTS5 tìm được từ searchableText mở rộng
+  const ftsRes = db.searchTextbookPagesFts(tb.id, "Fa Sol");
+  assert.equal(ftsRes.length, 1);
+
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 13. Actual PNG rendering with @napi-rs/canvas
+test("Phase 3.1 - Actual PNG rendering with @napi-rs/canvas", async () => {
+  const { renderPageToImage } = require("../../src/teacher/textbooks");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb_render_"));
+  const pdfBuffer = await createSyntheticPdf(["Trang render hinh anh test canvas"]);
+  const pdfPath = path.join(tmpDir, "canvas_test.pdf");
+  fs.writeFileSync(pdfPath, pdfBuffer);
+
+  const { pdfDoc } = await validatePdf(pdfPath);
+  const outputPath = path.join(tmpDir, "page_1.png");
+
+  const renderResult = await renderPageToImage(pdfDoc, 1, outputPath, { scale: 1.0 });
+  assert.equal(renderResult.success, true);
+  assert.equal(fs.existsSync(outputPath), true);
+
+  const fileBytes = fs.readFileSync(outputPath);
+  assert.ok(fileBytes.length > 100);
+  // Kiểm tra PNG signature: 89 50 4E 47 0D 0A 1A 0A
+  assert.equal(fileBytes[0], 0x89);
+  assert.equal(fileBytes[1], 0x50); // P
+  assert.equal(fileBytes[2], 0x4E); // N
+  assert.equal(fileBytes[3], 0x47); // G
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 14. FTS snippet XSS prevention
+test("Phase 3.1 - FTS Snippet XSS Prevention", () => {
+  const { formatSafeSearchSnippet } = require("../../src/teacher/utils");
+  
+  // Test script injection trong snippet
+  const maliciousSnippet = 'Ket qua bai hoc [[H]]Toan 3[[/H]] va doan code <script>alert("XSS")</script> <img src=x onerror=alert(1)>';
+  const safeOutput = formatSafeSearchSnippet(maliciousSnippet);
+
+  assert.ok(!safeOutput.includes("<script>"), "Không được chứa thẻ script chưa escape");
+  assert.ok(!safeOutput.includes("<img"), "Không được chứa thẻ img chưa escape");
+  assert.ok(safeOutput.includes("&lt;script&gt;"));
+  assert.ok(safeOutput.includes("&lt;img src=x onerror=alert(1)&gt;"));
+  assert.ok(safeOutput.includes("<mark>Toan 3</mark>"), "Tag highlight [[H]] phải được đổi thành <mark>");
+});
+
+// 15. Double POST /index rejection & Stale indexing recovery
+test("Phase 3.1 - Double POST 409 rejection & Stale indexing auto-recovery", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb_concurrency_"));
+  const db = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const storage = new TeacherStorage(path.join(tmpDir, "storage"));
+  const queue = new JobQueue({ db });
+
+  const pdfBuf = await createSyntheticPdf(["Noi dung test concurrency"]);
+  const pdfPath = path.join(tmpDir, "conc.pdf");
+  fs.writeFileSync(pdfPath, pdfBuf);
+
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 6,
+    subject: "Tin học",
+    title: "Tin học 6",
+    pdfPath: pdfPath,
+    indexStatus: "uploaded"
+  });
+
+  // 1. Double POST song song: 1 cái phải nhận 202, cái kia nhận 409 TEXTBOOK_ALREADY_INDEXING
+  const req1 = mockRequest("POST", {}, `/api/teacher/textbooks/${tb.id}/index`);
+  const res1 = mockResponse();
+  const req2 = mockRequest("POST", {}, `/api/teacher/textbooks/${tb.id}/index`);
+  const res2 = mockResponse();
+
+  // Gọi đồng thời cả 2 request
+  await Promise.all([
+    handleTeacherApi(req1, res1, `/api/teacher/textbooks/${tb.id}/index`, {}, { db, storage, queue }),
+    handleTeacherApi(req2, res2, `/api/teacher/textbooks/${tb.id}/index`, {}, { db, storage, queue })
+  ]);
+
+  const codes = [res1.statusCode, res2.statusCode].sort();
+  assert.equal(codes[0], 202, "Một request phải được chấp nhận (202)");
+  assert.equal(codes[1], 409, "Request còn lại phải bị từ chối 409 TEXTBOOK_ALREADY_INDEXING");
+
+  // Đợi job chạy xong
+  await new Promise(r => setTimeout(r, 600));
+
+  // 2. Test Stale indexing recovery
+  // Giả lập server crash: DB lưu index_status = 'indexing' nhưng không có lock hay reservation nào
+  db.updateTextbookIndexStatus(tb.id, "indexing");
+  assert.equal(db.getTextbook(tb.id).index_status, "indexing");
+
+  const staleReq = mockRequest("POST", {}, `/api/teacher/textbooks/${tb.id}/index`);
+  const staleRes = mockResponse();
+  await handleTeacherApi(staleReq, staleRes, `/api/teacher/textbooks/${tb.id}/index`, {}, { db, storage, queue });
+  assert.equal(staleRes.statusCode, 202, "Stale indexing phải tự phục hồi và chấp nhận job mới (202)");
+
+  // Đợi job nền hoàn tất trước khi đóng CSDL để tránh unhandled rejection
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 50));
+    const stat = db.getTextbook(tb.id);
+    if (stat && stat.index_status === "indexed") break;
+  }
+
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 16. Safe physical file cleanup on delete
+test("Phase 3.1 - Safe physical file cleanup on deleteTextbook", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tb_cleanup_"));
+  const storage = new TeacherStorage(path.join(tmpDir, "storage"));
+  const db = new TeacherDatabase(path.join(tmpDir, "test.db"), { storage });
+
+  // Lưu file trong storage
+  const pdfBuffer = await createSyntheticPdf(["Trang 1 sach"]);
+  const saved = storage.saveTextbookFile("test_del.pdf", pdfBuffer);
+  assert.equal(fs.existsSync(saved.absolutePath), true);
+
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 1,
+    subject: "Toán",
+    title: "Toán 1 Xóa",
+    pdfPath: saved.absolutePath,
+    indexStatus: "uploaded"
+  });
+
+  // Tạo thư mục ảnh giả lập trong storage
+  const pageDir = storage.getTextbookPagesDir(tb.id);
+  fs.writeFileSync(path.join(pageDir, "page_1.png"), Buffer.from("fake png"));
+  assert.equal(fs.existsSync(pageDir), true);
+
+  // Xóa textbook qua db.deleteTextbook
+  db.deleteTextbook(tb.id);
+
+  assert.equal(db.getTextbook(tb.id), null);
+  assert.equal(fs.existsSync(saved.absolutePath), false, "File PDF trong storage phải bị xóa");
+  assert.equal(fs.existsSync(pageDir), false, "Thư mục ảnh trang phải bị xóa");
+
+  db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

@@ -11,6 +11,7 @@ const { getTeacherAiService, setSessionKeys, getSessionKeys } = require("./aiSer
 const { exportLessonPlanDocx } = require("./docxExporter");
 const { exportSlideDeckPptx } = require("./pptxExporter");
 const { TextbookIndexer, activeIndexingLocks } = require("./textbooks");
+const reservedIndexJobs = new Set();
 const {
   sanitizeUploadFilename,
   validateFileSignature,
@@ -528,33 +529,50 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
       } else if (subResource === "index") {
         if (req.method === "POST") {
           const tb = db.getTextbook(id);
-          if (!tb) return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa.", code: "NOT_FOUND" });
+          if (!tb) return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa.", code: "TEXTBOOK_NOT_FOUND" });
           if (!tb.pdf_path || !fs.existsSync(tb.pdf_path)) {
-            return sendJson(res, 400, { error: "Tệp PDF của sách giáo khoa không tồn tại trên ổ đĩa.", code: "FILE_NOT_FOUND" });
+            return sendJson(res, 400, { error: "Tệp PDF của sách giáo khoa không tồn tại trên ổ đĩa.", code: "TEXTBOOK_FILE_NOT_FOUND" });
           }
-          if (tb.index_status === "indexing" || activeIndexingLocks.has(id)) {
+          if (reservedIndexJobs.has(id) || activeIndexingLocks.has(id)) {
             return sendJson(res, 409, { error: "Sách giáo khoa đang trong tiến trình lập chỉ mục.", code: "TEXTBOOK_ALREADY_INDEXING" });
           }
-
-          const job = db.createJob(id, "index_textbook");
-          const indexer = dependencies.indexer || new TextbookIndexer({ db, storage });
-
-          queue.runJob(job.id, "index_textbook", async (progress) => {
-            return await indexer.indexTextbook(id, {
-              renderImages: req.body && req.body.renderImages,
-              ocrProvider: dependencies.ocrProvider,
-              progressCallback: (pct, msg) => progress(pct, msg),
-              isCancelled: () => queue.isCancelled(job.id)
+          if (tb.index_status === "indexing") {
+            // Phục hồi trạng thái indexing mồ côi (sau restart hoặc crash khi không còn lock hoạt động)
+            db.updateTextbookIndexStatus(id, "error", {
+              error: "Tiến trình lập chỉ mục trước đó bị gián đoạn do khởi động lại hệ thống.",
+              indexCompletedAt: new Date().toISOString()
             });
-          });
+          }
 
-          return sendJson(res, 202, {
-            ok: true,
-            jobId: job.id,
-            textbookId: id,
-            status: "indexing",
-            message: "Đã khởi chạy tiến trình lập chỉ mục SGK thành công."
-          });
+          reservedIndexJobs.add(id);
+          try {
+            const job = db.createJob(id, "index_textbook");
+            const indexer = dependencies.indexer || new TextbookIndexer({ db, storage });
+
+            queue.runJob(job.id, "index_textbook", async (progress) => {
+              try {
+                return await indexer.indexTextbook(id, {
+                  renderImages: req.body && req.body.renderImages,
+                  ocrProvider: dependencies.ocrProvider,
+                  progressCallback: (pct, msg) => progress(pct, msg),
+                  isCancelled: () => queue.isCancelled(job.id)
+                });
+              } finally {
+                reservedIndexJobs.delete(id);
+              }
+            });
+
+            return sendJson(res, 202, {
+              ok: true,
+              jobId: job.id,
+              textbookId: id,
+              status: "indexing",
+              message: "Đã khởi chạy tiến trình lập chỉ mục SGK thành công."
+            });
+          } catch (err) {
+            reservedIndexJobs.delete(id);
+            throw err;
+          }
         }
       } else if (subResource === "pages") {
         const tb = db.getTextbook(id);
@@ -918,4 +936,4 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
   return sendJson(res, 404, { error: "Không tìm thấy API yêu cầu.", code: "NOT_FOUND" });
 }
 
-module.exports = { handleTeacherApi };
+module.exports = { handleTeacherApi, reservedIndexJobs };

@@ -33,6 +33,10 @@ class TeacherStorage {
     this.ensureDirectories();
   }
 
+  get baseDir() {
+    return this.root;
+  }
+
   ensureDirectories() {
     for (const key of Object.keys(this.paths)) {
       if (key !== "dbFile") {
@@ -88,10 +92,28 @@ class TeacherStorage {
     return target;
   }
 
-  getTextbookPageImagePath(textbookId, pageNumber) {
+  saveTextbookFile(filename, buffer) {
+    const safeFile = sanitizeUploadFilename(filename, [".pdf"]);
+    const target = path.join(this.paths.textbooks, safeFile);
+    fs.writeFileSync(target, buffer);
+    return {
+      relativePath: path.relative(this.root, target),
+      absolutePath: target,
+      filename: safeFile
+    };
+  }
+
+  getTextbookPagesDir(textbookId, ensureExists = true) {
     const safeId = String(textbookId).replace(/[^a-zA-Z0-9_-]/g, "");
     const dir = path.join(this.paths.pages, "textbooks", safeId);
-    fs.mkdirSync(dir, { recursive: true });
+    if (ensureExists) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    return dir;
+  }
+
+  getTextbookPageImagePath(textbookId, pageNumber) {
+    const dir = this.getTextbookPagesDir(textbookId);
     return path.join(dir, `page_${pageNumber}.png`);
   }
 
