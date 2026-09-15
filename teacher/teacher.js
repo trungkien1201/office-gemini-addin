@@ -208,6 +208,7 @@ async function loadTextbooks() {
       } else if (tb.index_status === "error") {
         actionButtons += `<button class="btn btn-warning btn-sm btn-index-textbook" data-id="${escapeAttribute(tb.id)}" title="Thử lại index">🔄 Thử lại</button> `;
       } else if (tb.index_status === "indexed") {
+        actionButtons += `<button class="btn btn-outline btn-sm btn-view-catalog" data-id="${escapeAttribute(tb.id)}" data-title="${escapeAttribute(tb.title)}" title="Danh mục bài học">📑 Bài học</button> `;
         actionButtons += `<button class="btn btn-outline btn-sm btn-view-textbook-pages" data-id="${escapeAttribute(tb.id)}" data-title="${escapeAttribute(tb.title)}" title="Xem nội dung các trang">📖 Xem</button> `;
         actionButtons += `<button class="btn btn-outline btn-sm btn-index-textbook" data-id="${escapeAttribute(tb.id)}" title="Lập chỉ mục lại">🔄</button> `;
       }
@@ -226,6 +227,12 @@ async function loadTextbooks() {
         </tr>
       `;
     }).join("");
+
+    tbody.querySelectorAll(".btn-view-catalog").forEach(btn => {
+      btn.addEventListener("click", () => {
+        openLessonCatalogModal(btn.getAttribute("data-id"), btn.getAttribute("data-title"));
+      });
+    });
 
     tbody.querySelectorAll(".btn-index-textbook").forEach(btn => {
       btn.addEventListener("click", () => {
@@ -448,6 +455,131 @@ async function searchTextbookPages() {
   }
 }
 
+let viewingCatalogTextbookId = null;
+
+async function openLessonCatalogModal(textbookId, title) {
+  viewingCatalogTextbookId = textbookId;
+  const titleEl = document.getElementById("modal-catalog-title");
+  if (titleEl) titleEl.textContent = `📑 Danh mục bài học: ${title || textbookId}`;
+  
+  const boxAdd = document.getElementById("box-add-catalog-lesson");
+  if (boxAdd) boxAdd.style.display = "none";
+
+  openModal("modal-lesson-catalog");
+  await fetchAndRenderCatalog();
+}
+
+async function fetchAndRenderCatalog() {
+  if (!viewingCatalogTextbookId) return;
+  const tbody = document.getElementById("tbody-catalog-lessons-list");
+  const summaryEl = document.getElementById("catalog-summary-info");
+
+  if (tbody) tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted">Đang tải danh mục bài học...</td></tr>';
+
+  try {
+    const res = await apiCall(`/api/teacher/textbooks/${viewingCatalogTextbookId}/catalog`);
+    const lessons = res.lessons || [];
+
+    if (summaryEl) {
+      summaryEl.textContent = `${lessons.length} bài học (Revision ${res.revision || 0})`;
+    }
+
+    if (lessons.length === 0) {
+      if (tbody) tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted">Chưa có bài học nào trong danh mục. Bấm [🔍 Phân tích danh sách bài] để tự động bóc tách từ SGK.</td></tr>';
+      return;
+    }
+
+    if (tbody) {
+      tbody.innerHTML = lessons.map(l => {
+        const isDraft = l.status === "draft";
+        const statusBadge = isDraft
+          ? '<span class="badge-status badge-warning">Dự thảo (Draft)</span>'
+          : '<span class="badge-status badge-success">Đã xác nhận</span>';
+
+        const conf = typeof l.confidence === "number" ? Math.round(l.confidence * 100) : 100;
+        const pageSpan = `PDF ${escapeHtml(l.start_page)}–${escapeHtml(l.end_page)}`;
+
+        let actionBtns = "";
+        if (isDraft) {
+          actionBtns += `<button class="btn btn-primary btn-sm btn-confirm-catalog" data-id="${escapeAttribute(l.id)}" title="Xác nhận bài học">✔ Duyệt</button> `;
+        }
+        actionBtns += `<button class="btn btn-outline btn-sm btn-edit-catalog" data-id="${escapeAttribute(l.id)}" data-title="${escapeAttribute(l.title)}" data-start="${escapeAttribute(l.start_page)}" data-end="${escapeAttribute(l.end_page)}" title="Sửa trang/tiêu đề">✏</button> `;
+        actionBtns += `<button class="btn btn-outline btn-sm btn-del-catalog" data-id="${escapeAttribute(l.id)}" title="Xóa bài">🗑</button>`;
+
+        return `
+          <tr data-lesson-id="${escapeAttribute(l.id)}">
+            <td><strong>${l.lesson_number != null ? escapeHtml(l.lesson_number) : "-"}</strong></td>
+            <td><strong>${escapeHtml(l.title)}</strong></td>
+            <td>${escapeHtml(l.unit_title || "-")}</td>
+            <td><code>${pageSpan}</code></td>
+            <td><span class="badge" style="background: #1e293b; color: #38bdf8; font-size: 11px;">${conf}%</span></td>
+            <td>${statusBadge}</td>
+            <td style="text-align: right; white-space: nowrap;">${actionBtns}</td>
+          </tr>
+        `;
+      }).join("");
+
+      tbody.querySelectorAll(".btn-confirm-catalog").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          const lessonId = btn.getAttribute("data-id");
+          try {
+            await apiCall(`/api/teacher/catalog/${lessonId}`, "PATCH", { status: "confirmed" });
+            showToast("success", "Đã xác nhận bài học.");
+            await fetchAndRenderCatalog();
+          } catch (err) {
+            showToast("error", "Lỗi xác nhận: " + err.message);
+          }
+        });
+      });
+
+      tbody.querySelectorAll(".btn-edit-catalog").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          const lessonId = btn.getAttribute("data-id");
+          const oldTitle = btn.getAttribute("data-title");
+          const oldStart = btn.getAttribute("data-start");
+          const oldEnd = btn.getAttribute("data-end");
+
+          const newTitle = prompt("Tên bài học:", oldTitle);
+          if (newTitle === null) return;
+          const newStart = prompt("Trang PDF bắt đầu:", oldStart);
+          if (newStart === null) return;
+          const newEnd = prompt("Trang PDF kết thúc:", oldEnd);
+          if (newEnd === null) return;
+
+          try {
+            await apiCall(`/api/teacher/catalog/${lessonId}`, "PATCH", {
+              title: newTitle.trim(),
+              startPage: parseInt(newStart, 10),
+              endPage: parseInt(newEnd, 10),
+              status: "confirmed"
+            });
+            showToast("success", "Đã cập nhật bài học.");
+            await fetchAndRenderCatalog();
+          } catch (err) {
+            showToast("error", "Lỗi cập nhật: " + err.message);
+          }
+        });
+      });
+
+      tbody.querySelectorAll(".btn-del-catalog").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          if (!confirm("Bạn có chắc chắn muốn xóa bài học này khỏi danh mục?")) return;
+          const lessonId = btn.getAttribute("data-id");
+          try {
+            await apiCall(`/api/teacher/catalog/${lessonId}`, "DELETE");
+            showToast("success", "Đã xóa bài học.");
+            await fetchAndRenderCatalog();
+          } catch (err) {
+            showToast("error", "Lỗi xóa bài: " + err.message);
+          }
+        });
+      });
+    }
+  } catch (err) {
+    if (tbody) tbody.innerHTML = `<tr><td colspan="7" class="text-center text-danger">Lỗi tải danh mục: ${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
 async function deleteTextbook(id) {
   if (!confirm("Bạn có chắc muốn xóa sách giáo khoa này khỏi thư viện?")) return;
   try {
@@ -591,34 +723,56 @@ function renderSchedulePreview(sch) {
     if (isSpecialist) {
       sgkBadge = '<span class="badge-status badge-specialist">GVBM</span>';
       tplBadge = '<span class="badge-status badge-specialist">GVBM</span>';
-    } else if (avail) {
-      if (!avail.textbook || !avail.textbook.exists) {
-        sgkBadge = '<span class="badge-status badge-danger">❌ Thiếu SGK</span>';
-      } else {
-        const tbStatus = avail.textbook.status;
-        if (tbStatus === "indexed") {
-          sgkBadge = `<span class="badge-status badge-success" title="${escapeAttribute(avail.textbook.title || "")}">✅ SGK sẵn sàng</span>`;
-        } else if (tbStatus === "indexing") {
-          sgkBadge = '<span class="badge-status badge-warning">🔄 Đang index</span>';
-        } else if (tbStatus === "uploaded") {
-          sgkBadge = '<span class="badge-status badge-uploaded">📥 SGK chưa index</span>';
-        } else if (tbStatus === "pending") {
-          sgkBadge = '<span class="badge-status badge-pending">⏳ Chờ xử lý</span>';
-        } else if (tbStatus === "error") {
-          sgkBadge = '<span class="badge-status badge-danger">❌ SGK lỗi</span>';
-        } else {
-          sgkBadge = '<span class="badge-status badge-unknown">⚠ Chưa rõ</span>';
+    } else {
+      if (it.matched_lesson_id) {
+        sgkBadge = '<span class="badge-status badge-success" title="Đã khớp SGK">✅ Khớp SGK</span>';
+      } else if (it.match_candidates_json) {
+        let candidates = [];
+        try { candidates = JSON.parse(it.match_candidates_json); } catch (_) {}
+        if (Array.isArray(candidates) && candidates.length > 0) {
+          const options = candidates.map(c => `<option value="${escapeAttribute(c.lessonId)}">${escapeHtml(c.title)} (${Math.round((c.score || 0) * 100)}%)</option>`).join("");
+          sgkBadge = `
+            <div style="display: flex; gap: 4px; align-items: center;">
+              <select class="form-control form-control-sm select-match-lesson" data-item-id="${escapeAttribute(it.id)}" style="max-width: 120px; font-size: 11px;">
+                <option value="">-- Chọn bài --</option>
+                ${options}
+              </select>
+              <button class="btn btn-primary btn-sm btn-apply-match" data-item-id="${escapeAttribute(it.id)}" title="Áp dụng khớp bài" style="padding: 2px 6px; font-size: 11px;">✔</button>
+            </div>
+          `;
         }
       }
 
-      if (avail.template && avail.template.available) {
-        tplBadge = `<span class="badge-status badge-success" title="${escapeAttribute(avail.template.name || "")}">✅ Có mẫu</span>`;
-      } else {
-        tplBadge = '<span class="badge-status badge-danger">❌ Chưa có mẫu</span>';
+      if (!sgkBadge && avail) {
+        if (!avail.textbook || !avail.textbook.exists) {
+          sgkBadge = '<span class="badge-status badge-danger">❌ Thiếu SGK</span>';
+        } else {
+          const tbStatus = avail.textbook.status;
+          if (tbStatus === "indexed") {
+            sgkBadge = `<span class="badge-status badge-success" title="${escapeAttribute(avail.textbook.title || "")}">✅ SGK sẵn sàng</span>`;
+          } else if (tbStatus === "indexing") {
+            sgkBadge = '<span class="badge-status badge-warning">🔄 Đang index</span>';
+          } else if (tbStatus === "uploaded") {
+            sgkBadge = '<span class="badge-status badge-uploaded">📥 SGK chưa index</span>';
+          } else if (tbStatus === "pending") {
+            sgkBadge = '<span class="badge-status badge-pending">⏳ Chờ xử lý</span>';
+          } else if (tbStatus === "error") {
+            sgkBadge = '<span class="badge-status badge-danger">❌ SGK lỗi</span>';
+          } else {
+            sgkBadge = '<span class="badge-status badge-unknown">⚠ Chưa rõ</span>';
+          }
+        }
+      } else if (!sgkBadge) {
+        sgkBadge = '<span class="badge-status badge-unknown">Đang kiểm tra</span>';
       }
-    } else {
-      sgkBadge = '<span class="badge-status badge-unknown">Đang kiểm tra</span>';
-      tplBadge = '<span class="badge-status badge-unknown">Đang kiểm tra</span>';
+
+      if (avail && avail.template && avail.template.available) {
+        tplBadge = `<span class="badge-status badge-success" title="${escapeAttribute(avail.template.name || "")}">✅ Có mẫu</span>`;
+      } else if (avail) {
+        tplBadge = '<span class="badge-status badge-danger">❌ Chưa có mẫu</span>';
+      } else {
+        tplBadge = '<span class="badge-status badge-unknown">Đang kiểm tra</span>';
+      }
     }
 
     const statusText = it.status === "completed"
@@ -646,6 +800,29 @@ function renderSchedulePreview(sch) {
       </tr>
     `;
   }).join("");
+
+  tbody.querySelectorAll(".btn-apply-match").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const itemId = btn.getAttribute("data-item-id");
+      const row = document.getElementById("row-item-" + itemId);
+      const sel = row ? row.querySelector(".select-match-lesson") : null;
+      if (!sel || !sel.value) {
+        return showToast("error", "Vui lòng chọn một bài học từ danh sách.");
+      }
+      try {
+        await apiCall(`/api/teacher/schedule-items/${itemId}/lesson-match`, "POST", {
+          lessonId: sel.value,
+          matchMethod: "manual_confirmed"
+        });
+        showToast("success", "Đã lưu khớp bài SGK.");
+        if (TeacherState.activeSchedule) {
+          await loadSchedule(TeacherState.activeSchedule.id);
+        }
+      } catch (err) {
+        showToast("error", "Lỗi lưu khớp bài: " + err.message);
+      }
+    });
+  });
 
   tbody.querySelectorAll(".cb-item-generate:not([disabled])").forEach(cb => {
     cb.addEventListener("change", () => {
@@ -929,6 +1106,99 @@ document.addEventListener("DOMContentLoaded", function () {
         cb.checked = false;
         toggleItemGenerate(cb.getAttribute("data-id"), false);
       });
+    });
+  }
+
+  const btnResolveLessons = document.getElementById("btn-resolve-schedule-lessons");
+  if (btnResolveLessons) {
+    btnResolveLessons.addEventListener("click", async () => {
+      if (!TeacherState.activeSchedule || !TeacherState.activeSchedule.id) {
+        return showToast("error", "Chưa có kế hoạch tuần nào được chọn.");
+      }
+      try {
+        btnResolveLessons.disabled = true;
+        btnResolveLessons.textContent = "⏳ Đang khớp SGK...";
+        showToast("info", "Đang đối chiếu các tiết dạy với thư viện SGK...");
+        const res = await apiCall(`/api/teacher/schedules/${TeacherState.activeSchedule.id}/resolve-lessons`, "POST");
+        showToast("success", `Khớp tự động: ${res.summary.matchedCount}/${res.summary.total} bài. Cần xem lại: ${res.summary.reviewCount} bài.`);
+        await loadSchedule(TeacherState.activeSchedule.id);
+      } catch (err) {
+        showToast("error", "Lỗi khớp bài: " + err.message);
+      } finally {
+        btnResolveLessons.disabled = false;
+        btnResolveLessons.textContent = "🎯 Khớp bài SGK tự động";
+      }
+    });
+  }
+
+  // Catalog Auto Build & Manual Add Wiring
+  const btnCatalogBuild = document.getElementById("btn-catalog-build-auto");
+  if (btnCatalogBuild) {
+    btnCatalogBuild.addEventListener("click", async () => {
+      if (!viewingCatalogTextbookId) return;
+      try {
+        btnCatalogBuild.disabled = true;
+        btnCatalogBuild.textContent = "⏳ Đang phân tích...";
+        showToast("info", "Đang bóc tách danh mục bài học từ SGK...");
+        const res = await apiCall(`/api/teacher/textbooks/${viewingCatalogTextbookId}/catalog/build`, "POST");
+        showToast("success", `Đã phân tích thành công ${res.totalLessons} bài học.`);
+        await fetchAndRenderCatalog();
+      } catch (err) {
+        showToast("error", "Lỗi phân tích: " + err.message);
+      } finally {
+        btnCatalogBuild.disabled = false;
+        btnCatalogBuild.textContent = "🔍 Phân tích danh sách bài";
+      }
+    });
+  }
+
+  const btnToggleAdd = document.getElementById("btn-toggle-add-catalog-form");
+  const boxAdd = document.getElementById("box-add-catalog-lesson");
+  if (btnToggleAdd && boxAdd) {
+    btnToggleAdd.addEventListener("click", () => {
+      boxAdd.style.display = boxAdd.style.display === "none" ? "block" : "none";
+    });
+  }
+  const btnCancelAdd = document.getElementById("btn-cancel-add-catalog");
+  if (btnCancelAdd && boxAdd) {
+    btnCancelAdd.addEventListener("click", () => {
+      boxAdd.style.display = "none";
+    });
+  }
+  const btnSubmitAdd = document.getElementById("btn-submit-add-catalog");
+  if (btnSubmitAdd) {
+    btnSubmitAdd.addEventListener("click", async () => {
+      if (!viewingCatalogTextbookId) return;
+      const title = document.getElementById("input-catalog-lesson-title").value.trim();
+      const num = document.getElementById("input-catalog-lesson-num").value.trim();
+      const start = document.getElementById("input-catalog-start-page").value.trim();
+      const end = document.getElementById("input-catalog-end-page").value.trim();
+      const unit = document.getElementById("input-catalog-unit-title").value.trim();
+
+      if (!title) return showToast("error", "Tên bài học không được để trống.");
+      if (!start || isNaN(Number(start)) || Number(start) < 1) return showToast("error", "Trang PDF bắt đầu không hợp lệ.");
+      if (!end || isNaN(Number(end)) || Number(end) < Number(start)) return showToast("error", "Trang PDF kết thúc không hợp lệ.");
+
+      try {
+        await apiCall(`/api/teacher/textbooks/${viewingCatalogTextbookId}/catalog`, "POST", {
+          title,
+          lessonNumber: num ? Number(num) : null,
+          startPage: Number(start),
+          endPage: Number(end),
+          unitTitle: unit || null,
+          status: "confirmed"
+        });
+        showToast("success", "Đã thêm bài học vào danh mục.");
+        boxAdd.style.display = "none";
+        document.getElementById("input-catalog-lesson-title").value = "";
+        document.getElementById("input-catalog-lesson-num").value = "";
+        document.getElementById("input-catalog-start-page").value = "";
+        document.getElementById("input-catalog-end-page").value = "";
+        document.getElementById("input-catalog-unit-title").value = "";
+        await fetchAndRenderCatalog();
+      } catch (err) {
+        showToast("error", "Lỗi thêm bài: " + err.message);
+      }
     });
   }
 

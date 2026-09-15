@@ -319,12 +319,15 @@ class TextbookIndexer {
 
       const completedAt = new Date().toISOString();
 
-      // 7. Cập nhật trạng thái thành 'indexed'
+      // 7. Cập nhật trạng thái thành 'indexed' và tăng index_revision
+      const curTb = this.db.getTextbook(textbookId);
+      const nextRev = (curTb && typeof curTb.index_revision === "number") ? curTb.index_revision + 1 : 1;
       this.db.updateTextbook(textbookId, {
         page_count: pageCount,
         index_status: "indexed",
         index_completed_at: completedAt,
         indexer_version: INDEXER_VERSION,
+        index_revision: nextRev,
         index_error: null
       });
 

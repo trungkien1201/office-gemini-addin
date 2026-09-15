@@ -238,6 +238,7 @@
         <div class="action-buttons">
           <button id="btn-select-all-items" class="btn btn-outline btn-sm">Chọn tất cả</button>
           <button id="btn-deselect-all-items" class="btn btn-outline btn-sm">Bỏ chọn</button>
+          <button id="btn-resolve-schedule-lessons" class="btn btn-outline btn-sm" style="border-color: #10b981; color: #34d399;">🎯 Khớp bài SGK tự động</button>
           <button id="btn-run-generate-plan" class="btn btn-primary" disabled title="Sẽ được kích hoạt ở Phase Soạn Giáo Án AI" style="padding: 6px 16px; font-weight: 700; opacity: 0.6; cursor: not-allowed;">
             ✨ SOẠN GIÁO ÁN ĐÃ CHỌN (<span id="count-selected-items">0</span> bài) <span class="badge" style="background: rgba(255,255,255,0.2); font-size: 10px; margin-left: 4px; padding: 2px 4px; border-radius: 3px;">Sắp có</span>
           </button>
@@ -487,6 +488,83 @@
       </div>
       <div class="modal-footer">
         <button class="btn btn-outline btn-sm" onclick="closeModal('modal-view-textbook-pages')">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: QUẢN LÝ DANH MỤC BÀI HỌC (LESSON CATALOG) ==================== -->
+  <div id="modal-lesson-catalog" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width: 860px; max-height: 85vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <h3 id="modal-catalog-title">📑 Danh mục bài học Sách giáo khoa</h3>
+        <button class="btn-close" onclick="closeModal('modal-lesson-catalog')">&times;</button>
+      </div>
+      <div class="modal-body" style="overflow-y: auto; flex: 1;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 8px; flex-wrap: wrap;">
+          <div style="display: flex; gap: 8px;">
+            <button id="btn-catalog-build-auto" class="btn btn-primary btn-sm">🔍 Phân tích danh sách bài</button>
+            <button id="btn-toggle-add-catalog-form" class="btn btn-outline btn-sm">+ Thêm bài thủ công</button>
+          </div>
+          <div id="catalog-summary-info" style="font-size: 13px; color: var(--text-muted);">0 bài học</div>
+        </div>
+
+        <!-- Khung thêm bài thủ công (mặc định ẩn) -->
+        <div id="box-add-catalog-lesson" style="display: none; background: rgba(255,255,255,0.05); padding: 12px; border-radius: 6px; margin-bottom: 12px; border: 1px solid var(--border-color);">
+          <h4 style="font-size: 13px; margin-bottom: 8px;">Thêm bài học vào danh mục</h4>
+          <div style="display: grid; grid-template-columns: 1fr 2fr; gap: 8px; margin-bottom: 8px;">
+            <div>
+              <label style="font-size: 12px;">Số thứ tự bài (VD: 1, 2)</label>
+              <input type="number" id="input-catalog-lesson-num" class="form-control form-control-sm" placeholder="1" />
+            </div>
+            <div>
+              <label style="font-size: 12px;">Tên bài học *</label>
+              <input type="text" id="input-catalog-lesson-title" class="form-control form-control-sm" placeholder="Tên bài học..." />
+            </div>
+          </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 8px;">
+            <div>
+              <label style="font-size: 12px;">Trang PDF bắt đầu *</label>
+              <input type="number" id="input-catalog-start-page" class="form-control form-control-sm" placeholder="1" />
+            </div>
+            <div>
+              <label style="font-size: 12px;">Trang PDF kết thúc *</label>
+              <input type="number" id="input-catalog-end-page" class="form-control form-control-sm" placeholder="5" />
+            </div>
+            <div>
+              <label style="font-size: 12px;">Chủ đề (Tùy chọn)</label>
+              <input type="text" id="input-catalog-unit-title" class="form-control form-control-sm" placeholder="Chủ đề..." />
+            </div>
+          </div>
+          <div style="display: flex; justify-content: flex-end; gap: 8px;">
+            <button id="btn-cancel-add-catalog" class="btn btn-outline btn-sm">Hủy</button>
+            <button id="btn-submit-add-catalog" class="btn btn-primary btn-sm">Lưu bài học</button>
+          </div>
+        </div>
+
+        <!-- Bảng danh sách bài học trong Catalog -->
+        <div class="table-responsive">
+          <table class="app-table" id="table-catalog-lessons-list">
+            <thead>
+              <tr>
+                <th style="width: 50px;">Số</th>
+                <th>Tên bài học</th>
+                <th>Chủ đề</th>
+                <th style="width: 110px;">Trang PDF</th>
+                <th style="width: 90px;">Độ tin cậy</th>
+                <th style="width: 100px;">Trạng thái</th>
+                <th style="text-align: right; width: 140px;">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-catalog-lessons-list">
+              <tr>
+                <td colspan="7" class="text-center text-muted">Chưa có bài học nào trong danh mục. Bấm [Phân tích danh sách bài] để tự động bóc tách từ SGK.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline btn-sm" onclick="closeModal('modal-lesson-catalog')">Đóng</button>
       </div>
     </div>
   </div>

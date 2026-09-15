@@ -17,7 +17,7 @@ const {
   isPathInside
 } = require("./utils");
 
-const DB_SCHEMA_VERSION = 4;
+const DB_SCHEMA_VERSION = 5;
 
 function formatTextbookPageRow(row) {
   if (!row) return row;
@@ -90,6 +90,13 @@ class TeacherDatabase {
         this.migration_3_to_4();
       });
       currentVersion = 4;
+    }
+
+    if (currentVersion < 5) {
+      this.executeAtomicMigration(5, () => {
+        this.migration_4_to_5();
+      });
+      currentVersion = 5;
     }
   }
 
@@ -251,6 +258,7 @@ class TeacherDatabase {
         index_started_at TEXT,
         index_completed_at TEXT,
         indexer_version TEXT,
+        index_revision INTEGER DEFAULT 0,
         FOREIGN KEY(book_series_id) REFERENCES book_series(id) ON DELETE CASCADE
       );
 
@@ -279,13 +287,22 @@ class TeacherDatabase {
       CREATE TABLE IF NOT EXISTS lesson_catalog (
         id TEXT PRIMARY KEY,
         textbook_id TEXT NOT NULL,
+        textbook_index_revision INTEGER DEFAULT 0,
         lesson_number INTEGER,
         title TEXT NOT NULL,
         normalized_title TEXT NOT NULL,
         period_label TEXT,
+        unit_title TEXT,
         start_page INTEGER NOT NULL,
         end_page INTEGER NOT NULL,
         keywords TEXT,
+        detection_method TEXT DEFAULT 'manual',
+        confidence REAL DEFAULT 1.0,
+        status TEXT DEFAULT 'confirmed',
+        evidence_json TEXT,
+        metadata_json TEXT,
+        created_at TEXT,
+        updated_at TEXT,
         FOREIGN KEY(textbook_id) REFERENCES textbooks(id) ON DELETE CASCADE
       );
 
@@ -349,6 +366,8 @@ class TeacherDatabase {
         should_generate INTEGER DEFAULT 1,
         matched_lesson_id TEXT,
         match_confidence REAL DEFAULT 0,
+        match_method TEXT,
+        match_candidates_json TEXT,
         status TEXT DEFAULT 'pending',
         created_at TEXT,
         FOREIGN KEY(schedule_id) REFERENCES teaching_schedules(id) ON DELETE CASCADE
@@ -592,6 +611,53 @@ class TeacherDatabase {
     }
     if (!cols.includes("indexer_version")) {
       this.db.exec("ALTER TABLE textbooks ADD COLUMN indexer_version TEXT;");
+    }
+  }
+
+  migration_4_to_5() {
+    // 1. textbooks: index_revision
+    const tbCols = this.getTableColumns("textbooks");
+    if (!tbCols.includes("index_revision")) {
+      this.db.exec("ALTER TABLE textbooks ADD COLUMN index_revision INTEGER DEFAULT 0;");
+    }
+
+    // 2. lesson_catalog:
+    const catCols = this.getTableColumns("lesson_catalog");
+    if (!catCols.includes("textbook_index_revision")) {
+      this.db.exec("ALTER TABLE lesson_catalog ADD COLUMN textbook_index_revision INTEGER DEFAULT 0;");
+    }
+    if (!catCols.includes("unit_title")) {
+      this.db.exec("ALTER TABLE lesson_catalog ADD COLUMN unit_title TEXT;");
+    }
+    if (!catCols.includes("detection_method")) {
+      this.db.exec("ALTER TABLE lesson_catalog ADD COLUMN detection_method TEXT DEFAULT 'manual';");
+    }
+    if (!catCols.includes("confidence")) {
+      this.db.exec("ALTER TABLE lesson_catalog ADD COLUMN confidence REAL DEFAULT 1.0;");
+    }
+    if (!catCols.includes("status")) {
+      this.db.exec("ALTER TABLE lesson_catalog ADD COLUMN status TEXT DEFAULT 'confirmed';");
+    }
+    if (!catCols.includes("evidence_json")) {
+      this.db.exec("ALTER TABLE lesson_catalog ADD COLUMN evidence_json TEXT;");
+    }
+    if (!catCols.includes("metadata_json")) {
+      this.db.exec("ALTER TABLE lesson_catalog ADD COLUMN metadata_json TEXT;");
+    }
+    if (!catCols.includes("created_at")) {
+      this.db.exec("ALTER TABLE lesson_catalog ADD COLUMN created_at TEXT;");
+    }
+    if (!catCols.includes("updated_at")) {
+      this.db.exec("ALTER TABLE lesson_catalog ADD COLUMN updated_at TEXT;");
+    }
+
+    // 3. teaching_schedule_items:
+    const itCols = this.getTableColumns("teaching_schedule_items");
+    if (!itCols.includes("match_method")) {
+      this.db.exec("ALTER TABLE teaching_schedule_items ADD COLUMN match_method TEXT;");
+    }
+    if (!itCols.includes("match_candidates_json")) {
+      this.db.exec("ALTER TABLE teaching_schedule_items ADD COLUMN match_candidates_json TEXT;");
     }
   }
 
@@ -1019,7 +1085,8 @@ class TeacherDatabase {
   }
 
   getTextbook(id) {
-    const row = this.db.prepare("SELECT * FROM textbooks WHERE id = ?").get(id);
+    const rawId = (id && typeof id === "object") ? id.id : id;
+    const row = this.db.prepare("SELECT * FROM textbooks WHERE id = ?").get(rawId);
     return row || null;
   }
 
@@ -1046,8 +1113,13 @@ class TeacherDatabase {
     return this.db.prepare(sql).all(...params);
   }
 
+  getTextbooks(filter = {}) {
+    return this.listTextbooks(filter);
+  }
+
   updateTextbook(id, updates = {}) {
-    const current = this.getTextbook(id);
+    const rawId = (id && typeof id === "object") ? id.id : id;
+    const current = this.getTextbook(rawId);
     if (!current) throw new Error("Không tìm thấy sách giáo khoa.");
     const title = updates.title !== undefined ? updates.title : current.title;
     const pageCount = updates.page_count !== undefined ? Number(updates.page_count) : (updates.pageCount !== undefined ? Number(updates.pageCount) : current.page_count);
@@ -1057,14 +1129,16 @@ class TeacherDatabase {
     const indexStartedAt = updates.index_started_at !== undefined ? updates.index_started_at : (updates.indexStartedAt !== undefined ? updates.indexStartedAt : current.index_started_at);
     const indexCompletedAt = updates.index_completed_at !== undefined ? updates.index_completed_at : (updates.indexCompletedAt !== undefined ? updates.indexCompletedAt : current.index_completed_at);
     const indexerVersion = updates.indexer_version !== undefined ? updates.indexer_version : (updates.indexerVersion !== undefined ? updates.indexerVersion : current.indexer_version);
+    const indexRevision = updates.index_revision !== undefined ? Number(updates.index_revision) : (updates.indexRevision !== undefined ? Number(updates.indexRevision) : (current.index_revision || 0));
 
     this.db.prepare(`
       UPDATE textbooks SET
         title = ?, page_count = ?, index_status = ?, pdf_path = ?,
-        index_error = ?, index_started_at = ?, index_completed_at = ?, indexer_version = ?
+        index_error = ?, index_started_at = ?, index_completed_at = ?, indexer_version = ?,
+        index_revision = ?
       WHERE id = ?
-    `).run(title, pageCount, indexStatus, pdfPath, indexError, indexStartedAt, indexCompletedAt, indexerVersion, id);
-    return this.getTextbook(id);
+    `).run(title, pageCount, indexStatus, pdfPath, indexError, indexStartedAt, indexCompletedAt, indexerVersion, indexRevision, rawId);
+    return this.getTextbook(rawId);
   }
 
   clearTextbookPages(textbookId) {
@@ -1124,7 +1198,8 @@ class TeacherDatabase {
   addTextbookPage(textbookIdOrData, pageNumber, printedPageNumber, textContent, imagePath, metadata = {}) {
     let textbookId, pNum, prNum, textContentVal, searchableTextVal, img, meta;
     if (typeof textbookIdOrData === "object" && textbookIdOrData !== null) {
-      textbookId = textbookIdOrData.textbookId || textbookIdOrData.textbook_id;
+      const rawTb = textbookIdOrData.textbookId !== undefined ? textbookIdOrData.textbookId : textbookIdOrData.textbook_id;
+      textbookId = (rawTb && typeof rawTb === "object") ? rawTb.id : rawTb;
       pNum = Number(textbookIdOrData.pageNumber || textbookIdOrData.page_number || 1);
 
       // Section VIII: explicit undefined/null check. Do NOT fallback to pNum when null/undefined!
@@ -1228,17 +1303,18 @@ class TeacherDatabase {
   }
 
   getTextbookPages(textbookId, startPage, endPage) {
+    const rawId = (textbookId && typeof textbookId === "object") ? textbookId.id : textbookId;
     let rows;
     if (startPage !== undefined && endPage !== undefined) {
       rows = this.db.prepare(`
         SELECT * FROM textbook_pages
         WHERE textbook_id = ? AND page_number >= ? AND page_number <= ?
         ORDER BY page_number ASC
-      `).all(textbookId, Number(startPage), Number(endPage));
+      `).all(rawId, Number(startPage), Number(endPage));
     } else {
       rows = this.db.prepare(`
         SELECT * FROM textbook_pages WHERE textbook_id = ? ORDER BY page_number ASC
-      `).all(textbookId);
+      `).all(rawId);
     }
     return rows.map(formatTextbookPageRow);
   }
@@ -1303,39 +1379,119 @@ class TeacherDatabase {
   addCatalogLesson(data = {}) {
     const id = data.id || crypto.randomUUID();
     const normalizedTitle = data.normalized_title || data.normalizedTitle || normalizeLessonTitle(data.title);
-    const lessonNumber = data.lesson_number !== undefined ? Number(data.lesson_number) : (data.lessonNumber !== undefined ? Number(data.lessonNumber) : null);
-    const rawPeriod = data.period_label || data.periodLabel || "";
-    const periodLabel = normalizePeriodLabel(rawPeriod) || rawPeriod;
+    const lessonNumber = data.lesson_number !== undefined ? (data.lesson_number === null ? null : Number(data.lesson_number)) : (data.lessonNumber !== undefined ? (data.lessonNumber === null ? null : Number(data.lessonNumber)) : null);
+    const rawPeriod = data.period_label !== undefined ? data.period_label : data.periodLabel;
+    const periodLabel = rawPeriod ? (normalizePeriodLabel(rawPeriod) || rawPeriod) : null;
     const startPage = Number(data.start_page || data.startPage) || 1;
-    const endPage = Number(data.end_page || data.endPage) || 1;
-    const textbookId = data.textbook_id || data.textbookId;
+    const endPage = Number(data.end_page || data.endPage) || startPage;
+    const rawTb = data.textbook_id !== undefined ? data.textbook_id : data.textbookId;
+    const textbookId = (rawTb && typeof rawTb === "object") ? rawTb.id : rawTb;
+    const textbookIndexRevision = data.textbook_index_revision !== undefined ? Number(data.textbook_index_revision) : (data.textbookIndexRevision !== undefined ? Number(data.textbookIndexRevision) : 0);
+    const unitTitle = data.unit_title || data.unitTitle || null;
+    const detectionMethod = data.detection_method || data.detectionMethod || "manual";
+    const confidence = typeof data.confidence === "number" ? data.confidence : 1.0;
+    const status = data.status || "confirmed";
+    const evidenceJson = typeof data.evidence_json === "string" ? data.evidence_json : (data.evidence || data.evidence_json ? JSON.stringify(data.evidence || data.evidence_json) : null);
+    const metadataJson = typeof data.metadata_json === "string" ? data.metadata_json : (data.metadata || data.metadata_json ? JSON.stringify(data.metadata || data.metadata_json) : null);
+    const now = new Date().toISOString();
+    const createdAt = data.created_at || data.createdAt || now;
+    const updatedAt = data.updated_at || data.updatedAt || now;
 
     const stmt = this.db.prepare(`
       INSERT INTO lesson_catalog (
-        id, textbook_id, lesson_number, title, normalized_title, period_label, start_page, end_page, keywords
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, textbook_id, textbook_index_revision, lesson_number, title, normalized_title,
+        period_label, unit_title, start_page, end_page, keywords,
+        detection_method, confidence, status, evidence_json, metadata_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       id,
       textbookId,
+      textbookIndexRevision,
       lessonNumber,
       data.title,
       normalizedTitle,
       periodLabel,
+      unitTitle,
       startPage,
       endPage,
-      data.keywords || ""
+      data.keywords || "",
+      detectionMethod,
+      confidence,
+      status,
+      evidenceJson,
+      metadataJson,
+      createdAt,
+      updatedAt
     );
     return id;
   }
 
-  getCatalogLessons(textbookId) {
-    return this.db.prepare("SELECT * FROM lesson_catalog WHERE textbook_id = ? ORDER BY start_page ASC").all(textbookId);
+  getCatalogLesson(id) {
+    return this.db.prepare("SELECT * FROM lesson_catalog WHERE id = ?").get(id) || null;
+  }
+
+  getCatalogLessons(textbookId, options = {}) {
+    const rawId = (textbookId && typeof textbookId === "object") ? textbookId.id : textbookId;
+    let sql = "SELECT * FROM lesson_catalog WHERE textbook_id = ?";
+    const params = [rawId];
+    if (options.status) {
+      sql += " AND status = ?";
+      params.push(options.status);
+    }
+    sql += " ORDER BY start_page ASC, lesson_number ASC";
+    return this.db.prepare(sql).all(...params);
+  }
+
+  updateCatalogLesson(id, updates = {}) {
+    const current = this.getCatalogLesson(id);
+    if (!current) throw new Error(`Không tìm thấy bài học catalog với id '${id}'.`);
+
+    const title = updates.title !== undefined ? updates.title : current.title;
+    const normalizedTitle = updates.normalized_title !== undefined ? updates.normalized_title : (updates.title !== undefined ? normalizeLessonTitle(title) : current.normalized_title);
+    const lessonNumber = updates.lesson_number !== undefined ? (updates.lesson_number === null ? null : Number(updates.lesson_number)) : (updates.lessonNumber !== undefined ? (updates.lessonNumber === null ? null : Number(updates.lessonNumber)) : current.lesson_number);
+    const rawPeriod = updates.period_label !== undefined ? updates.period_label : updates.periodLabel;
+    const periodLabel = rawPeriod !== undefined ? (rawPeriod ? (normalizePeriodLabel(rawPeriod) || rawPeriod) : null) : current.period_label;
+    const startPage = updates.start_page !== undefined ? Number(updates.start_page) : (updates.startPage !== undefined ? Number(updates.startPage) : current.start_page);
+    const endPage = updates.end_page !== undefined ? Number(updates.end_page) : (updates.endPage !== undefined ? Number(updates.endPage) : current.end_page);
+    const unitTitle = updates.unit_title !== undefined ? updates.unit_title : (updates.unitTitle !== undefined ? updates.unitTitle : current.unit_title);
+    const status = updates.status !== undefined ? updates.status : current.status;
+    const confidence = updates.confidence !== undefined ? Number(updates.confidence) : current.confidence;
+    const detectionMethod = updates.detection_method !== undefined ? updates.detection_method : (updates.detectionMethod !== undefined ? updates.detectionMethod : current.detection_method);
+    const evidenceJson = updates.evidence_json !== undefined ? (typeof updates.evidence_json === "string" ? updates.evidence_json : JSON.stringify(updates.evidence_json)) : current.evidence_json;
+    const metadataJson = updates.metadata_json !== undefined ? (typeof updates.metadata_json === "string" ? updates.metadata_json : JSON.stringify(updates.metadata_json)) : current.metadata_json;
+    const updatedAt = new Date().toISOString();
+
+    this.db.prepare(`
+      UPDATE lesson_catalog SET
+        title = ?, normalized_title = ?, lesson_number = ?, period_label = ?,
+        start_page = ?, end_page = ?, unit_title = ?, status = ?,
+        confidence = ?, detection_method = ?, evidence_json = ?, metadata_json = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      title, normalizedTitle, lessonNumber, periodLabel,
+      startPage, endPage, unitTitle, status,
+      confidence, detectionMethod, evidenceJson, metadataJson, updatedAt,
+      id
+    );
+
+    return this.getCatalogLesson(id);
+  }
+
+  deleteCatalogLesson(id) {
+    const res = this.db.prepare("DELETE FROM lesson_catalog WHERE id = ?").run(id);
+    return res.changes > 0;
+  }
+
+  deleteDraftCatalogLessons(textbookId) {
+    const rawId = (textbookId && typeof textbookId === "object") ? textbookId.id : textbookId;
+    const res = this.db.prepare("DELETE FROM lesson_catalog WHERE textbook_id = ? AND status = 'draft'").run(rawId);
+    return res.changes;
   }
 
   findCatalogLessons(query = {}) {
     let sql = `
-      SELECT lc.*, tb.subject, tb.grade, tb.volume, bs.name as book_series_name, bs.id as book_series_id
+      SELECT lc.*, tb.subject, tb.grade, tb.volume, tb.index_revision, bs.name as book_series_name, bs.id as book_series_id
       FROM lesson_catalog lc
       JOIN textbooks tb ON lc.textbook_id = tb.id
       JOIN book_series bs ON tb.book_series_id = bs.id
@@ -1366,6 +1522,12 @@ class TeacherDatabase {
       sql += " AND (lc.period_label = ? OR lc.period_label = ? OR lc.period_label LIKE ?)";
       params.push(p, normP, `%${normP}%`);
     }
+    if (query.status) {
+      sql += " AND lc.status = ?";
+      params.push(query.status);
+    } else if (!query.includeRejected) {
+      sql += " AND (lc.status IS NULL OR lc.status != 'rejected')";
+    }
     sql += " ORDER BY lc.start_page ASC";
     return this.db.prepare(sql).all(...params);
   }
@@ -1379,7 +1541,15 @@ class TeacherDatabase {
   getTeachingProfile() {
     const row = this.db.prepare("SELECT * FROM teaching_profiles WHERE id = 'default_profile'").get();
     if (!row) {
-      return { default_grade: 3, default_book_series_id: "ket-noi-tri-thuc", subject_overrides: {} };
+      return {
+        id: "default_profile",
+        defaultGrade: 3,
+        default_grade: 3,
+        defaultBookSeriesId: "ket-noi-tri-thuc",
+        default_book_series_id: "ket-noi-tri-thuc",
+        subjectOverrides: {},
+        subject_overrides: {}
+      };
     }
     let overrides = {};
     try {
@@ -1388,10 +1558,18 @@ class TeacherDatabase {
     return {
       id: row.id,
       defaultGrade: row.default_grade,
+      default_grade: row.default_grade,
       defaultBookSeriesId: row.default_book_series_id,
+      default_book_series_id: row.default_book_series_id,
       subjectOverrides: overrides,
-      updatedAt: row.updated_at
+      subject_overrides: overrides,
+      updatedAt: row.updated_at,
+      updated_at: row.updated_at
     };
+  }
+
+  getActiveProfile() {
+    return this.getTeachingProfile();
   }
 
   updateTeachingProfile(data = {}) {
@@ -1777,19 +1955,21 @@ class TeacherDatabase {
     const rawText = updates.raw_text !== undefined ? updates.raw_text : (updates.rawText !== undefined ? updates.rawText : current.raw_text);
     const parseNotes = updates.parse_notes !== undefined ? updates.parse_notes : (updates.parseNotes !== undefined ? updates.parseNotes : current.parse_notes);
     const status = updates.status !== undefined ? updates.status : current.status;
+    const matchMethod = updates.match_method !== undefined ? updates.match_method : (updates.matchMethod !== undefined ? updates.matchMethod : current.match_method);
+    const matchCandidatesJson = updates.match_candidates_json !== undefined ? (typeof updates.match_candidates_json === "string" ? updates.match_candidates_json : JSON.stringify(updates.match_candidates_json)) : (updates.matchCandidates !== undefined ? JSON.stringify(updates.matchCandidates) : current.match_candidates_json);
 
     this.db.prepare(`
       UPDATE teaching_schedule_items SET
         date = ?, day_of_week = ?, period_number = ?, subject = ?, lesson_title = ?,
         lesson_part = ?, adjustment = ?, teacher_type = ?, should_generate = ?,
-        matched_lesson_id = ?, match_confidence = ?, parse_confidence = ?,
-        raw_text = ?, parse_notes = ?, status = ?
+        matched_lesson_id = ?, match_confidence = ?, match_method = ?, match_candidates_json = ?,
+        parse_confidence = ?, raw_text = ?, parse_notes = ?, status = ?
       WHERE id = ?
     `).run(
       date, dayOfWeek, periodNumber, subject, lessonTitle,
       lessonPart, adjustment, teacherType, shouldGen,
-      matchedLessonId, matchConfidence, parseConfidence,
-      rawText, parseNotes, status, itemId
+      matchedLessonId, matchConfidence, matchMethod, matchCandidatesJson,
+      parseConfidence, rawText, parseNotes, status, itemId
     );
 
     return this.db.prepare("SELECT * FROM teaching_schedule_items WHERE id = ?").get(itemId);
@@ -1797,6 +1977,10 @@ class TeacherDatabase {
 
   getScheduleItems(scheduleId) {
     return this.db.prepare("SELECT * FROM teaching_schedule_items WHERE schedule_id = ? ORDER BY rowid ASC").all(scheduleId);
+  }
+
+  getScheduleItem(id) {
+    return this.db.prepare("SELECT * FROM teaching_schedule_items WHERE id = ?").get(id) || null;
   }
 
   // --- Generated Lesson Plans ---

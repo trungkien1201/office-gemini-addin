@@ -21,6 +21,11 @@ const {
   getTemplateGradeSpecificity,
   getTemplateResolutionType
 } = require("./utils");
+const {
+  buildLessonCatalog,
+  resolveLesson,
+  resolveScheduleLessons
+} = require("./lesson-catalog");
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
@@ -629,6 +634,79 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             isIndexing: activeIndexingLocks.has(id)
           });
         }
+      } else if (subResource === "catalog") {
+        const tb = db.getTextbook(id);
+        if (!tb) return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa.", code: "TEXTBOOK_NOT_FOUND" });
+
+        if (subId === "build") {
+          if (req.method === "POST") {
+            try {
+              const result = buildLessonCatalog(db, id, req.body || {});
+              return sendJson(res, 200, {
+                success: true,
+                textbookId: id,
+                revision: result.revision,
+                totalLessons: result.totalLessons,
+                qa: result.qa,
+                lessons: result.lessons
+              });
+            } catch (err) {
+              const code = err.code || "CATALOG_BUILD_FAILED";
+              return sendJson(res, 400, { error: err.message, code, details: err.details });
+            }
+          }
+        } else if (!subId) {
+          if (req.method === "GET") {
+            const query = new URL(req.url, "http://localhost").searchParams;
+            const status = query.get("status") || undefined;
+            const lessons = db.getCatalogLessons(id, { status });
+            return sendJson(res, 200, {
+              success: true,
+              textbookId: id,
+              revision: tb.index_revision || 0,
+              total: lessons.length,
+              lessons
+            });
+          }
+          if (req.method === "POST") {
+            try {
+              const body = req.body || {};
+              const title = body.title ? String(body.title).trim() : "";
+              if (!title) {
+                return sendJson(res, 400, { error: "Tên bài học không được để trống.", code: "INVALID_LESSON_TITLE" });
+              }
+              const startPage = Number(body.startPage || body.start_page);
+              const endPage = Number(body.endPage || body.end_page || startPage);
+              if (!Number.isInteger(startPage) || startPage < 1) {
+                return sendJson(res, 400, { error: "Trang bắt đầu phải là số nguyên dương (> 0).", code: "INVALID_PAGE_NUMBER" });
+              }
+              if (!Number.isInteger(endPage) || endPage < startPage) {
+                return sendJson(res, 400, { error: "Trang kết thúc không hợp lệ.", code: "INVALID_PAGE_NUMBER" });
+              }
+
+              const lessonId = db.addCatalogLesson({
+                textbookId: id,
+                textbookIndexRevision: tb.index_revision || 0,
+                title,
+                lessonNumber: body.lessonNumber !== undefined ? body.lessonNumber : (body.lesson_number !== undefined ? body.lesson_number : null),
+                periodLabel: body.periodLabel || body.period_label || null,
+                unitTitle: body.unitTitle || body.unit_title || null,
+                startPage,
+                endPage,
+                status: body.status || "confirmed",
+                detectionMethod: body.detectionMethod || "manual",
+                confidence: typeof body.confidence === "number" ? body.confidence : 1.0,
+                evidence: body.evidence,
+                metadata: body.metadata
+              });
+
+              const created = db.getCatalogLesson(lessonId);
+              return sendJson(res, 201, { success: true, lesson: created });
+            } catch (err) {
+              return sendJson(res, 400, { error: err.message, code: "INVALID_LESSON_DATA" });
+            }
+          }
+        }
       }
     }
   }
@@ -919,6 +997,87 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
               return sendJson(res, 400, { error: err.message, code: "INVALID_SCHEDULE_ITEM" });
             }
           }
+        }
+      } else if (subResource === "resolve-lessons") {
+        if (req.method === "POST") {
+          const sch = db.getSchedule(id);
+          if (!sch) return sendJson(res, 404, { error: "Không tìm thấy kế hoạch tuần.", code: "NOT_FOUND" });
+
+          try {
+            const result = resolveScheduleLessons(db, id, req.body || {});
+            return sendJson(res, 200, {
+              success: true,
+              scheduleId: id,
+              summary: {
+                total: result.total,
+                matchedCount: result.matchedCount,
+                reviewCount: result.reviewCount,
+                unmatchedCount: result.unmatchedCount,
+                specialistSkippedCount: result.specialistSkippedCount
+              },
+              results: result.results
+            });
+          } catch (err) {
+            return sendJson(res, 500, { error: err.message, code: "RESOLVE_LESSONS_FAILED" });
+          }
+        }
+      }
+    }
+  }
+
+  // 11.1 Single Catalog Item Operations
+  if (resource === "catalog") {
+    if (id) {
+      if (req.method === "GET") {
+        const item = db.getCatalogLesson(id);
+        if (!item) return sendJson(res, 404, { error: "Không tìm thấy bài học catalog.", code: "NOT_FOUND" });
+        return sendJson(res, 200, { success: true, lesson: item });
+      }
+      if (req.method === "PATCH" || req.method === "PUT") {
+        try {
+          const body = req.body || {};
+          if (body.startPage !== undefined || body.start_page !== undefined) {
+            const sp = Number(body.startPage !== undefined ? body.startPage : body.start_page);
+            if (!Number.isInteger(sp) || sp < 1) {
+              return sendJson(res, 400, { error: "Trang bắt đầu phải là số nguyên dương (> 0).", code: "INVALID_PAGE_NUMBER" });
+            }
+          }
+          if (body.endPage !== undefined || body.end_page !== undefined) {
+            const ep = Number(body.endPage !== undefined ? body.endPage : body.end_page);
+            if (!Number.isInteger(ep) || ep < 1) {
+              return sendJson(res, 400, { error: "Trang kết thúc phải là số nguyên dương (> 0).", code: "INVALID_PAGE_NUMBER" });
+            }
+          }
+          const updated = db.updateCatalogLesson(id, body);
+          return sendJson(res, 200, { success: true, lesson: updated });
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message, code: "INVALID_LESSON_DATA" });
+        }
+      }
+      if (req.method === "DELETE") {
+        const deleted = db.deleteCatalogLesson(id);
+        if (!deleted) return sendJson(res, 404, { error: "Không tìm thấy bài học catalog để xóa.", code: "NOT_FOUND" });
+        return sendJson(res, 200, { success: true });
+      }
+    }
+  }
+
+  // 11.2 Schedule Items Direct Actions (e.g. manual lesson match)
+  if (resource === "schedule-items") {
+    if (id && subResource === "lesson-match") {
+      if (req.method === "POST") {
+        const body = req.body || {};
+        const lessonId = body.lessonId !== undefined ? body.lessonId : (body.matched_lesson_id !== undefined ? body.matched_lesson_id : null);
+        const matchMethod = body.matchMethod || body.match_method || "manual_confirmed";
+        try {
+          const updated = db.updateScheduleItem(id, {
+            matched_lesson_id: lessonId,
+            match_method: matchMethod,
+            match_confidence: 1.0
+          });
+          return sendJson(res, 200, { success: true, item: updated });
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message, code: "UPDATE_MATCH_FAILED" });
         }
       }
     }

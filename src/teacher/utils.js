@@ -38,6 +38,40 @@ function normalizeLessonTitle(title) {
 }
 
 /**
+ * Extracts lesson part (e.g. T1, T2, Tiết 1) and base title from a combined schedule string.
+ * Example: "Bài 1: Ngày gặp lại (T2)" -> { title: "Bài 1: Ngày gặp lại", lessonPart: "T2" }
+ */
+function extractLessonPartAndTitle(rawTitle) {
+  if (!rawTitle || typeof rawTitle !== "string") {
+    return { title: "", lessonPart: "" };
+  }
+  let str = rawTitle.trim();
+  let lessonPart = "";
+
+  // Check trailing parenthesized period: (T1), (Tiết 1), (T 2)
+  const parenMatch = str.match(/\(\s*(?:tiết|tiet|t)?\s*(\d+)\s*\)\s*$/i);
+  if (parenMatch) {
+    lessonPart = "T" + parseInt(parenMatch[1], 10);
+    str = str.slice(0, parenMatch.index).trim();
+  } else {
+    // Check trailing dash/period: - T1, - Tiết 1, : T2
+    const dashMatch = str.match(/[\-–—:]\s*(?:tiết|tiet|t)\s*(\d+)\s*$/i);
+    if (dashMatch) {
+      lessonPart = "T" + parseInt(dashMatch[1], 10);
+      str = str.slice(0, dashMatch.index).trim();
+    }
+  }
+
+  // Remove trailing colon or dash if left over
+  str = str.replace(/[\-–—:]\s*$/, "").trim();
+
+  return {
+    title: str,
+    lessonPart
+  };
+}
+
+/**
  * Determines whether a template's grade scope matches a given target grade.
  * Supported gradeScope values:
  * - "all" or "" -> matches any grade
@@ -360,6 +394,7 @@ function isPathInside(parentDir, candidatePath) {
 module.exports = {
   normalizePeriodLabel,
   normalizeLessonTitle,
+  extractLessonPartAndTitle,
   templateAppliesToGrade,
   getTemplateGradeSpecificity,
   getTemplateResolutionType,
