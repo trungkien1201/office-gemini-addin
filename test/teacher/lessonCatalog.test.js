@@ -341,13 +341,13 @@ test("Phase 4 - Lesson Resolver: tự động bỏ qua môn GVBM (Tiếng Anh, �
   const resEng = resolveLesson(db, {
     subject: "Tiếng Anh",
     grade: 3,
+    teacher_type: "specialist",
     lesson_name: "Unit 1: Hello"
   }, { seriesId: "ket-noi-tri-thuc", grade: 3 });
 
   assert.strictEqual(resEng.matched, false);
-  assert.strictEqual(resEng.isSpecialist, true);
-  assert.strictEqual(resEng.reason, "SPECIALIST_SUBJECT_SKIPPED");
-  assert.strictEqual(resEng.matchMethod, "specialist_skip");
+  assert.strictEqual(resEng.isSkipped, true);
+  assert.strictEqual(resEng.reason, "SCHEDULE_ITEM_SKIPPED");
   assert.strictEqual(resEng.requiresConfirmation, false);
 });
 

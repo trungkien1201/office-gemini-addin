@@ -1850,12 +1850,19 @@ class TeacherDatabase {
       throw new Error("match_confidence phải nằm trong khoảng từ 0 đến 1.");
     }
 
+    const rawMatchMethod = item.match_method !== undefined ? item.match_method : item.matchMethod;
+    const matchMethod = rawMatchMethod || null;
+    const rawMatchCandidates = item.match_candidates_json !== undefined
+      ? (typeof item.match_candidates_json === "string" ? item.match_candidates_json : JSON.stringify(item.match_candidates_json))
+      : (item.matchCandidates !== undefined ? JSON.stringify(item.matchCandidates) : null);
+
     this.db.prepare(`
       INSERT INTO teaching_schedule_items (
         id, schedule_id, date, day_of_week, period_number, subject, lesson_title,
         lesson_part, adjustment, teacher_type, should_generate, matched_lesson_id,
-        match_confidence, parse_confidence, raw_text, parse_notes, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        match_confidence, match_method, match_candidates_json,
+        parse_confidence, raw_text, parse_notes, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id, scheduleId, item.date || "", item.day_of_week || item.dayOfWeek || "",
       periodNum,
@@ -1865,6 +1872,8 @@ class TeacherDatabase {
       item.should_generate !== undefined ? (item.should_generate ? 1 : 0) : (item.shouldGenerate !== undefined ? (item.shouldGenerate ? 1 : 0) : 1),
       item.matched_lesson_id || item.matchedLessonId || null,
       matchConfidence,
+      matchMethod,
+      rawMatchCandidates,
       parseConfidence,
       item.raw_text || item.rawText || "",
       item.parse_notes || item.parseNotes || "",

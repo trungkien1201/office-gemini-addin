@@ -5,7 +5,7 @@ const { detectTableOfContents, detectLessonCandidates } = require("./lessonCandi
 const { validateLessonCatalog } = require("./lessonCatalogQa");
 const { buildLessonCatalog } = require("./lessonCatalogBuilder");
 const { scoreLessonMatch, tokenJaccardSimilarity, extractLessonNumber } = require("./lessonMatchScorer");
-const { resolveLesson, resolveScheduleLessons, isSpecialistSubject } = require("./lessonResolver");
+const { resolveLesson, resolveScheduleLessons, isSpecialistSubject, resolveBookSeriesForSubject } = require("./lessonResolver");
 
 module.exports = {
   parseLessonHeading,
@@ -20,5 +20,6 @@ module.exports = {
   extractLessonNumber,
   resolveLesson,
   resolveScheduleLessons,
-  isSpecialistSubject
+  isSpecialistSubject,
+  resolveBookSeriesForSubject
 };

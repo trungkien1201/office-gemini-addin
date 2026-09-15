@@ -42,7 +42,7 @@ function scoreLessonMatch(query = {}, catalogLesson = {}) {
   const { title: cleanQueryTitle, lessonPart: extractedPart } = extractLessonPartAndTitle(rawQueryTitle);
   const queryPart = query.lessonPart || query.lesson_part || query.period_label || query.periodLabel || extractedPart;
   const normQuery = normalizeLessonTitle(cleanQueryTitle);
-  const normCatalog = catalogLesson.normalized_title || normalizeLessonTitle(catalogLesson.title || "");
+  const normCatalog = normalizeLessonTitle(catalogLesson.normalized_title || catalogLesson.title || "");
 
   const queryLessonNum = query.lessonNumber !== undefined && query.lessonNumber !== null
     ? Number(query.lessonNumber)
@@ -52,68 +52,84 @@ function scoreLessonMatch(query = {}, catalogLesson = {}) {
     ? Number(catalogLesson.lesson_number)
     : extractLessonNumber(catalogLesson.title);
 
-  let numberScore = 0;
-  let hasNumberConstraint = false;
-
-  if (queryLessonNum !== null && catalogLessonNum !== null) {
-    hasNumberConstraint = true;
-    if (queryLessonNum === catalogLessonNum) {
-      numberScore = 0.55;
-    } else {
-      // Different lesson numbers -> severe mismatch
-      return {
-        score: 0.1,
-        components: { numberMatch: -1, textSimilarity: 0, periodMatch: 0, isConfirmed: false }
-      };
-    }
+  // Conflicting lesson numbers -> severe penalty
+  if (queryLessonNum !== null && catalogLessonNum !== null && queryLessonNum !== catalogLessonNum) {
+    return {
+      score: 0.1,
+      components: {
+        numberMatch: -1,
+        textSimilarity: 0,
+        periodMatch: 0,
+        isConfirmed: catalogLesson.status === "confirmed"
+      }
+    };
   }
 
   // Text similarity with diacritic fallback
   const noAccentQuery = stripDiacritics(normQuery);
   const noAccentCatalog = stripDiacritics(normCatalog);
 
+  const isExactMatch = Boolean(
+    normQuery && normCatalog && (normQuery === normCatalog || (noAccentQuery && noAccentQuery === noAccentCatalog))
+  );
+
   const jaccard = Math.max(
     tokenJaccardSimilarity(normQuery, normCatalog),
     tokenJaccardSimilarity(noAccentQuery, noAccentCatalog)
   );
 
-  let substringBonus = 0;
-  if (normQuery && normCatalog) {
-    if (normQuery === normCatalog || noAccentQuery === noAccentCatalog) {
-      substringBonus = 0.45;
-    } else if (
+  const isSubstringMatch = Boolean(
+    normQuery && normCatalog && (
       normCatalog.includes(normQuery) || normQuery.includes(normCatalog) ||
       (noAccentQuery && noAccentCatalog && (noAccentCatalog.includes(noAccentQuery) || noAccentQuery.includes(noAccentCatalog)))
-    ) {
-      substringBonus = 0.35;
-    }
+    )
+  );
+
+  let baseScore = 0;
+  if (isExactMatch) {
+    baseScore = 0.92;
+  } else if (isSubstringMatch && jaccard >= 0.50) {
+    baseScore = 0.78 + (jaccard * 0.10);
+  } else if (isSubstringMatch) {
+    baseScore = 0.76;
+  } else if (jaccard >= 0.70) {
+    baseScore = 0.75 + ((jaccard - 0.70) * 0.40);
+  } else if (jaccard >= 0.40) {
+    baseScore = 0.45 + ((jaccard - 0.40) * 0.90);
+  } else {
+    baseScore = jaccard * 0.90;
   }
 
-  const textScore = Math.max(jaccard * 0.45, substringBonus);
-
-  // Period / Part match
-  let periodScore = 0;
-  const catalogPeriod = catalogLesson.period_label;
-  if (queryPart && catalogPeriod) {
-    if (queryPart.toUpperCase() === catalogPeriod.toUpperCase()) {
-      periodScore = 0.05;
-    } else {
-      periodScore = -0.25;
-    }
+  // Matching lesson number bonus
+  let numberBonus = 0;
+  const hasMatchingNumber = (queryLessonNum !== null && catalogLessonNum !== null && queryLessonNum === catalogLessonNum);
+  if (hasMatchingNumber) {
+    numberBonus = 0.05;
   }
 
   // Confirmed status bonus
   const confirmedBonus = catalogLesson.status === "confirmed" ? 0.03 : 0.0;
 
-  let totalScore = (hasNumberConstraint ? numberScore : 0.20) + textScore + periodScore + confirmedBonus;
+  // Period / Part match
+  let periodAdjustment = 0;
+  const catalogPeriod = catalogLesson.period_label;
+  if (queryPart && catalogPeriod) {
+    if (queryPart.toUpperCase() === catalogPeriod.toUpperCase()) {
+      periodAdjustment = 0.02;
+    } else {
+      periodAdjustment = -0.25;
+    }
+  }
+
+  let totalScore = baseScore + numberBonus + confirmedBonus + periodAdjustment;
   totalScore = Math.max(0.0, Math.min(1.0, totalScore));
 
   return {
     score: Number(totalScore.toFixed(4)),
     components: {
-      numberMatch: hasNumberConstraint ? (queryLessonNum === catalogLessonNum ? 1 : -1) : 0,
-      textSimilarity: Number(textScore.toFixed(4)),
-      periodMatch: periodScore,
+      numberMatch: hasMatchingNumber ? 1 : (queryLessonNum !== null && catalogLessonNum !== null ? -1 : 0),
+      textSimilarity: Number(baseScore.toFixed(4)),
+      periodMatch: periodAdjustment,
       isConfirmed: catalogLesson.status === "confirmed"
     }
   };

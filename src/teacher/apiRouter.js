@@ -12,6 +12,7 @@ const { exportLessonPlanDocx } = require("./docxExporter");
 const { exportSlideDeckPptx } = require("./pptxExporter");
 const { TextbookIndexer, activeIndexingLocks } = require("./textbooks");
 const reservedIndexJobs = new Set();
+const activeCatalogBuildLocks = new Set();
 const {
   sanitizeUploadFilename,
   validateFileSignature,
@@ -24,7 +25,8 @@ const {
 const {
   buildLessonCatalog,
   resolveLesson,
-  resolveScheduleLessons
+  resolveScheduleLessons,
+  resolveBookSeriesForSubject
 } = require("./lesson-catalog");
 
 function sendJson(res, status, data) {
@@ -640,7 +642,12 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
 
         if (subId === "build") {
           if (req.method === "POST") {
+            if (activeCatalogBuildLocks.has(id)) {
+              return sendJson(res, 409, { error: "Tiến trình bóc tách danh mục bài học đang chạy.", code: "CATALOG_ALREADY_BUILDING" });
+            }
+            activeCatalogBuildLocks.add(id);
             try {
+              await new Promise(resolve => setImmediate(resolve));
               const result = buildLessonCatalog(db, id, req.body || {});
               return sendJson(res, 200, {
                 success: true,
@@ -653,6 +660,8 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             } catch (err) {
               const code = err.code || "CATALOG_BUILD_FAILED";
               return sendJson(res, 400, { error: err.message, code, details: err.details });
+            } finally {
+              activeCatalogBuildLocks.delete(id);
             }
           }
         } else if (!subId) {
@@ -675,13 +684,36 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
               if (!title) {
                 return sendJson(res, 400, { error: "Tên bài học không được để trống.", code: "INVALID_LESSON_TITLE" });
               }
-              const startPage = Number(body.startPage || body.start_page);
-              const endPage = Number(body.endPage || body.end_page || startPage);
+              const startPage = Number(body.startPage !== undefined ? body.startPage : body.start_page);
+              const rawEnd = body.endPage !== undefined ? body.endPage : (body.end_page !== undefined ? body.end_page : startPage);
+              const endPage = Number(rawEnd);
               if (!Number.isInteger(startPage) || startPage < 1) {
                 return sendJson(res, 400, { error: "Trang bắt đầu phải là số nguyên dương (> 0).", code: "INVALID_PAGE_NUMBER" });
               }
               if (!Number.isInteger(endPage) || endPage < startPage) {
-                return sendJson(res, 400, { error: "Trang kết thúc không hợp lệ.", code: "INVALID_PAGE_NUMBER" });
+                return sendJson(res, 400, { error: "Trang kết thúc phải lớn hơn hoặc bằng trang bắt đầu.", code: "INVALID_PAGE_RANGE" });
+              }
+              if (tb.page_count > 0 && endPage > tb.page_count) {
+                return sendJson(res, 400, { error: "Trang kết thúc vượt quá số trang của sách.", code: "PAGE_OUT_OF_BOUNDS" });
+              }
+
+              // Status validation (Requirement 22)
+              const status = body.status || "confirmed";
+              if (!["draft", "confirmed", "rejected"].includes(status)) {
+                return sendJson(res, 400, { error: "Trạng thái không hợp lệ. Chỉ chấp nhận 'draft', 'confirmed', hoặc 'rejected'.", code: "INVALID_STATUS" });
+              }
+
+              // Detection method validation
+              const detectionMethod = body.detectionMethod || body.detection_method || "manual";
+              if (!["manual", "heading", "toc", "deterministic", "ai-assisted", "heading_toc"].includes(detectionMethod)) {
+                return sendJson(res, 400, { error: "Phương pháp phát hiện không hợp lệ.", code: "INVALID_DETECTION_METHOD" });
+              }
+
+              // Confidence validation
+              const rawConf = body.confidence !== undefined ? body.confidence : 1.0;
+              const confidence = Number(rawConf);
+              if (isNaN(confidence) || confidence < 0 || confidence > 1) {
+                return sendJson(res, 400, { error: "Độ tin cậy phải là số từ 0 đến 1.", code: "INVALID_CONFIDENCE" });
               }
 
               const lessonId = db.addCatalogLesson({
@@ -693,9 +725,9 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
                 unitTitle: body.unitTitle || body.unit_title || null,
                 startPage,
                 endPage,
-                status: body.status || "confirmed",
-                detectionMethod: body.detectionMethod || "manual",
-                confidence: typeof body.confidence === "number" ? body.confidence : 1.0,
+                status,
+                detectionMethod,
+                confidence,
                 evidence: body.evidence,
                 metadata: body.metadata
               });
@@ -1036,18 +1068,42 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
       if (req.method === "PATCH" || req.method === "PUT") {
         try {
           const body = req.body || {};
-          if (body.startPage !== undefined || body.start_page !== undefined) {
-            const sp = Number(body.startPage !== undefined ? body.startPage : body.start_page);
-            if (!Number.isInteger(sp) || sp < 1) {
-              return sendJson(res, 400, { error: "Trang bắt đầu phải là số nguyên dương (> 0).", code: "INVALID_PAGE_NUMBER" });
+          const current = db.getCatalogLesson(id);
+          if (!current) return sendJson(res, 404, { error: "Không tìm thấy bài học catalog.", code: "NOT_FOUND" });
+
+          const tb = db.getTextbook(current.textbook_id);
+
+          const rawStart = body.startPage !== undefined ? body.startPage : body.start_page;
+          const finalStart = rawStart !== undefined ? Number(rawStart) : current.start_page;
+
+          const rawEnd = body.endPage !== undefined ? body.endPage : body.end_page;
+          const finalEnd = rawEnd !== undefined ? Number(rawEnd) : current.end_page;
+
+          if (!Number.isInteger(finalStart) || finalStart < 1) {
+            return sendJson(res, 400, { error: "Trang bắt đầu phải là số nguyên dương (> 0).", code: "INVALID_PAGE_NUMBER" });
+          }
+          if (!Number.isInteger(finalEnd) || finalEnd < finalStart) {
+            return sendJson(res, 400, { error: "Trang kết thúc phải lớn hơn hoặc bằng trang bắt đầu.", code: "INVALID_PAGE_RANGE" });
+          }
+          if (tb && tb.page_count > 0 && finalEnd > tb.page_count) {
+            return sendJson(res, 400, { error: "Trang kết thúc vượt quá số trang của sách.", code: "PAGE_OUT_OF_BOUNDS" });
+          }
+
+          if (body.status !== undefined && !["draft", "confirmed", "rejected"].includes(body.status)) {
+            return sendJson(res, 400, { error: "Trạng thái không hợp lệ. Chỉ chấp nhận 'draft', 'confirmed', hoặc 'rejected'.", code: "INVALID_STATUS" });
+          }
+
+          if (body.detectionMethod !== undefined && !["manual", "heading", "toc", "deterministic", "ai-assisted", "heading_toc"].includes(body.detectionMethod)) {
+            return sendJson(res, 400, { error: "Phương pháp phát hiện không hợp lệ.", code: "INVALID_DETECTION_METHOD" });
+          }
+
+          if (body.confidence !== undefined) {
+            const conf = Number(body.confidence);
+            if (isNaN(conf) || conf < 0 || conf > 1) {
+              return sendJson(res, 400, { error: "Độ tin cậy phải là số từ 0 đến 1.", code: "INVALID_CONFIDENCE" });
             }
           }
-          if (body.endPage !== undefined || body.end_page !== undefined) {
-            const ep = Number(body.endPage !== undefined ? body.endPage : body.end_page);
-            if (!Number.isInteger(ep) || ep < 1) {
-              return sendJson(res, 400, { error: "Trang kết thúc phải là số nguyên dương (> 0).", code: "INVALID_PAGE_NUMBER" });
-            }
-          }
+
           const updated = db.updateCatalogLesson(id, body);
           return sendJson(res, 200, { success: true, lesson: updated });
         } catch (err) {
@@ -1068,14 +1124,75 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
       if (req.method === "POST") {
         const body = req.body || {};
         const lessonId = body.lessonId !== undefined ? body.lessonId : (body.matched_lesson_id !== undefined ? body.matched_lesson_id : null);
-        const matchMethod = body.matchMethod || body.match_method || "manual_confirmed";
+
+        const item = db.getScheduleItem(id);
+        if (!item) {
+          return sendJson(res, 404, { error: "Không tìm thấy mục kế hoạch.", code: "SCHEDULE_ITEM_NOT_FOUND" });
+        }
+
+        if (!lessonId) {
+          return sendJson(res, 400, { error: "Thiếu lessonId để khớp.", code: "LESSON_NOT_FOUND" });
+        }
+
+        const lesson = db.getCatalogLesson(lessonId);
+        if (!lesson) {
+          return sendJson(res, 404, { error: "Không tìm thấy bài học trong catalog.", code: "LESSON_NOT_FOUND" });
+        }
+
+        if (lesson.status === "rejected") {
+          return sendJson(res, 400, { error: "Không thể khớp bài học đã bị từ chối.", code: "LESSON_REJECTED" });
+        }
+
+        const textbook = db.getTextbook(lesson.textbook_id);
+        if (!textbook) {
+          return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa của bài học.", code: "TEXTBOOK_NOT_FOUND" });
+        }
+
+        if (textbook.index_status !== "indexed") {
+          return sendJson(res, 400, { error: "Sách giáo khoa chưa hoàn tất lập chỉ mục.", code: "TEXTBOOK_NOT_INDEXED" });
+        }
+
+        const tbRev = textbook.index_revision || 0;
+        const lRev = lesson.textbook_index_revision !== undefined ? Number(lesson.textbook_index_revision) : 0;
+        if (tbRev > 0 && lRev !== tbRev) {
+          return sendJson(res, 400, { error: "Bài học thuộc phiên bản chỉ mục cũ.", code: "CATALOG_STALE" });
+        }
+
+        const schedule = db.getSchedule(item.schedule_id);
+        const profile = db.getTeachingProfile() || {};
+        const targetGrade = Number(item.grade || (schedule && schedule.grade) || profile.defaultGrade || profile.default_grade || 3);
+        if (Number(textbook.grade) !== targetGrade) {
+          return sendJson(res, 400, { error: `Khối lớp của sách (${textbook.grade}) không khớp với mục kế hoạch (${targetGrade}).`, code: "LESSON_GRADE_MISMATCH" });
+        }
+
+        const normItemSubj = normalizeSubjectName(item.subject);
+        const normTbSubj = normalizeSubjectName(textbook.subject);
+        if (normItemSubj !== normTbSubj) {
+          return sendJson(res, 400, { error: `Môn học của sách (${textbook.subject}) không khớp với mục (${item.subject}).`, code: "LESSON_SUBJECT_MISMATCH" });
+        }
+
+        const resolvedSeries = resolveBookSeriesForSubject(profile, normItemSubj, body.seriesId);
+        if (resolvedSeries && textbook.book_series_id !== resolvedSeries) {
+          return sendJson(res, 400, { error: `Bộ sách (${textbook.book_series_id}) không khớp với cấu hình (${resolvedSeries}).`, code: "LESSON_BOOK_SERIES_MISMATCH" });
+        }
+
         try {
           const updated = db.updateScheduleItem(id, {
-            matched_lesson_id: lessonId,
-            match_method: matchMethod,
+            matched_lesson_id: lesson.id,
+            match_method: "manual_confirmed",
             match_confidence: 1.0
           });
-          return sendJson(res, 200, { success: true, item: updated });
+          return sendJson(res, 200, {
+            success: true,
+            item: updated,
+            lesson,
+            textbook,
+            pages: {
+              start: lesson.start_page,
+              end: lesson.end_page,
+              type: "pdf"
+            }
+          });
         } catch (err) {
           return sendJson(res, 400, { error: err.message, code: "UPDATE_MATCH_FAILED" });
         }
@@ -1104,4 +1221,4 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
   return sendJson(res, 404, { error: "Không tìm thấy API yêu cầu.", code: "NOT_FOUND" });
 }
 
-module.exports = { handleTeacherApi, reservedIndexJobs };
+module.exports = { handleTeacherApi, reservedIndexJobs, activeCatalogBuildLocks };

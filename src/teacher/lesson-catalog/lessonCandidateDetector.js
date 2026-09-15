@@ -15,7 +15,7 @@ function detectTableOfContents(pages = []) {
 
   for (const page of pages) {
     const pNum = page.page_number || page.pageNumber;
-    const text = page.text_content || page.textContent || "";
+    const text = page.searchable_text || page.searchableText || page.text_content || page.textContent || "";
     const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
 
     const hasTocHeader = lines.slice(0, 5).some(l => TOC_TRIGGER_REGEX.test(l));
@@ -68,7 +68,7 @@ function detectLessonCandidates(pages = [], totalPageCount = 0) {
     // Do not detect content lessons on TOC pages
     if (tocPages.has(pNum)) continue;
 
-    const text = page.text_content || page.textContent || page.searchable_text || page.searchableText || "";
+    const text = page.searchable_text || page.searchableText || page.text_content || page.textContent || "";
     const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
 
     for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {

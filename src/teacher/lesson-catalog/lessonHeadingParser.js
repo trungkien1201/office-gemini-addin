@@ -24,8 +24,8 @@ function romanToInt(roman) {
   return result > 0 ? result : null;
 }
 
-const FALSE_POSITIVE_NARRATIVE = /^(?:ở|như|xem|trong|về|tại|theo|sau|khi|làm|giải|chữa|chép|đối với|đọc lại|học sinh|hãy làm|các em làm)s+/i;
-const SUBSECTION_PATTERN = /^(?:đọc|viết|nói và nghe|luyện từ và câu|vận dụng|góc sáng tạo|khám phá|thực hành|trò chơi|ghi nhớ|câu hỏi|bài tập|luyện tập|ôn tập và tự đánh giá)s*[:\-–—.]/i;
+const FALSE_POSITIVE_NARRATIVE = /^(?:ở|như|xem|trong|về|tại|theo|sau|khi|làm|giải|chữa|chép|đối với|đọc lại|học sinh|hãy làm|các em làm)\s+/i;
+const SUBSECTION_PATTERN = /^(?:đọc|viết|nói và nghe|luyện từ và câu|vận dụng|góc sáng tạo|khám phá|thực hành|trò chơi|ghi nhớ|câu hỏi|bài tập|luyện tập|ôn tập và tự đánh giá)(?:\s*[:\-–—.]|\s*$)/i;
 const BOOK_NOISE_PATTERN = /^(?:mục lục|lời nói đầu|bảng tra cứu|hướng dẫn sử dụng|nhà xuất bản|bộ giáo dục|kết nối tri thức|chân trời sáng tạo|cánh diều|sách giáo khoa|trang\s*\d+)\b/i;
 
 function isFalsePositiveHeading(line) {

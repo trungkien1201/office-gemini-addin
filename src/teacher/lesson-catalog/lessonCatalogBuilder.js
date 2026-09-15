@@ -45,39 +45,61 @@ function buildLessonCatalog(db, textbookId, options = {}) {
   // Preserve confirmed lessons
   const existingLessons = db.getCatalogLessons(textbookId);
   const confirmedLessons = existingLessons.filter(l => l.status === "confirmed");
+  const currentConfirmedLessons = confirmedLessons.filter(c => {
+    const rev = c.textbook_index_revision !== undefined ? Number(c.textbook_index_revision) : 0;
+    return rev === indexRevision;
+  });
 
-  // Remove existing drafts
-  db.deleteDraftCatalogLessons(textbookId);
+  const rawDb = db.db;
+  const inTransaction = Boolean(rawDb && typeof rawDb.exec === "function");
 
-  // Insert new candidates if not already covered by confirmed lessons
-  for (const cand of candidates) {
-    const alreadyConfirmed = confirmedLessons.some(c => 
-      cand.lessonNumber != null && c.lesson_number != null
-        ? c.lesson_number === cand.lessonNumber
-        : c.normalized_title === cand.normalizedTitle
-    );
+  if (inTransaction) {
+    rawDb.exec("BEGIN IMMEDIATE;");
+  }
 
-    if (!alreadyConfirmed) {
-      db.addCatalogLesson({
-        textbookId,
-        textbookIndexRevision: indexRevision,
-        lessonNumber: cand.lessonNumber,
-        title: cand.title,
-        normalizedTitle: cand.normalizedTitle,
-        periodLabel: null,
-        unitTitle: cand.unitTitle,
-        startPage: cand.startPage,
-        endPage: cand.endPage,
-        confidence: cand.confidence,
-        detectionMethod: cand.detectionMethod,
-        status: "draft",
-        evidence: cand.evidence,
-        metadata: {
-          pageSpan: (cand.endPage - cand.startPage + 1),
-          corroboratedByToc: Boolean(cand.corroboratedByToc)
-        }
-      });
+  try {
+    // Remove existing drafts
+    db.deleteDraftCatalogLessons(textbookId);
+
+    // Insert new candidates if not already covered by CURRENT revision confirmed lessons
+    for (const cand of candidates) {
+      const alreadyConfirmed = currentConfirmedLessons.some(c => 
+        cand.lessonNumber != null && c.lesson_number != null
+          ? c.lesson_number === cand.lessonNumber
+          : c.normalized_title === cand.normalizedTitle
+      );
+
+      if (!alreadyConfirmed) {
+        db.addCatalogLesson({
+          textbookId,
+          textbookIndexRevision: indexRevision,
+          lessonNumber: cand.lessonNumber,
+          title: cand.title,
+          normalizedTitle: cand.normalizedTitle,
+          periodLabel: null,
+          unitTitle: cand.unitTitle,
+          startPage: cand.startPage,
+          endPage: cand.endPage,
+          confidence: cand.confidence,
+          detectionMethod: cand.detectionMethod,
+          status: "draft",
+          evidence: cand.evidence,
+          metadata: {
+            pageSpan: (cand.endPage - cand.startPage + 1),
+            corroboratedByToc: Boolean(cand.corroboratedByToc)
+          }
+        });
+      }
     }
+
+    if (inTransaction) {
+      rawDb.exec("COMMIT;");
+    }
+  } catch (err) {
+    if (inTransaction) {
+      try { rawDb.exec("ROLLBACK;"); } catch (_) {}
+    }
+    throw err;
   }
 
   const finalLessons = db.getCatalogLessons(textbookId);
