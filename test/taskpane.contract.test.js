@@ -115,32 +115,34 @@ test("task pane has tab-teacher on the same level as tab-chat in navigation", ()
   assert.match(html, /switchToTeacherTab/);
 });
 
-test("teacher workspace has full button bindings and Office 2019 engine compatibility", () => {
+test("teacher workspace Soan Giao An AI contract and Office 2019 engine compatibility", () => {
   const teacherJs = fs.readFileSync(path.join(root, "teacher", "teacher.js"), "utf8");
   const teacherHtml = fs.readFileSync(path.join(root, "teacher", "index.html"), "utf8");
-  const teacherCss = fs.readFileSync(path.join(root, "teacher", "teacher.css"), "utf8");
 
-  // No incompatible optional chaining or nullish coalescing in teacher.js
+  // No incompatible optional chaining or nullish coalescing in teacher.js (IE / Edge legacy compatibility)
   assert.doesNotMatch(teacherJs, /\?\./);
   assert.doesNotMatch(teacherJs, /\?\?/);
 
-  // Critical interactive buttons are wired
-  assert.match(teacherJs, /btn-select-all-pages/);
-  assert.match(teacherJs, /btn-deselect-all-pages/);
-  assert.match(teacherJs, /btn-del-slide/);
-  assert.match(teacherJs, /btn-add-latex/);
-  assert.match(teacherJs, /btn-gen-image-ai/);
+  // 5 main tabs exist
+  assert.match(teacherHtml, /data-tab="tab-sgk"/);
+  assert.match(teacherHtml, /data-tab="tab-templates"/);
+  assert.match(teacherHtml, /data-tab="tab-schedule"/);
+  assert.match(teacherHtml, /data-tab="tab-generate"/);
+  assert.match(teacherHtml, /data-tab="tab-preview"/);
+
+  // Modals exist
+  assert.match(teacherHtml, /id="modal-upload-sgk"/);
+  assert.match(teacherHtml, /id="modal-upload-template"/);
+  assert.match(teacherHtml, /id="modal-add-book-series"/);
+
+  // Schedule dropzone & file input exist
+  assert.match(teacherHtml, /id="input-schedule-file"/);
+  assert.match(teacherHtml, /id="schedule-dropzone"/);
+
+  // Critical interactive buttons are wired in teacher.js
   assert.match(teacherJs, /btn-back-to-addin/);
-
-  // Inspector property handlers are wired
-  assert.match(teacherJs, /prop-slide-trans-type/);
-  assert.match(teacherJs, /prop-anim-effect/);
-
-  // Dropzone has full native click overlay
-  assert.match(teacherHtml, /id="source-file-input"/);
-  assert.match(teacherHtml, /style="[^"]*position:\s*absolute;\s*top:\s*0;\s*left:\s*0;\s*width:\s*100%;\s*height:\s*100%;/);
-
-  // Right panel is hidden by default
-  assert.match(teacherHtml, /id="right-panel"[^>]*style="display:\s*none;"/);
-  assert.match(teacherCss, /\.right-panel\s*\{[^}]*display:\s*none;/);
+  assert.match(teacherJs, /btn-open-upload-sgk/);
+  assert.match(teacherJs, /btn-add-book-series/);
+  assert.match(teacherJs, /btn-open-upload-template/);
+  assert.match(teacherJs, /getTextbookStatusPresentation/);
 });

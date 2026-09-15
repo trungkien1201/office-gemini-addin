@@ -3,6 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const { slugifyVietnamese, sanitizeUploadFilename } = require("./utils");
 
 function getStorageRoot() {
   const localAppData = process.env.LOCALAPPDATA;
@@ -65,37 +66,59 @@ class TeacherStorage {
   }
 
   getTemplatePath(filename) {
-    return path.join(this.paths.templates, filename);
+    const safeFile = sanitizeUploadFilename(filename, [".docx"]);
+    const target = path.resolve(this.paths.templates, safeFile);
+    if (!target.startsWith(path.resolve(this.paths.templates))) {
+      throw new Error("Phát hiện đường dẫn không an toàn (path traversal).");
+    }
+    return target;
   }
 
   getTextbookPath(seriesSlug, grade, subject, filename) {
-    const safeSeries = String(seriesSlug || "common").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const safeSeries = slugifyVietnamese(seriesSlug || "common");
     const safeGrade = `grade-${grade || 1}`;
-    const safeSubject = String(subject || "general").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const safeSubject = slugifyVietnamese(subject || "general");
+    const safeFile = sanitizeUploadFilename(filename, [".pdf"]);
     const dir = path.join(this.paths.textbooks, safeSeries, safeGrade, safeSubject);
     fs.mkdirSync(dir, { recursive: true });
-    return path.join(dir, filename);
+    const target = path.resolve(dir, safeFile);
+    if (!target.startsWith(path.resolve(this.paths.textbooks))) {
+      throw new Error("Phát hiện đường dẫn không an toàn (path traversal).");
+    }
+    return target;
   }
 
   getTextbookPageImagePath(textbookId, pageNumber) {
-    const dir = path.join(this.paths.pages, "textbooks", String(textbookId));
+    const safeId = String(textbookId).replace(/[^a-zA-Z0-9_-]/g, "");
+    const dir = path.join(this.paths.pages, "textbooks", safeId);
     fs.mkdirSync(dir, { recursive: true });
     return path.join(dir, `page_${pageNumber}.png`);
   }
 
   getSchedulePath(filename) {
-    return path.join(this.paths.schedules, filename);
+    const safeFile = sanitizeUploadFilename(filename, [".docx", ".pdf"]);
+    const target = path.resolve(this.paths.schedules, safeFile);
+    if (!target.startsWith(path.resolve(this.paths.schedules))) {
+      throw new Error("Phát hiện đường dẫn không an toàn (path traversal).");
+    }
+    return target;
   }
 
   getSubjectTemplatePath(subject, filename) {
-    const safeSub = String(subject || "general").replace(/[^a-zA-Z0-9_-]/g, "_");
+    const safeSub = slugifyVietnamese(subject || "general");
+    const safeFile = sanitizeUploadFilename(filename, [".docx"]);
     const dir = path.join(this.paths.templates, safeSub);
     fs.mkdirSync(dir, { recursive: true });
-    return path.join(dir, filename);
+    const target = path.resolve(dir, safeFile);
+    if (!target.startsWith(path.resolve(this.paths.templates))) {
+      throw new Error("Phát hiện đường dẫn không an toàn (path traversal).");
+    }
+    return target;
   }
 
   getGeneratedLessonPlanPath(filename) {
-    return path.join(this.paths.lessonPlans, filename);
+    const safeFile = sanitizeUploadFilename(filename, [".docx", ".json"]);
+    return path.join(this.paths.lessonPlans, safeFile);
   }
 }
 

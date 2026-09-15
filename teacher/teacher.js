@@ -15,6 +15,58 @@ const TeacherState = {
   isGenerating: false
 };
 
+// --- XSS Escaping Utilities ---
+function escapeHtml(str) {
+  if (str === null || str === undefined) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function escapeAttribute(str) {
+  if (str === null || str === undefined) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+// --- Status Presentation Mapping (uploaded !== indexed) ---
+function getTextbookStatusPresentation(status) {
+  switch (status) {
+    case "pending":
+      return { label: "⏳ Chờ xử lý", className: "badge-status badge-pending", isIndexed: false };
+    case "uploaded":
+      return { label: "📥 Đã tải, chưa index", className: "badge-status badge-uploaded", isIndexed: false };
+    case "indexing":
+      return { label: "🔄 Đang index", className: "badge-status badge-warning", isIndexed: false };
+    case "indexed":
+      return { label: "✅ Đã index", className: "badge-status badge-success", isIndexed: true };
+    case "error":
+      return { label: "❌ Lỗi", className: "badge-status badge-danger", isIndexed: false };
+    default:
+      return { label: "⚠ Không xác định", className: "badge-status badge-unknown", isIndexed: false };
+  }
+}
+
+// --- Toast Notifications ---
+function showToast(type, message) {
+  const container = document.getElementById("toast-container");
+  if (!container) return;
+  const toast = document.createElement("div");
+  toast.className = "toast toast-" + (type || "info");
+  toast.textContent = message;
+  container.appendChild(toast);
+  setTimeout(() => {
+    toast.style.opacity = "0";
+    toast.style.transition = "opacity 0.3s";
+    setTimeout(() => toast.remove(), 300);
+  }, 3500);
+}
+
 // --- API Helpers ---
 async function apiCall(endpoint, method = "GET", body = null) {
   const options = {
@@ -99,7 +151,7 @@ async function loadBookSeries() {
     const modalSeries = document.getElementById("modal-sgk-series");
     const globalSeries = document.getElementById("select-global-book-series");
 
-    const html = TeacherState.bookSeries.map(s => `<option value="${s.slug}">${s.name}</option>`).join("");
+    const html = TeacherState.bookSeries.map(s => `<option value="${escapeAttribute(s.slug)}">${escapeHtml(s.name)}</option>`).join("");
     if (filterSeries) filterSeries.innerHTML = html;
     if (modalSeries) modalSeries.innerHTML = html;
     if (globalSeries && globalSeries.options.length === 0) globalSeries.innerHTML = html;
@@ -123,26 +175,32 @@ async function loadTextbooks() {
     }
 
     tbody.innerHTML = TeacherState.textbooks.map(tb => {
-      const volText = tb.volume ? ("Tập " + tb.volume) : "-";
-      let statusBadge = '<span class="badge-status badge-success">✓ Đã index</span>';
-      if (tb.index_status === "pending") statusBadge = '<span class="badge-status badge-warning">⏳ Chưa index</span>';
-      if (tb.index_status === "error") statusBadge = '<span class="badge-status badge-danger">✗ Lỗi</span>';
+      const volText = tb.volume ? ("Tập " + escapeHtml(tb.volume)) : "-";
+      const statusInfo = getTextbookStatusPresentation(tb.index_status);
+      const statusBadge = `<span class="${escapeAttribute(statusInfo.className)}">${escapeHtml(statusInfo.label)}</span>`;
 
       return `
         <tr>
-          <td><strong>${tb.subject}</strong></td>
+          <td><strong>${escapeHtml(tb.subject)}</strong></td>
           <td>${volText}</td>
-          <td>${tb.title}</td>
-          <td>${tb.page_count || "-"} trang</td>
+          <td>${escapeHtml(tb.title)}</td>
+          <td>${tb.page_count ? escapeHtml(tb.page_count) + " trang" : "-"}</td>
           <td>${statusBadge}</td>
           <td style="text-align: right;">
-            <button class="btn btn-outline btn-sm" onclick="deleteTextbook('${tb.id}')" title="Xóa sách">🗑</button>
+            <button class="btn btn-outline btn-sm btn-del-textbook" data-id="${escapeAttribute(tb.id)}" title="Xóa sách">🗑</button>
           </td>
         </tr>
       `;
     }).join("");
+
+    // Gắn sự kiện xóa an toàn (không dùng inline onclick với raw ID)
+    tbody.querySelectorAll(".btn-del-textbook").forEach(btn => {
+      btn.addEventListener("click", () => {
+        deleteTextbook(btn.getAttribute("data-id"));
+      });
+    });
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="6" class="text-center text-danger">Lỗi nạp danh sách SGK: ${err.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="text-center text-danger">Lỗi nạp danh sách SGK: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -150,10 +208,14 @@ async function deleteTextbook(id) {
   if (!confirm("Bạn có chắc muốn xóa sách giáo khoa này khỏi thư viện?")) return;
   try {
     await apiCall("/api/teacher/textbooks/" + id, "DELETE");
+    showToast("success", "Đã xóa sách giáo khoa.");
     loadTextbooks();
     loadOverview();
+    if (TeacherState.activeSchedule) {
+      renderSchedulePreview(TeacherState.activeSchedule);
+    }
   } catch (err) {
-    alert("Không thể xóa: " + err.message);
+    showToast("error", "Không thể xóa: " + err.message);
   }
 }
 
@@ -175,18 +237,24 @@ async function loadSubjectTemplates() {
 
       return `
         <tr>
-          <td><strong>${tpl.subject}</strong></td>
-          <td>${tpl.name}</td>
+          <td><strong>${escapeHtml(tpl.subject)}</strong></td>
+          <td>${escapeHtml(tpl.name)}</td>
           <td>${structText}</td>
           <td>${defText}</td>
           <td style="text-align: right;">
-            <button class="btn btn-outline btn-sm" onclick="deleteSubjectTemplate('${tpl.id}')" title="Xóa mẫu">🗑</button>
+            <button class="btn btn-outline btn-sm btn-del-tpl" data-id="${escapeAttribute(tpl.id)}" title="Xóa mẫu">🗑</button>
           </td>
         </tr>
       `;
     }).join("");
+
+    tbody.querySelectorAll(".btn-del-tpl").forEach(btn => {
+      btn.addEventListener("click", () => {
+        deleteSubjectTemplate(btn.getAttribute("data-id"));
+      });
+    });
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="5" class="text-center text-danger">Lỗi tải mẫu giáo án: ${err.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" class="text-center text-danger">Lỗi tải mẫu giáo án: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -194,10 +262,14 @@ async function deleteSubjectTemplate(id) {
   if (!confirm("Bạn có chắc muốn xóa mẫu giáo án này?")) return;
   try {
     await apiCall("/api/teacher/subject-templates/" + id, "DELETE");
+    showToast("success", "Đã xóa mẫu giáo án.");
     loadSubjectTemplates();
     loadOverview();
+    if (TeacherState.activeSchedule) {
+      renderSchedulePreview(TeacherState.activeSchedule);
+    }
   } catch (err) {
-    alert("Không thể xóa mẫu: " + err.message);
+    showToast("error", "Không thể xóa mẫu: " + err.message);
   }
 }
 
@@ -231,6 +303,61 @@ function showScheduleInfo(sch) {
   if (meta) meta.textContent = "Từ " + (sch.start_date || "Đầu tuần") + " đến " + (sch.end_date || "Cuối tuần") + " • " + itemCount + " tiết học";
 }
 
+// --- Availability Resolver (Lấy từ Database Thật) ---
+function resolveTextbookAvailability(item) {
+  if (item.teacher_type === "specialist" || (item.lesson_title && item.lesson_title.toLowerCase().includes("gvbm"))) {
+    return { available: true, label: "GVBM", className: "badge-status badge-specialist" };
+  }
+
+  const profile = TeacherState.profile || {};
+  const currentGrade = Number(profile.defaultGrade || 3);
+  const targetSeriesId = (profile.subjectOverrides && profile.subjectOverrides[item.subject]) || profile.defaultBookSeriesId || "ket-noi-tri-thuc";
+
+  // Tìm trong danh sách SGK đã tải
+  const match = (TeacherState.textbooks || []).find(tb => {
+    const gradeMatch = Number(tb.grade) === currentGrade;
+    const seriesMatch = tb.book_series_id === targetSeriesId;
+    const subMatch = tb.subject && item.subject && (
+      tb.subject.toLowerCase() === item.subject.toLowerCase() ||
+      item.subject.toLowerCase().includes(tb.subject.toLowerCase()) ||
+      tb.subject.toLowerCase().includes(item.subject.toLowerCase())
+    );
+    return gradeMatch && seriesMatch && subMatch;
+  });
+
+  if (!match) {
+    return { available: false, label: "⚠ Thiếu SGK", className: "badge-status badge-danger" };
+  }
+  if (match.index_status === "indexed") {
+    return { available: true, label: "✅ Có SGK", className: "badge-status badge-success" };
+  }
+  return { available: false, label: "📥 SGK chưa index", className: "badge-status badge-warning" };
+}
+
+function resolveTemplateAvailability(item) {
+  if (item.teacher_type === "specialist" || (item.lesson_title && item.lesson_title.toLowerCase().includes("gvbm"))) {
+    return { available: true, label: "GVBM", className: "badge-status badge-specialist" };
+  }
+
+  const templates = TeacherState.templates || [];
+  const exact = templates.find(t => t.subject && item.subject && (
+    t.subject.toLowerCase() === item.subject.toLowerCase() ||
+    item.subject.toLowerCase().includes(t.subject.toLowerCase()) ||
+    t.subject.toLowerCase().includes(item.subject.toLowerCase())
+  ));
+
+  if (exact) {
+    return { available: true, label: "✅ Có mẫu", className: "badge-status badge-success" };
+  }
+
+  const general = templates.find(t => (t.subject && (t.subject.toLowerCase().includes("chung") || t.subject === "general")));
+  if (general) {
+    return { available: true, label: "⚠ Mẫu chung", className: "badge-status badge-warning" };
+  }
+
+  return { available: false, label: "❌ Chưa có mẫu", className: "badge-status badge-danger" };
+}
+
 function renderSchedulePreview(sch) {
   const tbody = document.getElementById("tbody-schedule-items");
   if (!tbody) return;
@@ -241,37 +368,61 @@ function renderSchedulePreview(sch) {
     return;
   }
 
-  tbody.innerHTML = items.map((it, idx) => {
+  tbody.innerHTML = items.map(it => {
     const isSpecialist = it.teacher_type === "specialist" || (it.lesson_title && it.lesson_title.toLowerCase().includes("gvbm"));
-    const isChecked = it.should_generate && !isSpecialist;
+    const isChecked = Boolean(it.should_generate && !isSpecialist);
     const checkAttr = isChecked ? "checked" : "";
     const rowClass = isSpecialist ? 'style="opacity: 0.6; background: rgba(0,0,0,0.2);"' : "";
 
-    const sgkBadge = isSpecialist ? '<span class="badge-status badge-specialist">GVBM</span>' : '<span class="badge-status badge-success">✓ SGK KNTT</span>';
-    const tplBadge = isSpecialist ? '<span class="badge-status badge-specialist">-</span>' : '<span class="badge-status badge-success">✓ Có mẫu</span>';
-    const statusText = it.status === "completed" ? '<span class="badge-status badge-success">✓ Đã soạn</span>' : (it.status === "running" ? '<span class="badge-status badge-warning">🔄 Đang soạn</span>' : '<span class="text-muted">Chờ</span>');
+    const tbRes = resolveTextbookAvailability(it);
+    const tplRes = resolveTemplateAvailability(it);
+
+    const sgkBadge = `<span class="${escapeAttribute(tbRes.className)}">${escapeHtml(tbRes.label)}</span>`;
+    const tplBadge = `<span class="${escapeAttribute(tplRes.className)}">${escapeHtml(tplRes.label)}</span>`;
+    const statusText = it.status === "completed" 
+      ? '<span class="badge-status badge-success">✓ Đã soạn</span>' 
+      : (it.status === "running" ? '<span class="badge-status badge-warning">🔄 Đang soạn</span>' : '<span class="text-muted">Chờ</span>');
 
     return `
-      <tr ${rowClass} id="row-item-${it.id}">
+      <tr ${rowClass} id="row-item-${escapeAttribute(it.id)}">
         <td style="text-align: center;">
-          <input type="checkbox" class="cb-item-generate" data-id="${it.id}" ${checkAttr} onchange="toggleItemGenerate('${it.id}', this.checked)" />
+          <input type="checkbox" class="cb-item-generate" data-id="${escapeAttribute(it.id)}" ${checkAttr} />
         </td>
-        <td>${it.day_of_week || "-"}</td>
-        <td>${it.period_number || "-"}</td>
-        <td><strong>${it.subject}</strong></td>
+        <td>${escapeHtml(it.day_of_week || "-")}</td>
+        <td>${escapeHtml(it.period_number || "-")}</td>
+        <td><strong>${escapeHtml(it.subject)}</strong></td>
         <td>
-          <input type="text" class="form-control form-control-sm" value="${it.lesson_title || ""}" onchange="updateItemField('${it.id}', 'lesson_title', this.value)" style="width: 100%; min-width: 140px;" />
+          <input type="text" class="form-control form-control-sm input-item-title" data-id="${escapeAttribute(it.id)}" value="${escapeAttribute(it.lesson_title || "")}" style="width: 100%; min-width: 140px;" />
         </td>
         <td style="width: 70px;">
-          <input type="text" class="form-control form-control-sm" value="${it.lesson_part || ""}" onchange="updateItemField('${it.id}', 'lesson_part', this.value)" style="width: 60px; text-align: center;" />
+          <input type="text" class="form-control form-control-sm input-item-part" data-id="${escapeAttribute(it.id)}" value="${escapeAttribute(it.lesson_part || "")}" style="width: 60px; text-align: center;" />
         </td>
         <td>${sgkBadge}</td>
         <td>${tplBadge}</td>
-        <td><small class="text-muted">${it.adjustment || ""}</small></td>
+        <td><small class="text-muted">${escapeHtml(it.adjustment || "")}</small></td>
         <td style="text-align: center;">${statusText}</td>
       </tr>
     `;
   }).join("");
+
+  // Attach event listeners an toàn (chống inline code injection)
+  tbody.querySelectorAll(".cb-item-generate").forEach(cb => {
+    cb.addEventListener("change", () => {
+      toggleItemGenerate(cb.getAttribute("data-id"), cb.checked);
+    });
+  });
+
+  tbody.querySelectorAll(".input-item-title").forEach(inp => {
+    inp.addEventListener("change", () => {
+      updateItemField(inp.getAttribute("data-id"), "lesson_title", inp.value);
+    });
+  });
+
+  tbody.querySelectorAll(".input-item-part").forEach(inp => {
+    inp.addEventListener("change", () => {
+      updateItemField(inp.getAttribute("data-id"), "lesson_part", inp.value);
+    });
+  });
 
   updateSelectedCount();
 }
@@ -289,7 +440,9 @@ async function toggleItemGenerate(itemId, isChecked) {
       await apiCall("/api/teacher/schedules/" + TeacherState.activeScheduleId + "/items/" + itemId, "PATCH", {
         should_generate: isChecked ? 1 : 0
       });
-    } catch (_) {}
+    } catch (err) {
+      showToast("error", "Lỗi lưu trạng thái chọn: " + err.message);
+    }
   }
 }
 
@@ -299,15 +452,17 @@ async function updateItemField(itemId, field, value) {
       const payload = {};
       payload[field] = value;
       await apiCall("/api/teacher/schedules/" + TeacherState.activeScheduleId + "/items/" + itemId, "PATCH", payload);
-    } catch (_) {}
+      showToast("success", "Đã lưu thay đổi.");
+    } catch (err) {
+      showToast("error", "Lỗi lưu chỉnh sửa: " + err.message);
+    }
   }
 }
 
-// --- Quick Sample Loaders ---
+// --- Quick Demo Loader ---
 async function handleQuickLoadThuTrangSample() {
-  setStatusBadge("saving", "Đang nạp file mẫu...");
+  setStatusBadge("saving", "Đang nạp file demo...");
   try {
-    // 1. Tạo lịch tuần 1 mẫu từ fixture
     const sch = await apiCall("/api/teacher/schedules", "POST", {
       weekNumber: 1,
       startDate: "07/09/2026",
@@ -354,12 +509,13 @@ async function handleQuickLoadThuTrangSample() {
       TeacherState.activeSchedule = sch.schedule;
       showScheduleInfo(sch.schedule);
       renderSchedulePreview(sch.schedule);
-      setStatusBadge("saved", "✓ Đã nạp Tuần 1");
+      setStatusBadge("saved", "✓ Đã nạp demo");
+      showToast("success", "Đã nạp thành công 32 tiết dạy demo Tuần 1.");
       switchTab("tab-generate");
       loadOverview();
     }
   } catch (err) {
-    alert("Lỗi nạp file mẫu: " + err.message);
+    showToast("error", "Lỗi nạp file demo: " + err.message);
     setStatusBadge("error", "Lỗi nạp");
   }
 }
@@ -384,18 +540,30 @@ document.addEventListener("DOMContentLoaded", function () {
   const gSeries = document.getElementById("select-global-book-series");
   if (gGrade) {
     gGrade.addEventListener("change", async (e) => {
-      TeacherState.profile.defaultGrade = Number(e.target.value);
-      await apiCall("/api/teacher/profile", "POST", TeacherState.profile);
-      loadTextbooks();
-      loadOverview();
+      try {
+        TeacherState.profile.defaultGrade = Number(e.target.value);
+        await apiCall("/api/teacher/profile", "POST", TeacherState.profile);
+        showToast("success", "Đã cập nhật khối lớp mặc định: Lớp " + e.target.value);
+        loadTextbooks();
+        loadOverview();
+        if (TeacherState.activeSchedule) renderSchedulePreview(TeacherState.activeSchedule);
+      } catch (err) {
+        showToast("error", err.message);
+      }
     });
   }
   if (gSeries) {
     gSeries.addEventListener("change", async (e) => {
-      TeacherState.profile.defaultBookSeriesId = e.target.value;
-      await apiCall("/api/teacher/profile", "POST", TeacherState.profile);
-      loadTextbooks();
-      loadOverview();
+      try {
+        TeacherState.profile.defaultBookSeriesId = e.target.value;
+        await apiCall("/api/teacher/profile", "POST", TeacherState.profile);
+        showToast("success", "Đã cập nhật bộ sách mặc định.");
+        loadTextbooks();
+        loadOverview();
+        if (TeacherState.activeSchedule) renderSchedulePreview(TeacherState.activeSchedule);
+      } catch (err) {
+        showToast("error", err.message);
+      }
     });
   }
 
@@ -408,10 +576,24 @@ document.addEventListener("DOMContentLoaded", function () {
   // Button open modals
   const btnOpenSgk = document.getElementById("btn-open-upload-sgk");
   const btnOpenTpl = document.getElementById("btn-open-upload-template");
+  const btnOpenAddSeries = document.getElementById("btn-add-book-series");
   const btnApiSettings = document.getElementById("btn-api-settings");
+  const btnBackToAddin = document.getElementById("btn-back-to-addin");
+
   if (btnOpenSgk) btnOpenSgk.addEventListener("click", () => openModal("modal-upload-sgk"));
   if (btnOpenTpl) btnOpenTpl.addEventListener("click", () => openModal("modal-upload-template"));
+  if (btnOpenAddSeries) btnOpenAddSeries.addEventListener("click", () => openModal("modal-add-book-series"));
   if (btnApiSettings) btnApiSettings.addEventListener("click", () => openModal("modal-api-settings"));
+  if (btnBackToAddin) {
+    btnBackToAddin.addEventListener("click", () => {
+      try {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ type: "close-teacher-tab" }, "*");
+        }
+      } catch (_) {}
+      showToast("info", "Để quay lại các công cụ Excel/Word, hãy chọn tab 'Tác Vụ' trên thanh menu trên cùng.");
+    });
+  }
 
   // Quick sample schedule
   const btnSampleSch = document.getElementById("btn-load-sample-schedule");
@@ -440,18 +622,111 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   }
 
+  // Dropzone Schedule (Wiring Thật, Không Giả Parse)
+  const dropzone = document.getElementById("schedule-dropzone");
+  const inputScheduleFile = document.getElementById("input-schedule-file");
+
+  if (dropzone && inputScheduleFile) {
+    dropzone.addEventListener("click", () => inputScheduleFile.click());
+
+    dropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dropzone.classList.add("dragover");
+    });
+
+    dropzone.addEventListener("dragleave", () => {
+      dropzone.classList.remove("dragover");
+    });
+
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+        handleScheduleFileSelected(e.dataTransfer.files[0]);
+      }
+    });
+
+    inputScheduleFile.addEventListener("change", () => {
+      if (inputScheduleFile.files && inputScheduleFile.files.length > 0) {
+        handleScheduleFileSelected(inputScheduleFile.files[0]);
+      }
+    });
+  }
+
+  function handleScheduleFileSelected(file) {
+    const safeName = file.name;
+    const isDocx = safeName.toLowerCase().endsWith(".docx");
+    const isPdf = safeName.toLowerCase().endsWith(".pdf");
+    if (!isDocx && !isPdf) {
+      showToast("error", "Chỉ chấp nhận tệp định dạng .docx hoặc .pdf.");
+      return;
+    }
+
+    // Thông báo trung thực: Không giả parse AI
+    const banner = document.getElementById("schedule-info-box");
+    const title = document.getElementById("schedule-title-text");
+    const meta = document.getElementById("schedule-meta-text");
+    if (banner && title && meta) {
+      banner.style.display = "block";
+      title.textContent = "📁 Tệp đã chọn: " + safeName;
+      meta.textContent = "Chức năng AI tự động đọc kế hoạch sẽ được kích hoạt ở Phase Schedule Parser. Bạn có thể bấm nút [🧪 Nạp dữ liệu demo Tuần 1] để thử nghiệm ngay.";
+    }
+    showToast("info", "Đã nhận tệp: " + safeName + ". Bộ đọc AI sẽ sẵn sàng ở Phase Schedule Parser.");
+  }
+
+  // Submit Add Book Series
+  const btnSubSeries = document.getElementById("btn-submit-add-series");
+  if (btnSubSeries) {
+    btnSubSeries.addEventListener("click", async () => {
+      const name = document.getElementById("modal-series-name").value.trim();
+      let slug = document.getElementById("modal-series-slug").value.trim();
+      const publisher = document.getElementById("modal-series-publisher").value.trim();
+
+      if (!name) return showToast("error", "Vui lòng nhập tên bộ sách.");
+      if (!slug) {
+        slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+      }
+
+      try {
+        await apiCall("/api/teacher/book-series", "POST", { name, slug, publisher });
+        showToast("success", "Đã thêm bộ sách: " + name);
+        closeModal("modal-add-book-series");
+        document.getElementById("modal-series-name").value = "";
+        document.getElementById("modal-series-slug").value = "";
+        document.getElementById("modal-series-publisher").value = "";
+        loadBookSeries();
+      } catch (err) {
+        showToast("error", "Lỗi thêm bộ sách: " + err.message);
+      }
+    });
+  }
+
   // Submit Upload SGK
   const btnSubSgk = document.getElementById("btn-submit-upload-sgk");
   if (btnSubSgk) {
     btnSubSgk.addEventListener("click", async () => {
       const fileInput = document.getElementById("modal-sgk-file");
       const file = fileInput && fileInput.files && fileInput.files[0];
-      const subject = document.getElementById("modal-sgk-subject").value;
+      const subject = document.getElementById("modal-sgk-subject").value.trim();
       const series = document.getElementById("modal-sgk-series").value;
       const grade = document.getElementById("modal-sgk-grade").value;
       const vol = document.getElementById("modal-sgk-volume").value;
-      const title = document.getElementById("modal-sgk-title").value;
-      if (!subject) return alert("Vui lòng nhập môn học.");
+      const title = document.getElementById("modal-sgk-title").value.trim();
+      const yearInput = document.getElementById("modal-sgk-year");
+      const yearVal = yearInput ? yearInput.value.trim() : "";
+
+      if (!subject) return showToast("error", "Vui lòng nhập môn học.");
+      if (!file) return showToast("error", "Vui lòng chọn tệp PDF sách giáo khoa.");
+
+      let editionYear = null;
+      if (yearVal) {
+        const y = Number(yearVal);
+        const currentYear = new Date().getFullYear();
+        if (isNaN(y) || y < 1900 || y > currentYear + 2) {
+          return showToast("error", "Năm xuất bản phải từ 1900 đến " + (currentYear + 2));
+        }
+        editionYear = y;
+      }
 
       let base64 = "";
       let filename = "";
@@ -467,14 +742,19 @@ document.addEventListener("DOMContentLoaded", function () {
           subject,
           volume: vol ? Number(vol) : null,
           title: title || (subject + " Lớp " + grade),
+          editionYear: editionYear,
           base64,
           filename
         });
+        showToast("success", "Tải lên SGK thành công (Trạng thái: Đã tải, chưa index).");
         closeModal("modal-upload-sgk");
         loadTextbooks();
         loadOverview();
+        if (TeacherState.activeSchedule) {
+          renderSchedulePreview(TeacherState.activeSchedule);
+        }
       } catch (err) {
-        alert("Lỗi tải lên SGK: " + err.message);
+        showToast("error", "Lỗi tải lên SGK: " + err.message);
       }
     });
   }
@@ -485,9 +765,10 @@ document.addEventListener("DOMContentLoaded", function () {
     btnSubTpl.addEventListener("click", async () => {
       const fileInput = document.getElementById("modal-tpl-file");
       const file = fileInput && fileInput.files && fileInput.files[0];
-      const subject = document.getElementById("modal-tpl-subject").value;
-      const name = document.getElementById("modal-tpl-name").value;
-      if (!subject) return alert("Vui lòng nhập môn học.");
+      const subject = document.getElementById("modal-tpl-subject").value.trim();
+      const name = document.getElementById("modal-tpl-name").value.trim();
+      if (!subject) return showToast("error", "Vui lòng nhập môn học.");
+      if (!file) return showToast("error", "Vui lòng chọn tệp Word .docx.");
 
       let base64 = "";
       let filename = "";
@@ -503,11 +784,15 @@ document.addEventListener("DOMContentLoaded", function () {
           base64,
           filename
         });
+        showToast("success", "Tải lên mẫu giáo án Word thành công.");
         closeModal("modal-upload-template");
         loadSubjectTemplates();
         loadOverview();
+        if (TeacherState.activeSchedule) {
+          renderSchedulePreview(TeacherState.activeSchedule);
+        }
       } catch (err) {
-        alert("Lỗi tải lên mẫu: " + err.message);
+        showToast("error", "Lỗi tải lên mẫu: " + err.message);
       }
     });
   }

@@ -9,6 +9,8 @@ const { processSourceFile } = require("./pdfProcessor");
 const { getTeacherAiService, setSessionKeys, getSessionKeys } = require("./aiService");
 const { exportLessonPlanDocx } = require("./docxExporter");
 const { exportSlideDeckPptx } = require("./pptxExporter");
+const crypto = require("crypto");
+const { sanitizeUploadFilename, validateFileSignature, slugifyVietnamese } = require("./utils");
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
@@ -342,8 +344,16 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
       return sendJson(res, 200, { series: db.listBookSeries() });
     }
     if (req.method === "POST") {
-      const created = db.createBookSeries(req.body || {});
-      return sendJson(res, 201, { series: created });
+      try {
+        const body = req.body || {};
+        if (!body.name || !body.name.trim()) {
+          return sendJson(res, 400, { error: "Tên bộ sách không được để trống." });
+        }
+        const created = db.createBookSeries(body);
+        return sendJson(res, 201, { series: created });
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
     }
   }
 
@@ -353,8 +363,26 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
       return sendJson(res, 200, { profile: db.getTeachingProfile() });
     }
     if (req.method === "POST") {
-      const updated = db.updateTeachingProfile(req.body || {});
-      return sendJson(res, 200, { profile: updated });
+      try {
+        const body = req.body || {};
+        if (body.defaultGrade !== undefined || body.default_grade !== undefined) {
+          const g = Number(body.defaultGrade !== undefined ? body.defaultGrade : body.default_grade);
+          if (isNaN(g) || g < 1 || g > 12) {
+            return sendJson(res, 400, { error: "Khối lớp mặc định phải từ 1 đến 12." });
+          }
+        }
+        const seriesId = body.defaultBookSeriesId || body.default_book_series_id;
+        if (seriesId) {
+          const s = db.getBookSeries(seriesId);
+          if (!s) {
+            return sendJson(res, 400, { error: `Bộ sách mặc định '${seriesId}' không tồn tại trong hệ thống.` });
+          }
+        }
+        const updated = db.updateTeachingProfile(body);
+        return sendJson(res, 200, { profile: updated });
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
     }
   }
 
@@ -372,27 +400,60 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
         return sendJson(res, 200, { textbooks: db.listTextbooks(filter) });
       }
       if (req.method === "POST") {
-        const body = req.body || {};
-        let pdfPath = body.pdfPath || "";
-        if (body.base64 && body.filename) {
-          const buffer = Buffer.from(body.base64.replace(/^data:.*?;base64,/, ""), "base64");
-          const safeFilename = `${Date.now()}_${path.basename(body.filename).replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-          pdfPath = storage.getTextbookPath(body.bookSeriesId || "common", body.grade || 1, body.subject || "general", safeFilename);
-          fs.writeFileSync(pdfPath, buffer);
+        try {
+          const body = req.body || {};
+          const subject = body.subject ? String(body.subject).trim() : "";
+          if (!subject) {
+            return sendJson(res, 400, { error: "Môn học không được để trống." });
+          }
+          const grade = Number(body.grade);
+          if (isNaN(grade) || grade < 1 || grade > 12) {
+            return sendJson(res, 400, { error: "Khối lớp phải là số từ 1 đến 12." });
+          }
+          const seriesId = body.bookSeriesId || "ket-noi-tri-thuc";
+          const s = db.getBookSeries(seriesId);
+          if (!s) {
+            return sendJson(res, 400, { error: `Bộ sách '${seriesId}' không tồn tại trong hệ thống.` });
+          }
+          let volume = null;
+          if (body.volume !== undefined && body.volume !== null && body.volume !== "") {
+            const v = Number(body.volume);
+            if (isNaN(v) || v <= 0) {
+              return sendJson(res, 400, { error: "Tập phải là số nguyên dương (> 0)." });
+            }
+            volume = v;
+          }
+          let pdfPath = body.pdfPath || "";
+          let fileHash = "";
+          if (body.base64 && body.filename) {
+            const safeName = sanitizeUploadFilename(body.filename, [".pdf"]);
+            const cleanBase64 = body.base64.replace(/^data:.*?;base64,/, "");
+            const buffer = Buffer.from(cleanBase64, "base64");
+            if (!validateFileSignature(buffer, "pdf")) {
+              return sendJson(res, 400, { error: "Tệp tải lên không phải là tệp PDF hợp lệ (thiếu chữ ký %PDF)." });
+            }
+            const safeFilename = `${Date.now()}_${safeName}`;
+            pdfPath = storage.getTextbookPath(seriesId, grade, subject, safeFilename);
+            fs.writeFileSync(pdfPath, buffer);
+            fileHash = crypto.createHash("sha256").update(buffer).digest("hex");
+          }
+          const created = db.createTextbook({
+            bookSeriesId: seriesId,
+            grade,
+            subject,
+            volume,
+            title: body.title || `${subject} Lớp ${grade}${volume ? ` - Tập ${volume}` : ""}`,
+            editionYear: body.editionYear !== undefined ? body.editionYear : (body.edition_year !== undefined ? body.edition_year : null),
+            publisher: body.publisher || (s && s.publisher) || "",
+            pdfPath: pdfPath,
+            fileHash: fileHash,
+            pageCount: Number(body.pageCount) || 0,
+            indexStatus: body.indexStatus || (pdfPath ? "uploaded" : "pending")
+          });
+          return sendJson(res, 201, { textbook: created });
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message });
         }
-        const created = db.createTextbook({
-          bookSeriesId: body.bookSeriesId || "ket-noi-tri-thuc",
-          grade: Number(body.grade) || 1,
-          subject: body.subject || "Toán",
-          volume: body.volume !== undefined && body.volume !== null && body.volume !== "" ? Number(body.volume) : null,
-          title: body.title || `${body.subject} Lớp ${body.grade}`,
-          editionYear: body.editionYear ? Number(body.editionYear) : 2023,
-          publisher: body.publisher || "",
-          pdfPath: pdfPath,
-          pageCount: Number(body.pageCount) || 0,
-          indexStatus: body.indexStatus || (pdfPath ? "uploaded" : "pending")
-        });
-        return sendJson(res, 201, { textbook: created });
       }
     } else {
       if (req.method === "GET") {
@@ -416,23 +477,36 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
         return sendJson(res, 200, { templates: db.listSubjectTemplates() });
       }
       if (req.method === "POST") {
-        const body = req.body || {};
-        let docxPath = body.docxPath || "";
-        if (body.base64 && body.filename) {
-          const buffer = Buffer.from(body.base64.replace(/^data:.*?;base64,/, ""), "base64");
-          const safeFilename = `${Date.now()}_${path.basename(body.filename).replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-          docxPath = storage.getSubjectTemplatePath(body.subject || "general", safeFilename);
-          fs.writeFileSync(docxPath, buffer);
+        try {
+          const body = req.body || {};
+          const subject = body.subject ? String(body.subject).trim() : "";
+          if (!subject) {
+            return sendJson(res, 400, { error: "Môn học cho mẫu giáo án không được để trống." });
+          }
+          let docxPath = body.docxPath || "";
+          if (body.base64 && body.filename) {
+            const safeName = sanitizeUploadFilename(body.filename, [".docx"]);
+            const cleanBase64 = body.base64.replace(/^data:.*?;base64,/, "");
+            const buffer = Buffer.from(cleanBase64, "base64");
+            if (!validateFileSignature(buffer, "docx")) {
+              return sendJson(res, 400, { error: "Tệp tải lên không phải là tệp Word .docx hợp lệ." });
+            }
+            const safeFilename = `${Date.now()}_${safeName}`;
+            docxPath = storage.getSubjectTemplatePath(subject, safeFilename);
+            fs.writeFileSync(docxPath, buffer);
+          }
+          const created = db.saveSubjectTemplate({
+            subject,
+            gradeScope: body.gradeScope || body.grade_scope || "Tiểu học",
+            name: body.name || `Mẫu giáo án ${subject}`,
+            docxPath: docxPath,
+            isDefault: body.isDefault !== undefined ? (body.isDefault ? 1 : 0) : 1,
+            analyzed: body.analyzed || {}
+          });
+          return sendJson(res, 201, { template: created });
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message });
         }
-        const created = db.saveSubjectTemplate({
-          subject: body.subject || "Toán",
-          gradeScope: body.gradeScope || "Tiểu học",
-          name: body.name || `Mẫu giáo án ${body.subject}`,
-          docxPath: docxPath,
-          isDefault: body.isDefault !== undefined ? (body.isDefault ? 1 : 0) : 1,
-          analyzed: body.analyzed || {}
-        });
-        return sendJson(res, 201, { template: created });
       }
     } else {
       if (req.method === "GET") {
@@ -454,28 +528,50 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
         return sendJson(res, 200, { schedules: db.listSchedules() });
       }
       if (req.method === "POST") {
-        const body = req.body || {};
-        let rawFilename = body.filename || "";
-        if (body.base64 && body.filename) {
-          const buffer = Buffer.from(body.base64.replace(/^data:.*?;base64,/, ""), "base64");
-          const safeFilename = `${Date.now()}_${path.basename(body.filename).replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-          const targetPath = storage.getSchedulePath(safeFilename);
-          fs.writeFileSync(targetPath, buffer);
-          rawFilename = body.filename;
-        }
-        const schedule = db.createSchedule({
-          weekNumber: Number(body.weekNumber) || 1,
-          startDate: body.startDate || "",
-          endDate: body.endDate || "",
-          rawFilename: rawFilename
-        });
-
-        if (Array.isArray(body.items)) {
-          for (const it of body.items) {
-            db.addScheduleItem(schedule.id, it);
+        try {
+          const body = req.body || {};
+          const weekNumber = Number(body.weekNumber !== undefined ? body.weekNumber : (body.week_number !== undefined ? body.week_number : 1));
+          if (isNaN(weekNumber) || weekNumber <= 0) {
+            return sendJson(res, 400, { error: "Số thứ tự tuần phải là số nguyên dương (> 0)." });
           }
+          let rawFilename = body.filename || "";
+          let rawPath = "";
+          let fileHash = "";
+          let parseStatus = "pending";
+          if (body.base64 && body.filename) {
+            const safeName = sanitizeUploadFilename(body.filename, [".docx", ".pdf"]);
+            const cleanBase64 = body.base64.replace(/^data:.*?;base64,/, "");
+            const buffer = Buffer.from(cleanBase64, "base64");
+            const ext = safeName.endsWith(".pdf") ? "pdf" : "docx";
+            if (!validateFileSignature(buffer, ext)) {
+              return sendJson(res, 400, { error: `Tệp tải lên không phải là định dạng ${ext.toUpperCase()} hợp lệ.` });
+            }
+            const safeFilename = `${Date.now()}_${safeName}`;
+            rawPath = storage.getSchedulePath(safeFilename);
+            fs.writeFileSync(rawPath, buffer);
+            fileHash = crypto.createHash("sha256").update(buffer).digest("hex");
+            rawFilename = body.filename;
+            parseStatus = "ready";
+          }
+          const schedule = db.createSchedule({
+            weekNumber,
+            startDate: body.startDate || body.start_date || "",
+            endDate: body.endDate || body.end_date || "",
+            rawFilename,
+            rawPath,
+            fileHash,
+            parseStatus
+          });
+
+          if (Array.isArray(body.items)) {
+            for (const it of body.items) {
+              db.addScheduleItem(schedule.id, it);
+            }
+          }
+          return sendJson(res, 201, { schedule: db.getSchedule(schedule.id) });
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message });
         }
-        return sendJson(res, 201, { schedule: db.getSchedule(schedule.id) });
       }
     } else {
       if (!subResource) {
@@ -491,13 +587,21 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
       } else if (subResource === "items") {
         if (!subId) {
           if (req.method === "POST") {
-            const itemId = db.addScheduleItem(id, req.body || {});
-            return sendJson(res, 201, { itemId });
+            try {
+              const itemId = db.addScheduleItem(id, req.body || {});
+              return sendJson(res, 201, { itemId });
+            } catch (err) {
+              return sendJson(res, 400, { error: err.message });
+            }
           }
         } else {
           if (req.method === "PATCH" || req.method === "PUT") {
-            const updated = db.updateScheduleItem(subId, req.body || {});
-            return sendJson(res, 200, { item: updated });
+            try {
+              const updated = db.updateScheduleItem(subId, req.body || {});
+              return sendJson(res, 200, { item: updated });
+            } catch (err) {
+              return sendJson(res, 400, { error: err.message });
+            }
           }
         }
       }

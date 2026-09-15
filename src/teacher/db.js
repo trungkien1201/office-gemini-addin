@@ -3,16 +3,43 @@
 const { DatabaseSync } = require("node:sqlite");
 const { getTeacherStorage } = require("./storage");
 const crypto = require("crypto");
+const { normalizePeriodLabel, normalizeLessonTitle, templateAppliesToGrade } = require("./utils");
+
+const DB_SCHEMA_VERSION = 2;
 
 class TeacherDatabase {
   constructor(dbPath) {
     const storage = getTeacherStorage();
     this.dbPath = dbPath || storage.paths.dbFile;
     this.db = new DatabaseSync(this.dbPath);
-    this.initSchema();
+    // Bật foreign keys cho mọi kết nối
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.runMigrations();
   }
 
-  initSchema() {
+  runMigrations() {
+    let currentVersion = 0;
+    try {
+      const verRow = this.db.prepare("PRAGMA user_version").get();
+      currentVersion = verRow ? (verRow.user_version || 0) : 0;
+    } catch (_) {
+      currentVersion = 0;
+    }
+
+    if (currentVersion < 1) {
+      this.migration_0_to_1();
+      this.db.exec("PRAGMA user_version = 1;");
+      currentVersion = 1;
+    }
+
+    if (currentVersion < 2) {
+      this.migration_1_to_2();
+      this.db.exec("PRAGMA user_version = 2;");
+      currentVersion = 2;
+    }
+  }
+
+  migration_0_to_1() {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS projects (
         id TEXT PRIMARY KEY,
@@ -143,7 +170,7 @@ class TeacherDatabase {
         page_count INTEGER DEFAULT 0,
         index_status TEXT DEFAULT 'pending',
         uploaded_at TEXT,
-        FOREIGN KEY(book_series_id) REFERENCES book_series(id)
+        FOREIGN KEY(book_series_id) REFERENCES book_series(id) ON DELETE CASCADE
       );
 
       -- Bảng Trang Sách giáo khoa
@@ -157,7 +184,7 @@ class TeacherDatabase {
         searchable_text TEXT,
         metadata_json TEXT,
         indexed_at TEXT,
-        FOREIGN KEY(textbook_id) REFERENCES textbooks(id)
+        FOREIGN KEY(textbook_id) REFERENCES textbooks(id) ON DELETE CASCADE
       );
 
       CREATE VIRTUAL TABLE IF NOT EXISTS fts_textbook_pages USING fts5(
@@ -178,7 +205,7 @@ class TeacherDatabase {
         start_page INTEGER NOT NULL,
         end_page INTEGER NOT NULL,
         keywords TEXT,
-        FOREIGN KEY(textbook_id) REFERENCES textbooks(id)
+        FOREIGN KEY(textbook_id) REFERENCES textbooks(id) ON DELETE CASCADE
       );
 
       -- Bảng Hồ sơ giảng dạy mặc định
@@ -243,7 +270,7 @@ class TeacherDatabase {
         match_confidence REAL DEFAULT 0,
         status TEXT DEFAULT 'pending',
         created_at TEXT,
-        FOREIGN KEY(schedule_id) REFERENCES teaching_schedules(id)
+        FOREIGN KEY(schedule_id) REFERENCES teaching_schedules(id) ON DELETE CASCADE
       );
 
       -- Bảng Giáo án AI đã sinh
@@ -260,7 +287,8 @@ class TeacherDatabase {
         qa_warnings_json TEXT,
         docx_artifact_path TEXT,
         created_at TEXT,
-        updated_at TEXT
+        updated_at TEXT,
+        FOREIGN KEY(schedule_item_id) REFERENCES teaching_schedule_items(id) ON DELETE CASCADE
       );
     `);
 
@@ -297,6 +325,47 @@ class TeacherDatabase {
       SET status = 'interrupted', message = 'Tác vụ bị gián đoạn do khởi động lại máy chủ.'
       WHERE status IN ('pending', 'running');
     `);
+  }
+
+  migration_1_to_2() {
+    // Thêm các cột metadata nguồn cho teaching_schedules
+    const scheduleCols = this.getTableColumns("teaching_schedules");
+    if (!scheduleCols.includes("raw_path")) {
+      this.db.exec("ALTER TABLE teaching_schedules ADD COLUMN raw_path TEXT;");
+    }
+    if (!scheduleCols.includes("file_hash")) {
+      this.db.exec("ALTER TABLE teaching_schedules ADD COLUMN file_hash TEXT;");
+    }
+    if (!scheduleCols.includes("parse_status")) {
+      this.db.exec("ALTER TABLE teaching_schedules ADD COLUMN parse_status TEXT DEFAULT 'pending';");
+    }
+    if (!scheduleCols.includes("parse_error")) {
+      this.db.exec("ALTER TABLE teaching_schedules ADD COLUMN parse_error TEXT;");
+    }
+    if (!scheduleCols.includes("parser_version")) {
+      this.db.exec("ALTER TABLE teaching_schedules ADD COLUMN parser_version TEXT;");
+    }
+
+    // Thêm các cột phân biệt parse confidence và match confidence cho teaching_schedule_items
+    const itemCols = this.getTableColumns("teaching_schedule_items");
+    if (!itemCols.includes("parse_confidence")) {
+      this.db.exec("ALTER TABLE teaching_schedule_items ADD COLUMN parse_confidence REAL DEFAULT 0;");
+    }
+    if (!itemCols.includes("raw_text")) {
+      this.db.exec("ALTER TABLE teaching_schedule_items ADD COLUMN raw_text TEXT;");
+    }
+    if (!itemCols.includes("parse_notes")) {
+      this.db.exec("ALTER TABLE teaching_schedule_items ADD COLUMN parse_notes TEXT;");
+    }
+  }
+
+  getTableColumns(tableName) {
+    try {
+      const rows = this.db.prepare(`PRAGMA table_info(${tableName})`).all();
+      return rows.map(r => r.name);
+    } catch (_) {
+      return [];
+    }
   }
 
   // --- Project CRUD ---
@@ -448,7 +517,6 @@ class TeacherDatabase {
       `);
       return stmt.all(projectId, sanitized, limit);
     } catch (_) {
-      // Fallback to LIKE
       return this.db.prepare(`
         SELECT * FROM source_pages 
         WHERE project_id = ? AND text_content LIKE ? 
@@ -623,13 +691,16 @@ class TeacherDatabase {
   }
 
   createBookSeries(data = {}) {
+    if (!data.name || !data.name.trim()) {
+      throw new Error("Tên bộ sách không được để trống.");
+    }
     const id = data.id || data.slug || crypto.randomUUID();
     const slug = data.slug || id;
     const now = new Date().toISOString();
     this.db.prepare(`
       INSERT INTO book_series (id, name, slug, publisher, active, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, data.name || "Bộ sách mới", slug, data.publisher || "", data.active !== undefined ? (data.active ? 1 : 0) : 1, now, now);
+    `).run(id, data.name.trim(), slug.trim(), data.publisher || "", data.active !== undefined ? (data.active ? 1 : 0) : 1, now, now);
     return this.getBookSeries(id);
   }
 
@@ -658,6 +729,18 @@ class TeacherDatabase {
   createTextbook(attrs = {}) {
     const id = attrs.id || crypto.randomUUID();
     const now = new Date().toISOString();
+
+    let year = null;
+    const rawYear = attrs.edition_year !== undefined ? attrs.edition_year : attrs.editionYear;
+    if (rawYear !== undefined && rawYear !== null && rawYear !== "") {
+      const y = Number(rawYear);
+      const currentYear = new Date().getFullYear();
+      if (isNaN(y) || y < 1900 || y > currentYear + 2) {
+        throw new Error(`Năm xuất bản không hợp lệ (${rawYear}). Phải từ 1900 đến ${currentYear + 2}.`);
+      }
+      year = y;
+    }
+
     const stmt = this.db.prepare(`
       INSERT INTO textbooks (
         id, book_series_id, grade, subject, volume, title, edition_year,
@@ -669,9 +752,9 @@ class TeacherDatabase {
       attrs.book_series_id || attrs.bookSeriesId,
       Number(attrs.grade) || 1,
       attrs.subject,
-      attrs.volume !== undefined && attrs.volume !== null ? Number(attrs.volume) : null,
+      attrs.volume !== undefined && attrs.volume !== null && attrs.volume !== "" ? Number(attrs.volume) : null,
       attrs.title || `${attrs.subject} Lớp ${attrs.grade}`,
-      attrs.edition_year ? Number(attrs.edition_year) : null,
+      year,
       attrs.publisher || "",
       attrs.pdf_path || attrs.pdfPath || "",
       attrs.file_hash || attrs.fileHash || "",
@@ -725,9 +808,11 @@ class TeacherDatabase {
   }
 
   deleteTextbook(id) {
+    // Với PRAGMA foreign_keys = ON và ON DELETE CASCADE, xóa textbook sẽ tự động xóa textbook_pages và lesson_catalog
     this.db.prepare("DELETE FROM textbooks WHERE id = ?").run(id);
-    this.deleteTextbookPages(id);
-    this.deleteCatalogLessons(id);
+    try {
+      this.db.prepare("DELETE FROM fts_textbook_pages WHERE textbook_id = ?").run(String(id));
+    } catch (_) {}
     return true;
   }
 
@@ -802,9 +887,10 @@ class TeacherDatabase {
   // --- Lesson Catalog ---
   addCatalogLesson(data = {}) {
     const id = data.id || crypto.randomUUID();
-    const normalizedTitle = data.normalized_title || data.normalizedTitle || (data.title ? data.title.toLowerCase().trim() : "");
+    const normalizedTitle = data.normalized_title || data.normalizedTitle || normalizeLessonTitle(data.title);
     const lessonNumber = data.lesson_number !== undefined ? Number(data.lesson_number) : (data.lessonNumber !== undefined ? Number(data.lessonNumber) : null);
-    const periodLabel = data.period_label || data.periodLabel || "";
+    const rawPeriod = data.period_label || data.periodLabel || "";
+    const periodLabel = normalizePeriodLabel(rawPeriod) || rawPeriod;
     const startPage = Number(data.start_page || data.startPage) || 1;
     const endPage = Number(data.end_page || data.endPage) || 1;
     const textbookId = data.textbook_id || data.textbookId;
@@ -858,6 +944,12 @@ class TeacherDatabase {
       sql += " AND (lc.normalized_title LIKE ? OR lc.title LIKE ?)";
       const t = `%${query.normalized_title || query.normalizedTitle}%`;
       params.push(t, t);
+    }
+    if (query.period_label || query.periodLabel) {
+      const p = query.period_label || query.periodLabel;
+      const normP = normalizePeriodLabel(p);
+      sql += " AND (lc.period_label = ? OR lc.period_label = ? OR lc.period_label LIKE ?)";
+      params.push(p, normP, `%${normP}%`);
     }
     sql += " ORDER BY lc.start_page ASC";
     return this.db.prepare(sql).all(...params);
@@ -931,19 +1023,41 @@ class TeacherDatabase {
 
   getSubjectTemplateBySubject(subject, grade) {
     const rows = this.db.prepare("SELECT * FROM subject_templates WHERE subject = ? ORDER BY is_default DESC, updated_at DESC").all(subject);
-    if (rows.length === 0) {
-      // Fallback: search general
-      const general = this.db.prepare("SELECT * FROM subject_templates WHERE subject LIKE '%chung%' OR subject = 'general' LIMIT 1").get();
-      if (general) {
-        let analyzed = {};
-        try { if (general.analyzed_json) analyzed = JSON.parse(general.analyzed_json); } catch (_) {}
-        return { ...general, analyzed };
+    if (rows.length > 0) {
+      // Priority 1: Exact subject + grade scope match
+      if (grade !== undefined && grade !== null && grade !== "") {
+        const exactMatch = rows.find(r => r.grade_scope && r.grade_scope.trim() !== "" && r.grade_scope.trim().toLowerCase() !== "all" && templateAppliesToGrade(r.grade_scope, grade));
+        if (exactMatch) {
+          let analyzed = {};
+          try { if (exactMatch.analyzed_json) analyzed = JSON.parse(exactMatch.analyzed_json); } catch (_) {}
+          return { ...exactMatch, analyzed };
+        }
       }
-      return null;
+
+      // Priority 2: Exact subject + all grades / default
+      const defaultMatch = rows.find(r => !r.grade_scope || r.grade_scope.trim() === "" || r.grade_scope.trim().toLowerCase() === "all" || (grade && templateAppliesToGrade(r.grade_scope, grade)));
+      if (defaultMatch) {
+        let analyzed = {};
+        try { if (defaultMatch.analyzed_json) analyzed = JSON.parse(defaultMatch.analyzed_json); } catch (_) {}
+        return { ...defaultMatch, analyzed };
+      }
+
+      // Fallback: first subject row
+      let analyzed = {};
+      try { if (rows[0].analyzed_json) analyzed = JSON.parse(rows[0].analyzed_json); } catch (_) {}
+      return { ...rows[0], analyzed };
     }
-    let analyzed = {};
-    try { if (rows[0].analyzed_json) analyzed = JSON.parse(rows[0].analyzed_json); } catch (_) {}
-    return { ...rows[0], analyzed };
+
+    // Priority 3: General / common template
+    const general = this.db.prepare("SELECT * FROM subject_templates WHERE subject LIKE '%chung%' OR subject = 'general' LIMIT 1").get();
+    if (general) {
+      let analyzed = {};
+      try { if (general.analyzed_json) analyzed = JSON.parse(general.analyzed_json); } catch (_) {}
+      return { ...general, analyzed };
+    }
+
+    // Priority 4: null
+    return null;
   }
 
   listSubjectTemplates() {
@@ -1010,14 +1124,22 @@ class TeacherDatabase {
     const id = data.id || crypto.randomUUID();
     const now = new Date().toISOString();
     this.db.prepare(`
-      INSERT INTO teaching_schedules (id, week_number, start_date, end_date, raw_filename, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO teaching_schedules (
+        id, week_number, start_date, end_date, raw_filename,
+        raw_path, file_hash, parse_status, parse_error, parser_version,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       data.week_number !== undefined ? Number(data.week_number) : (data.weekNumber !== undefined ? Number(data.weekNumber) : 1),
       data.start_date || data.startDate || "",
       data.end_date || data.endDate || "",
       data.raw_filename || data.rawFilename || "",
+      data.raw_path || data.rawPath || "",
+      data.file_hash || data.fileHash || "",
+      data.parse_status || data.parseStatus || "pending",
+      data.parse_error || data.parseError || "",
+      data.parser_version || data.parserVersion || "1.0",
       now, now
     );
     return this.getSchedule(id);
@@ -1035,7 +1157,7 @@ class TeacherDatabase {
   }
 
   deleteSchedule(id) {
-    this.db.prepare("DELETE FROM teaching_schedule_items WHERE schedule_id = ?").run(id);
+    // Với foreign_keys = ON và ON DELETE CASCADE, xóa teaching_schedules sẽ tự động cascade xóa items
     this.db.prepare("DELETE FROM teaching_schedules WHERE id = ?").run(id);
     return true;
   }
@@ -1043,21 +1165,29 @@ class TeacherDatabase {
   addScheduleItem(scheduleId, item = {}) {
     const id = item.id || crypto.randomUUID();
     const now = new Date().toISOString();
+    const periodNum = item.period_number !== undefined ? Number(item.period_number) : (item.periodNumber !== undefined ? Number(item.periodNumber) : 1);
+    const teacherType = item.teacher_type || item.teacherType || "homeroom";
+    const parseConfidence = item.parse_confidence !== undefined ? Number(item.parse_confidence) : (item.parseConfidence !== undefined ? Number(item.parseConfidence) : 0);
+    const matchConfidence = item.match_confidence !== undefined ? Number(item.match_confidence) : (item.matchConfidence !== undefined ? Number(item.matchConfidence) : 0);
+
     this.db.prepare(`
       INSERT INTO teaching_schedule_items (
         id, schedule_id, date, day_of_week, period_number, subject, lesson_title,
         lesson_part, adjustment, teacher_type, should_generate, matched_lesson_id,
-        match_confidence, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        match_confidence, parse_confidence, raw_text, parse_notes, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id, scheduleId, item.date || "", item.day_of_week || item.dayOfWeek || "",
-      item.period_number !== undefined ? Number(item.period_number) : (item.periodNumber !== undefined ? Number(item.periodNumber) : 1),
+      periodNum,
       item.subject || "", item.lesson_title || item.lessonTitle || "",
       item.lesson_part || item.lessonPart || "", item.adjustment || "",
-      item.teacher_type || item.teacherType || "homeroom",
+      teacherType,
       item.should_generate !== undefined ? (item.should_generate ? 1 : 0) : (item.shouldGenerate !== undefined ? (item.shouldGenerate ? 1 : 0) : 1),
       item.matched_lesson_id || item.matchedLessonId || null,
-      item.match_confidence !== undefined ? Number(item.match_confidence) : (item.matchConfidence !== undefined ? Number(item.matchConfidence) : 0),
+      matchConfidence,
+      parseConfidence,
+      item.raw_text || item.rawText || "",
+      item.parse_notes || item.parseNotes || "",
       item.status || "pending", now
     );
     return id;
@@ -1066,20 +1196,74 @@ class TeacherDatabase {
   updateScheduleItem(itemId, updates = {}) {
     const current = this.db.prepare("SELECT * FROM teaching_schedule_items WHERE id = ?").get(itemId);
     if (!current) throw new Error("Không tìm thấy mục kế hoạch.");
+
+    // Validate period_number > 0 nếu có cập nhật
+    let periodNumber = current.period_number;
+    const rawPeriod = updates.period_number !== undefined ? updates.period_number : updates.periodNumber;
+    if (rawPeriod !== undefined) {
+      const p = Number(rawPeriod);
+      if (isNaN(p) || p <= 0) {
+        throw new Error("Số tiết phải là số nguyên dương (> 0).");
+      }
+      periodNumber = p;
+    }
+
+    // Validate teacher_type
+    let teacherType = current.teacher_type;
+    const rawType = updates.teacher_type !== undefined ? updates.teacher_type : updates.teacherType;
+    if (rawType !== undefined) {
+      if (!["homeroom", "specialist"].includes(rawType)) {
+        throw new Error("teacher_type phải là 'homeroom' hoặc 'specialist'.");
+      }
+      teacherType = rawType;
+    }
+
+    // Validate confidences (0..1)
+    let matchConfidence = current.match_confidence;
+    const rawMatchConf = updates.match_confidence !== undefined ? updates.match_confidence : updates.matchConfidence;
+    if (rawMatchConf !== undefined) {
+      const mc = Number(rawMatchConf);
+      if (isNaN(mc) || mc < 0 || mc > 1) {
+        throw new Error("match_confidence phải nằm trong khoảng từ 0 đến 1.");
+      }
+      matchConfidence = mc;
+    }
+
+    let parseConfidence = current.parse_confidence !== undefined ? current.parse_confidence : 0;
+    const rawParseConf = updates.parse_confidence !== undefined ? updates.parse_confidence : updates.parseConfidence;
+    if (rawParseConf !== undefined) {
+      const pc = Number(rawParseConf);
+      if (isNaN(pc) || pc < 0 || pc > 1) {
+        throw new Error("parse_confidence phải nằm trong khoảng từ 0 đến 1.");
+      }
+      parseConfidence = pc;
+    }
+
+    const date = updates.date !== undefined ? updates.date : current.date;
+    const dayOfWeek = updates.day_of_week !== undefined ? updates.day_of_week : (updates.dayOfWeek !== undefined ? updates.dayOfWeek : current.day_of_week);
     const subject = updates.subject !== undefined ? updates.subject : current.subject;
     const lessonTitle = updates.lesson_title !== undefined ? updates.lesson_title : (updates.lessonTitle !== undefined ? updates.lessonTitle : current.lesson_title);
     const lessonPart = updates.lesson_part !== undefined ? updates.lesson_part : (updates.lessonPart !== undefined ? updates.lessonPart : current.lesson_part);
+    const adjustment = updates.adjustment !== undefined ? updates.adjustment : current.adjustment;
     const shouldGen = updates.should_generate !== undefined ? (updates.should_generate ? 1 : 0) : (updates.shouldGenerate !== undefined ? (updates.shouldGenerate ? 1 : 0) : current.should_generate);
     const matchedLessonId = updates.matched_lesson_id !== undefined ? updates.matched_lesson_id : (updates.matchedLessonId !== undefined ? updates.matchedLessonId : current.matched_lesson_id);
-    const matchConfidence = updates.match_confidence !== undefined ? Number(updates.match_confidence) : (updates.matchConfidence !== undefined ? Number(updates.matchConfidence) : current.match_confidence);
+    const rawText = updates.raw_text !== undefined ? updates.raw_text : (updates.rawText !== undefined ? updates.rawText : current.raw_text);
+    const parseNotes = updates.parse_notes !== undefined ? updates.parse_notes : (updates.parseNotes !== undefined ? updates.parseNotes : current.parse_notes);
     const status = updates.status !== undefined ? updates.status : current.status;
 
     this.db.prepare(`
       UPDATE teaching_schedule_items SET
-        subject = ?, lesson_title = ?, lesson_part = ?, should_generate = ?,
-        matched_lesson_id = ?, match_confidence = ?, status = ?
+        date = ?, day_of_week = ?, period_number = ?, subject = ?, lesson_title = ?,
+        lesson_part = ?, adjustment = ?, teacher_type = ?, should_generate = ?,
+        matched_lesson_id = ?, match_confidence = ?, parse_confidence = ?,
+        raw_text = ?, parse_notes = ?, status = ?
       WHERE id = ?
-    `).run(subject, lessonTitle, lessonPart, shouldGen, matchedLessonId, matchConfidence, status, itemId);
+    `).run(
+      date, dayOfWeek, periodNumber, subject, lessonTitle,
+      lessonPart, adjustment, teacherType, shouldGen,
+      matchedLessonId, matchConfidence, parseConfidence,
+      rawText, parseNotes, status, itemId
+    );
 
     return this.db.prepare("SELECT * FROM teaching_schedule_items WHERE id = ?").get(itemId);
   }
@@ -1146,4 +1330,4 @@ function getTeacherDatabase() {
   return defaultDb;
 }
 
-module.exports = { TeacherDatabase, getTeacherDatabase };
+module.exports = { TeacherDatabase, getTeacherDatabase, DB_SCHEMA_VERSION };
