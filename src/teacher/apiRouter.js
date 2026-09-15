@@ -15,7 +15,9 @@ const {
   validateFileSignature,
   slugifyVietnamese,
   isValidSlug,
-  normalizeSubjectName
+  normalizeSubjectName,
+  getTemplateGradeSpecificity,
+  getTemplateResolutionType
 } = require("./utils");
 
 function sendJson(res, status, data) {
@@ -356,15 +358,20 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         if (!body.name || !body.name.trim()) {
           return sendJson(res, 400, { error: "Tên bộ sách không được để trống.", code: "INVALID_BOOK_SERIES" });
         }
-        if (body.slug !== undefined && body.slug !== null && body.slug !== "") {
-          if (!isValidSlug(body.slug)) {
+        let slug = "";
+        if (body.slug !== undefined && body.slug !== null && String(body.slug).trim() !== "") {
+          slug = String(body.slug).trim();
+          if (!isValidSlug(slug)) {
             return sendJson(res, 400, { error: "Mã định danh bộ sách (slug) không hợp lệ.", code: "INVALID_SLUG" });
           }
+        } else {
+          slug = slugifyVietnamese(body.name);
         }
-        const created = db.createBookSeries(body);
+        const created = db.createBookSeries({ ...body, slug });
         return sendJson(res, 201, { series: created });
       } catch (err) {
-        return sendJson(res, 400, { error: err.message, code: "INVALID_BOOK_SERIES" });
+        const errCode = err.message && err.message.includes("slug") ? "INVALID_SLUG" : "INVALID_BOOK_SERIES";
+        return sendJson(res, 400, { error: err.message, code: errCode });
       }
     }
   }
@@ -378,9 +385,10 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
       try {
         const body = req.body || {};
         if (body.defaultGrade !== undefined || body.default_grade !== undefined) {
-          const g = Number(body.defaultGrade !== undefined ? body.defaultGrade : body.default_grade);
-          if (isNaN(g) || g < 1 || g > 12) {
-            return sendJson(res, 400, { error: "Khối lớp mặc định phải từ 1 đến 12.", code: "INVALID_GRADE" });
+          const rawG = body.defaultGrade !== undefined ? body.defaultGrade : body.default_grade;
+          const g = Number(rawG);
+          if (!Number.isInteger(g) || g < 1 || g > 12) {
+            return sendJson(res, 400, { error: "Khối lớp mặc định phải là số nguyên từ 1 đến 12.", code: "INVALID_GRADE" });
           }
         }
         const seriesId = body.defaultBookSeriesId || body.default_book_series_id;
@@ -391,6 +399,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           }
         }
         const overrides = body.subjectOverrides || body.subject_overrides;
+        const canonicalOverrides = {};
         if (overrides && typeof overrides === "object") {
           for (const [subj, sid] of Object.entries(overrides)) {
             if (sid && !db.getBookSeries(sid)) {
@@ -399,7 +408,13 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
                 code: "INVALID_BOOK_SERIES"
               });
             }
+            const canonicalSubj = normalizeSubjectName(subj) || String(subj).trim();
+            canonicalOverrides[canonicalSubj] = sid;
+            if (canonicalSubj !== subj) {
+              canonicalOverrides[subj] = sid;
+            }
           }
+          body.subjectOverrides = canonicalOverrides;
         }
         const updated = db.updateTeachingProfile(body);
         return sendJson(res, 200, { profile: updated });
@@ -427,11 +442,12 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           const body = req.body || {};
           const subject = body.subject ? String(body.subject).trim() : "";
           if (!subject) {
-            return sendJson(res, 400, { error: "Môn học không được để trống.", code: "INVALID_BOOK_SERIES" });
+            return sendJson(res, 400, { error: "Môn học không được để trống.", code: "INVALID_SUBJECT" });
           }
-          const grade = Number(body.grade);
-          if (isNaN(grade) || grade < 1 || grade > 12) {
-            return sendJson(res, 400, { error: "Khối lớp phải là số từ 1 đến 12.", code: "INVALID_GRADE" });
+          const rawGrade = body.grade;
+          const grade = Number(rawGrade);
+          if (!Number.isInteger(grade) || grade < 1 || grade > 12) {
+            return sendJson(res, 400, { error: "Khối lớp phải là số nguyên từ 1 đến 12.", code: "INVALID_GRADE" });
           }
           const seriesId = body.bookSeriesId || "ket-noi-tri-thuc";
           const s = db.getBookSeries(seriesId);
@@ -441,8 +457,8 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           let volume = null;
           if (body.volume !== undefined && body.volume !== null && body.volume !== "") {
             const v = Number(body.volume);
-            if (isNaN(v) || v <= 0) {
-              return sendJson(res, 400, { error: "Tập phải là số nguyên dương (> 0).", code: "INVALID_BOOK_SERIES" });
+            if (!Number.isInteger(v) || v <= 0) {
+              return sendJson(res, 400, { error: "Tập phải là số nguyên dương (> 0).", code: "INVALID_VOLUME" });
             }
             volume = v;
           }
@@ -450,7 +466,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           let editionYear = null;
           if (rawYear !== undefined && rawYear !== null && rawYear !== "") {
             const yr = Number(rawYear);
-            if (isNaN(yr) || yr < 2018 || yr > 2030) {
+            if (!Number.isInteger(yr) || yr < 2018 || yr > 2030) {
               return sendJson(res, 400, { error: "Năm xuất bản phải là năm hợp lệ từ 2018 đến 2030.", code: "INVALID_EDITION_YEAR" });
             }
             editionYear = yr;
@@ -521,7 +537,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           const body = req.body || {};
           const subject = body.subject ? String(body.subject).trim() : "";
           if (!subject) {
-            return sendJson(res, 400, { error: "Môn học cho mẫu giáo án không được để trống.", code: "INVALID_SCHEDULE_ITEM" });
+            return sendJson(res, 400, { error: "Môn học cho mẫu giáo án không được để trống.", code: "INVALID_SUBJECT" });
           }
           let docxPath = body.docxPath || "";
           if (body.filename) {
@@ -575,8 +591,9 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
       if (req.method === "POST") {
         try {
           const body = req.body || {};
-          const weekNumber = Number(body.weekNumber !== undefined ? body.weekNumber : (body.week_number !== undefined ? body.week_number : 1));
-          if (isNaN(weekNumber) || weekNumber <= 0) {
+          const rawWeek = body.weekNumber !== undefined ? body.weekNumber : (body.week_number !== undefined ? body.week_number : 1);
+          const weekNumber = Number(rawWeek);
+          if (!Number.isInteger(weekNumber) || weekNumber <= 0) {
             return sendJson(res, 400, { error: "Số thứ tự tuần phải là số nguyên dương (> 0).", code: "INVALID_SCHEDULE_ITEM" });
           }
           let rawFilename = body.filename || "";
@@ -646,20 +663,101 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           const allTextbooks = db.listTextbooks();
           const itemsAvailability = (sch.items || []).map((it) => {
             const normSubj = normalizeSubjectName(it.subject);
-            const grade = it.grade || defaultGrade;
-            const targetSeries = overrides[normSubj] || defaultSeries;
+            const grade = Number(it.grade || defaultGrade);
+            const targetSeries = overrides[normSubj] || overrides[it.subject] || defaultSeries;
 
-            const matchedTb = allTextbooks.find((tb) => {
+            // Tìm TẤT CẢ các candidate match subject, grade, series
+            const candidates = allTextbooks.filter((tb) => {
               const tbNormSubj = normalizeSubjectName(tb.subject);
               return (
                 (tbNormSubj === normSubj || tb.subject === it.subject) &&
-                Number(tb.grade) === Number(grade) &&
+                Number(tb.grade) === grade &&
                 tb.book_series_id === targetSeries
               );
             });
 
-            const template = db.getSubjectTemplateBySubject(normSubj, grade);
-            const isSpecialist = Boolean(it.is_specialist || it.teacher_type === "specialist" || (it.lesson_title && it.lesson_title.toLowerCase().includes("gvbm")));
+            // Ranking candidate: indexed (5) > indexing (4) > uploaded (3) > pending (2) > error (1)
+            const statusRank = {
+              "indexed": 5,
+              "indexing": 4,
+              "uploaded": 3,
+              "pending": 2,
+              "error": 1
+            };
+            candidates.sort((a, b) => (statusRank[b.index_status] || 0) - (statusRank[a.index_status] || 0));
+            const bestCandidate = candidates.length > 0 ? candidates[0] : null;
+
+            let textbookInfo;
+            if (!bestCandidate) {
+              textbookInfo = {
+                exists: false,
+                ready: false,
+                status: "not_found",
+                reason: "TEXTBOOK_NOT_FOUND",
+                textbookId: null,
+                title: null,
+                bookSeriesId: targetSeries
+              };
+            } else {
+              const st = bestCandidate.index_status || "pending";
+              let ready = false;
+              let reason = null;
+              if (st === "indexed") {
+                ready = true;
+                reason = null;
+              } else if (st === "pending") {
+                reason = "TEXTBOOK_PENDING";
+              } else if (st === "uploaded") {
+                reason = "TEXTBOOK_NOT_INDEXED";
+              } else if (st === "indexing") {
+                reason = "TEXTBOOK_INDEXING";
+              } else if (st === "error") {
+                reason = "TEXTBOOK_INDEX_ERROR";
+              } else {
+                reason = "TEXTBOOK_UNKNOWN";
+              }
+
+              textbookInfo = {
+                exists: true,
+                ready,
+                status: st,
+                reason,
+                textbookId: bestCandidate.id,
+                title: bestCandidate.title,
+                bookSeriesId: bestCandidate.book_series_id
+              };
+            }
+
+            const tpl = db.getSubjectTemplateBySubject(normSubj, grade);
+            let templateInfo;
+            if (tpl) {
+              const spec = getTemplateGradeSpecificity(tpl.grade_scope, grade);
+              const resType = getTemplateResolutionType(spec, tpl);
+              templateInfo = {
+                available: true,
+                id: tpl.id,
+                name: tpl.name,
+                gradeScope: tpl.grade_scope,
+                resolutionType: resType
+              };
+            } else {
+              templateInfo = {
+                available: false,
+                id: null,
+                name: null,
+                gradeScope: null,
+                resolutionType: "none"
+              };
+            }
+
+            const isSpecialist = Boolean(
+              it.is_specialist ||
+              it.teacher_type === "specialist" ||
+              (it.lesson_title && it.lesson_title.toLowerCase().includes("gvbm"))
+            );
+
+            const isReadyForGeneration = Boolean(!isSpecialist && textbookInfo.ready && templateInfo.available);
+            const isSkipped = isSpecialist;
 
             return {
               itemId: it.id,
@@ -669,34 +767,29 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
               periodNumber: it.period_number,
               lessonTitle: it.lesson_title,
               isSpecialist,
+              isSkipped,
+              isReadyForGeneration,
+              hasTextbook: textbookInfo.exists,
+              hasTemplate: templateInfo.available,
+              isReady: isReadyForGeneration,
               targetBookSeriesId: targetSeries,
-              hasTextbook: Boolean(matchedTb),
-              textbook: matchedTb
-                ? {
-                    id: matchedTb.id,
-                    title: matchedTb.title,
-                    bookSeriesId: matchedTb.book_series_id,
-                    editionYear: matchedTb.edition_year
-                  }
-                : null,
-              hasTemplate: Boolean(template),
-              template: template
-                ? {
-                    id: template.id,
-                    name: template.name,
-                    gradeScope: template.grade_scope
-                  }
-                : null,
-              isReady: Boolean(isSpecialist || (matchedTb && template))
+              textbook: textbookInfo,
+              template: templateInfo
             };
           });
+
+          const readyForGenerationCount = itemsAvailability.filter((i) => i.isReadyForGeneration).length;
+          const specialistCount = itemsAvailability.filter((i) => i.isSpecialist).length;
+          const blockedCount = itemsAvailability.filter((i) => !i.isSpecialist && !i.isReadyForGeneration).length;
 
           return sendJson(res, 200, {
             scheduleId: sch.id,
             weekNumber: sch.week_number,
             totalItems: itemsAvailability.length,
-            readyCount: itemsAvailability.filter((i) => i.isReady).length,
-            specialistCount: itemsAvailability.filter((i) => i.isSpecialist).length,
+            readyForGenerationCount,
+            readyCount: readyForGenerationCount,
+            specialistCount,
+            blockedCount,
             items: itemsAvailability
           });
         }

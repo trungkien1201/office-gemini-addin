@@ -347,12 +347,12 @@ function renderSchedulePreview(sch) {
 
   tbody.innerHTML = items.map(it => {
     const isSpecialist = Boolean(it.is_specialist || it.teacher_type === "specialist" || (it.lesson_title && it.lesson_title.toLowerCase().includes("gvbm")));
+    const avail = TeacherState.scheduleAvailability[it.id];
     const isChecked = Boolean(it.should_generate && !isSpecialist);
     const checkAttr = isChecked ? "checked" : "";
     const disabledAttr = isSpecialist ? "disabled" : "";
     const rowClass = isSpecialist ? 'style="opacity: 0.6; background: rgba(0,0,0,0.2);"' : "";
 
-    const avail = TeacherState.scheduleAvailability[it.id];
     let sgkBadge = "";
     let tplBadge = "";
 
@@ -360,14 +360,27 @@ function renderSchedulePreview(sch) {
       sgkBadge = '<span class="badge-status badge-specialist">GVBM</span>';
       tplBadge = '<span class="badge-status badge-specialist">GVBM</span>';
     } else if (avail) {
-      if (avail.hasTextbook) {
-        sgkBadge = `<span class="badge-status badge-success" title="${escapeAttribute(avail.textbook ? avail.textbook.title : "")}">✅ Có SGK</span>`;
+      if (!avail.textbook || !avail.textbook.exists) {
+        sgkBadge = '<span class="badge-status badge-danger">❌ Thiếu SGK</span>';
       } else {
-        sgkBadge = '<span class="badge-status badge-danger">⚠ Thiếu SGK</span>';
+        const tbStatus = avail.textbook.status;
+        if (tbStatus === "indexed") {
+          sgkBadge = `<span class="badge-status badge-success" title="${escapeAttribute(avail.textbook.title || "")}">✅ SGK sẵn sàng</span>`;
+        } else if (tbStatus === "indexing") {
+          sgkBadge = '<span class="badge-status badge-warning">🔄 Đang index</span>';
+        } else if (tbStatus === "uploaded") {
+          sgkBadge = '<span class="badge-status badge-uploaded">📥 SGK chưa index</span>';
+        } else if (tbStatus === "pending") {
+          sgkBadge = '<span class="badge-status badge-pending">⏳ Chờ xử lý</span>';
+        } else if (tbStatus === "error") {
+          sgkBadge = '<span class="badge-status badge-danger">❌ SGK lỗi</span>';
+        } else {
+          sgkBadge = '<span class="badge-status badge-unknown">⚠ Chưa rõ</span>';
+        }
       }
 
-      if (avail.hasTemplate) {
-        tplBadge = `<span class="badge-status badge-success" title="${escapeAttribute(avail.template ? avail.template.name : "")}">✅ Có mẫu</span>`;
+      if (avail.template && avail.template.available) {
+        tplBadge = `<span class="badge-status badge-success" title="${escapeAttribute(avail.template.name || "")}">✅ Có mẫu</span>`;
       } else {
         tplBadge = '<span class="badge-status badge-danger">❌ Chưa có mẫu</span>';
       }
@@ -747,12 +760,9 @@ document.addEventListener("DOMContentLoaded", function () {
       const publisher = document.getElementById("modal-series-publisher").value.trim();
 
       if (!name) return showToast("error", "Vui lòng nhập tên bộ sách.");
-      if (!slug) {
-        slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-      }
 
       try {
-        await apiCall("/api/teacher/book-series", "POST", { name, slug, publisher });
+        await apiCall("/api/teacher/book-series", "POST", { name, slug: slug || undefined, publisher });
         showToast("success", "Đã thêm bộ sách: " + name);
         closeModal("modal-add-book-series");
         document.getElementById("modal-series-name").value = "";

@@ -7,7 +7,11 @@ const {
   normalizePeriodLabel,
   normalizeLessonTitle,
   templateAppliesToGrade,
-  getTemplateGradeSpecificity
+  getTemplateGradeSpecificity,
+  getTemplateResolutionType,
+  normalizeSubjectName,
+  slugifyVietnamese,
+  isValidSlug
 } = require("./utils");
 
 const DB_SCHEMA_VERSION = 3;
@@ -59,6 +63,13 @@ class TeacherDatabase {
     this.db.exec("BEGIN IMMEDIATE;");
     try {
       migrationFn();
+
+      // Kiểm tra tính toàn vẹn foreign key TRƯỚC KHI COMMIT
+      const violations = this.db.prepare("PRAGMA foreign_key_check;").all();
+      if (violations.length > 0) {
+        throw new Error(`Vi phạm foreign key sau migration lên v${targetVersion}: ${JSON.stringify(violations)}`);
+      }
+
       this.db.exec(`PRAGMA user_version = ${targetVersion};`);
       this.db.exec("COMMIT;");
     } catch (err) {
@@ -66,12 +77,6 @@ class TeacherDatabase {
       throw err;
     } finally {
       this.db.exec("PRAGMA foreign_keys = ON;");
-    }
-
-    // Kiểm tra tính toàn vẹn foreign key sau migration
-    const violations = this.db.prepare("PRAGMA foreign_key_check;").all();
-    if (violations.length > 0) {
-      throw new Error(`Vi phạm foreign key sau migration lên v${targetVersion}: ${JSON.stringify(violations)}`);
     }
   }
 
@@ -877,13 +882,22 @@ class TeacherDatabase {
     if (!data.name || !data.name.trim()) {
       throw new Error("Tên bộ sách không được để trống.");
     }
-    const id = data.id || data.slug || crypto.randomUUID();
-    const slug = data.slug || id;
+    const name = data.name.trim();
+    let slug = "";
+    if (data.slug && String(data.slug).trim()) {
+      slug = String(data.slug).trim();
+      if (!isValidSlug(slug)) {
+        throw new Error(`Mã định danh bộ sách (slug) không hợp lệ: ${slug}`);
+      }
+    } else {
+      slug = slugifyVietnamese(name);
+    }
+    const id = data.id || slug;
     const now = new Date().toISOString();
     this.db.prepare(`
       INSERT INTO book_series (id, name, slug, publisher, active, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, data.name.trim(), slug.trim(), data.publisher || "", data.active !== undefined ? (data.active ? 1 : 0) : 1, now, now);
+    `).run(id, name, slug, data.publisher || "", data.active !== undefined ? (data.active ? 1 : 0) : 1, now, now);
     return this.getBookSeries(id);
   }
 
@@ -1183,7 +1197,19 @@ class TeacherDatabase {
     const current = this.getTeachingProfile();
     const grade = data.defaultGrade !== undefined ? Number(data.defaultGrade) : (data.default_grade !== undefined ? Number(data.default_grade) : current.defaultGrade);
     const seriesId = data.defaultBookSeriesId || data.default_book_series_id || current.defaultBookSeriesId;
-    const overrides = data.subjectOverrides || data.subject_overrides || current.subjectOverrides;
+
+    let overrides = current.subjectOverrides || {};
+    const inputOverrides = data.subjectOverrides || data.subject_overrides;
+    if (inputOverrides && typeof inputOverrides === "object") {
+      overrides = {};
+      for (const [subjKey, seriesVal] of Object.entries(inputOverrides)) {
+        const canonicalKey = normalizeSubjectName(subjKey) || String(subjKey).trim();
+        overrides[canonicalKey] = seriesVal;
+        if (canonicalKey !== subjKey) {
+          overrides[subjKey] = seriesVal;
+        }
+      }
+    }
     const overridesJson = JSON.stringify(overrides);
 
     this.db.prepare(`
@@ -1197,13 +1223,19 @@ class TeacherDatabase {
   saveSubjectTemplate(data = {}) {
     const id = data.id || crypto.randomUUID();
     const now = new Date().toISOString();
+    const rawSubject = data.subject ? String(data.subject).trim() : "";
+    if (!rawSubject) {
+      throw new Error("Môn học của mẫu giáo án không được để trống.");
+    }
+    const canonicalSubject = normalizeSubjectName(rawSubject);
+    const subject = canonicalSubject || rawSubject;
     const analyzedJson = typeof data.analyzed === "object" ? JSON.stringify(data.analyzed) : (data.analyzed_json || "{}");
     this.db.prepare(`
       INSERT OR REPLACE INTO subject_templates (
         id, subject, grade_scope, name, docx_path, is_default, analyzed_json, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      id, data.subject, data.grade_scope || data.gradeScope || "", data.name || `Mẫu Word môn ${data.subject}`,
+      id, subject, data.grade_scope || data.gradeScope || "", data.name || `Mẫu Word môn ${subject}`,
       data.docx_path || data.docxPath || "", data.is_default !== undefined ? (data.is_default ? 1 : 0) : 1,
       analyzedJson, data.created_at || now, now
     );
@@ -1221,20 +1253,20 @@ class TeacherDatabase {
   }
 
   getSubjectTemplateBySubject(subject, grade) {
-    const rows = this.db.prepare("SELECT * FROM subject_templates WHERE subject = ?").all(subject);
+    const normSubject = normalizeSubjectName(subject);
+    const allRows = this.db.prepare("SELECT * FROM subject_templates").all();
+    const rows = allRows.filter(r => {
+      const rNorm = normalizeSubjectName(r.subject);
+      return rNorm === normSubject || r.subject === subject;
+    });
+
     if (rows.length > 0) {
       if (grade !== undefined && grade !== null && grade !== "") {
-        // Compute specificity for each template:
-        // 4: Exact grade (e.g. "3")
-        // 3: Explicit range (e.g. "1-5")
-        // 2: Educational level (e.g. "Tiểu học")
-        // 1: All / global
         const scored = rows
           .map(r => ({ ...r, specificity: getTemplateGradeSpecificity(r.grade_scope, grade) }))
           .filter(r => r.specificity > 0);
 
         if (scored.length > 0) {
-          // Sort strictly by specificity DESC, then is_default DESC, then updated_at DESC
           scored.sort((a, b) => {
             if (b.specificity !== a.specificity) return b.specificity - a.specificity;
             if (b.is_default !== a.is_default) return (b.is_default || 0) - (a.is_default || 0);
@@ -1248,15 +1280,14 @@ class TeacherDatabase {
         }
       }
 
-      // Fallback: pick is_default or latest
       rows.sort((a, b) => (b.is_default || 0) - (a.is_default || 0));
       let analyzed = {};
       try { if (rows[0].analyzed_json) analyzed = JSON.parse(rows[0].analyzed_json); } catch (_) {}
       return { ...rows[0], analyzed };
     }
 
-    // Priority: General / common template
-    const general = this.db.prepare("SELECT * FROM subject_templates WHERE subject LIKE '%chung%' OR subject = 'general' LIMIT 1").get();
+    // Fallback: Mẫu chung
+    const general = allRows.find(r => (r.subject && r.subject.toLowerCase().includes("chung")) || r.subject === "general");
     if (general) {
       let analyzed = {};
       try { if (general.analyzed_json) analyzed = JSON.parse(general.analyzed_json); } catch (_) {}
@@ -1374,12 +1405,12 @@ class TeacherDatabase {
 
     const subject = item.subject ? String(item.subject).trim() : "";
     if (!subject) {
-      throw new Error("Môn học của tiết không được để trống.");
+      throw new Error("subject của tiết học không được để trống.");
     }
 
     const rawPeriod = item.period_number !== undefined ? item.period_number : item.periodNumber;
     const periodNum = rawPeriod !== undefined ? Number(rawPeriod) : 1;
-    if (isNaN(periodNum) || periodNum <= 0) {
+    if (!Number.isInteger(periodNum) || periodNum <= 0) {
       throw new Error("Số tiết phải là số nguyên dương (> 0).");
     }
 
@@ -1388,15 +1419,27 @@ class TeacherDatabase {
       throw new Error("teacher_type phải là 'homeroom' hoặc 'specialist'.");
     }
 
+    const rawTitle = item.lesson_title !== undefined ? item.lesson_title : item.lessonTitle;
+    if (teacherType === "homeroom") {
+      if (!rawTitle || !String(rawTitle).trim()) {
+        throw new Error("Tên bài dạy không được để trống đối với giáo viên chủ nhiệm (homeroom).");
+      }
+    } else {
+      if (rawTitle === undefined || rawTitle === null) {
+        throw new Error("Tên bài dạy không được là null hoặc undefined đối với giáo viên bộ môn.");
+      }
+    }
+    const lessonTitle = rawTitle !== undefined && rawTitle !== null ? String(rawTitle).trim() : "GVBM dạy";
+
     const rawParseConf = item.parse_confidence !== undefined ? item.parse_confidence : item.parseConfidence;
     const parseConfidence = rawParseConf !== undefined ? Number(rawParseConf) : 0;
-    if (isNaN(parseConfidence) || parseConfidence < 0 || parseConfidence > 1) {
+    if (typeof parseConfidence !== "number" || isNaN(parseConfidence) || parseConfidence < 0 || parseConfidence > 1) {
       throw new Error("parse_confidence phải nằm trong khoảng từ 0 đến 1.");
     }
 
     const rawMatchConf = item.match_confidence !== undefined ? item.match_confidence : item.matchConfidence;
     const matchConfidence = rawMatchConf !== undefined ? Number(rawMatchConf) : 0;
-    if (isNaN(matchConfidence) || matchConfidence < 0 || matchConfidence > 1) {
+    if (typeof matchConfidence !== "number" || isNaN(matchConfidence) || matchConfidence < 0 || matchConfidence > 1) {
       throw new Error("match_confidence phải nằm trong khoảng từ 0 đến 1.");
     }
 
@@ -1409,7 +1452,7 @@ class TeacherDatabase {
     `).run(
       id, scheduleId, item.date || "", item.day_of_week || item.dayOfWeek || "",
       periodNum,
-      subject, item.lesson_title || item.lessonTitle || "",
+      subject, lessonTitle,
       item.lesson_part || item.lessonPart || "", item.adjustment || "",
       teacherType,
       item.should_generate !== undefined ? (item.should_generate ? 1 : 0) : (item.shouldGenerate !== undefined ? (item.shouldGenerate ? 1 : 0) : 1),
@@ -1418,7 +1461,8 @@ class TeacherDatabase {
       parseConfidence,
       item.raw_text || item.rawText || "",
       item.parse_notes || item.parseNotes || "",
-      item.status || "pending", now
+      item.status || "pending",
+      now
     );
     return id;
   }
@@ -1432,7 +1476,7 @@ class TeacherDatabase {
     const rawPeriod = updates.period_number !== undefined ? updates.period_number : updates.periodNumber;
     if (rawPeriod !== undefined) {
       const p = Number(rawPeriod);
-      if (isNaN(p) || p <= 0) {
+      if (!Number.isInteger(p) || p <= 0) {
         throw new Error("Số tiết phải là số nguyên dương (> 0).");
       }
       periodNumber = p;
@@ -1448,12 +1492,38 @@ class TeacherDatabase {
       teacherType = rawType;
     }
 
+    // Validate lesson_title
+    let lessonTitle = current.lesson_title;
+    const rawTitle = updates.lesson_title !== undefined ? updates.lesson_title : updates.lessonTitle;
+    if (rawTitle !== undefined) {
+      if (teacherType === "homeroom") {
+        if (!rawTitle || !String(rawTitle).trim()) {
+          throw new Error("Tên bài dạy không được để trống đối với giáo viên chủ nhiệm (homeroom).");
+        }
+      } else {
+        if (rawTitle === null) {
+          throw new Error("Tên bài dạy không được là null hoặc undefined đối với giáo viên bộ môn.");
+        }
+      }
+      lessonTitle = String(rawTitle).trim();
+    }
+
+    // Validate subject
+    let subject = current.subject;
+    const rawSubject = updates.subject !== undefined ? updates.subject : updates.subject;
+    if (rawSubject !== undefined) {
+      if (!rawSubject || !String(rawSubject).trim()) {
+        throw new Error("subject của tiết học không được để trống.");
+      }
+      subject = String(rawSubject).trim();
+    }
+
     // Validate confidences (0..1)
     let matchConfidence = current.match_confidence;
     const rawMatchConf = updates.match_confidence !== undefined ? updates.match_confidence : updates.matchConfidence;
     if (rawMatchConf !== undefined) {
       const mc = Number(rawMatchConf);
-      if (isNaN(mc) || mc < 0 || mc > 1) {
+      if (typeof mc !== "number" || isNaN(mc) || mc < 0 || mc > 1) {
         throw new Error("match_confidence phải nằm trong khoảng từ 0 đến 1.");
       }
       matchConfidence = mc;
@@ -1463,7 +1533,7 @@ class TeacherDatabase {
     const rawParseConf = updates.parse_confidence !== undefined ? updates.parse_confidence : updates.parseConfidence;
     if (rawParseConf !== undefined) {
       const pc = Number(rawParseConf);
-      if (isNaN(pc) || pc < 0 || pc > 1) {
+      if (typeof pc !== "number" || isNaN(pc) || pc < 0 || pc > 1) {
         throw new Error("parse_confidence phải nằm trong khoảng từ 0 đến 1.");
       }
       parseConfidence = pc;
@@ -1471,8 +1541,6 @@ class TeacherDatabase {
 
     const date = updates.date !== undefined ? updates.date : current.date;
     const dayOfWeek = updates.day_of_week !== undefined ? updates.day_of_week : (updates.dayOfWeek !== undefined ? updates.dayOfWeek : current.day_of_week);
-    const subject = updates.subject !== undefined ? updates.subject : current.subject;
-    const lessonTitle = updates.lesson_title !== undefined ? updates.lesson_title : (updates.lessonTitle !== undefined ? updates.lessonTitle : current.lesson_title);
     const lessonPart = updates.lesson_part !== undefined ? updates.lesson_part : (updates.lessonPart !== undefined ? updates.lessonPart : current.lesson_part);
     const adjustment = updates.adjustment !== undefined ? updates.adjustment : current.adjustment;
     const shouldGen = updates.should_generate !== undefined ? (updates.should_generate ? 1 : 0) : (updates.shouldGenerate !== undefined ? (updates.shouldGenerate ? 1 : 0) : current.should_generate);

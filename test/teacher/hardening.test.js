@@ -21,7 +21,8 @@ const {
   escapeAttribute,
   isValidSlug,
   normalizeSubjectName,
-  getTemplateGradeSpecificity
+  getTemplateGradeSpecificity,
+  getTemplateResolutionType
 } = require("../../src/teacher/utils");
 const { handleTeacherApi } = require("../../src/teacher/apiRouter");
 
@@ -746,7 +747,7 @@ test("Phase 2.2 - API Error Codes: mã lỗi chuẩn hóa cho toàn bộ router"
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-// 18. Phase 2.2: Schedule Availability Endpoint
+// 18. Phase 2.2 / Phase 2.3: Schedule Availability Endpoint
 test("Phase 2.2 - Schedule Availability: tra cứu chính xác SGK và Mẫu cho từng tiết dạy", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "teacher_avail_test_"));
   const tmpDb = new TeacherDatabase(path.join(tmpDir, "test.db"));
@@ -757,7 +758,8 @@ test("Phase 2.2 - Schedule Availability: tra cứu chính xác SGK và Mẫu cho
     bookSeriesId: "ket-noi-tri-thuc",
     grade: 3,
     subject: "Toán",
-    title: "Toán 3 - Tập 1"
+    title: "Toán 3 - Tập 1",
+    indexStatus: "indexed"
   });
 
   tmpDb.saveSubjectTemplate({
@@ -793,25 +795,32 @@ test("Phase 2.2 - Schedule Availability: tra cứu chính xác SGK và Mẫu cho
   assert.equal(res.status, 200);
   assert.equal(res.body.totalItems, 3);
   assert.equal(res.body.specialistCount, 1);
-  assert.equal(res.body.readyCount, 2);
+  assert.equal(res.body.readyForGenerationCount, 1);
+  assert.equal(res.body.blockedCount, 1);
 
   const items = res.body.items;
   // Tiết 1: Toán
   assert.equal(items[0].subject, "Toán");
   assert.equal(items[0].hasTextbook, true);
+  assert.equal(items[0].textbook.exists, true);
+  assert.equal(items[0].textbook.ready, true);
   assert.equal(items[0].hasTemplate, true);
-  assert.equal(items[0].isReady, true);
+  assert.equal(items[0].isReadyForGeneration, true);
   assert.equal(items[0].isSpecialist, false);
+  assert.equal(items[0].isSkipped, false);
 
   // Tiết 2: Tiếng Việt
   assert.equal(items[1].subject, "Tiếng Việt");
   assert.equal(items[1].hasTextbook, false);
-  assert.equal(items[1].isReady, false);
+  assert.equal(items[1].textbook.exists, false);
+  assert.equal(items[1].textbook.ready, false);
+  assert.equal(items[1].isReadyForGeneration, false);
 
   // Tiết 3: Tiếng Anh (GVBM)
   assert.equal(items[2].subject, "Tiếng Anh");
   assert.equal(items[2].isSpecialist, true);
-  assert.equal(items[2].isReady, true);
+  assert.equal(items[2].isSkipped, true);
+  assert.equal(items[2].isReadyForGeneration, false);
 
   tmpDb.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -846,4 +855,358 @@ test("Phase 2.2 - Subject Normalization & Specificity: chuẩn hóa tên môn v�
   assert.equal(chosen.name, "Toán Chuẩn Lớp 3");
 
   db.close();
+});
+
+// 20. Phase 2.3: Textbook Availability Statuses & Candidate Ranking (Cases A-G + GVBM)
+test("Phase 2.3 - Textbook Availability: đầy đủ các trạng thái pending, uploaded, indexing, indexed, error và ranking candidates", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "teacher_avail_p23_"));
+  const tmpDb = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const tmpStorage = new TeacherStorage(path.join(tmpDir, "storage"));
+  const deps = { db: tmpDb, storage: tmpStorage };
+
+  // Setup template cho Toán, Tiếng Việt
+  tmpDb.saveSubjectTemplate({ subject: "Toán", gradeScope: "3", name: "Mẫu Toán 3" });
+  tmpDb.saveSubjectTemplate({ subject: "Tiếng Việt", gradeScope: "3", name: "Mẫu TV 3" });
+
+  // Sách Pending
+  tmpDb.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Mĩ thuật",
+    title: "Mĩ thuật 3",
+    indexStatus: "pending"
+  });
+
+  // Sách Uploaded
+  tmpDb.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Đạo đức",
+    title: "Đạo đức 3",
+    indexStatus: "uploaded"
+  });
+
+  // Sách Indexing
+  tmpDb.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Khoa học",
+    title: "Khoa học 3",
+    indexStatus: "indexing"
+  });
+
+  // Sách Error
+  tmpDb.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Lịch sử",
+    title: "Lịch sử 3",
+    indexStatus: "error"
+  });
+
+  // Sách Indexed (Toán)
+  tmpDb.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    title: "Toán 3 - Tập 1",
+    indexStatus: "indexed"
+  });
+
+  // Hai candidate cho Tiếng Việt: 1 uploaded và 1 indexed (candidate ranking)
+  tmpDb.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Tiếng Việt",
+    title: "Tiếng Việt 3 Bản Tải Lên",
+    indexStatus: "uploaded"
+  });
+  tmpDb.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Tiếng Việt",
+    title: "Tiếng Việt 3 Bản Đã Index",
+    indexStatus: "indexed"
+  });
+
+  const sch = tmpDb.createSchedule({ weekNumber: 2 });
+  // Item A: Không có SGK (Âm nhạc)
+  tmpDb.addScheduleItem(sch.id, { dayOfWeek: "Hai", periodNumber: 1, subject: "Âm nhạc", lessonTitle: "Bài Hát 1" });
+  // Item B: Pending (Mĩ thuật)
+  tmpDb.addScheduleItem(sch.id, { dayOfWeek: "Hai", periodNumber: 2, subject: "Mĩ thuật", lessonTitle: "Vẽ Tranh" });
+  // Item C: Uploaded (Đạo đức)
+  tmpDb.addScheduleItem(sch.id, { dayOfWeek: "Hai", periodNumber: 3, subject: "Đạo đức", lessonTitle: "Kính Trọng Thầy Cô" });
+  // Item D: Indexing (Khoa học)
+  tmpDb.addScheduleItem(sch.id, { dayOfWeek: "Ba", periodNumber: 1, subject: "Khoa học", lessonTitle: "Sự Biến Đổi Vật Chất" });
+  // Item E: Error (Lịch sử)
+  tmpDb.addScheduleItem(sch.id, { dayOfWeek: "Ba", periodNumber: 2, subject: "Lịch sử", lessonTitle: "Lịch Sử Địa Phương" });
+  // Item F: Indexed + Template (Toán)
+  tmpDb.addScheduleItem(sch.id, { dayOfWeek: "Tư", periodNumber: 1, subject: "Toán", lessonTitle: "Bài 1: Phép Cộng" });
+  // Item G: Multiple candidates (Tiếng Việt)
+  tmpDb.addScheduleItem(sch.id, { dayOfWeek: "Năm", periodNumber: 1, subject: "Tiếng Việt", lessonTitle: "Tập Đọc 1" });
+  // Item H: GVBM (Tin học)
+  tmpDb.addScheduleItem(sch.id, { dayOfWeek: "Sáu", periodNumber: 1, subject: "Tin học", lessonTitle: "GVBM dạy", teacherType: "specialist" });
+
+  const res = await mockApiCall("GET", `/api/teacher/schedules/${sch.id}/availability`, null, deps);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.totalItems, 8);
+  assert.equal(res.body.specialistCount, 1);
+  assert.equal(res.body.readyForGenerationCount, 2); // Chỉ có Toán (F) và Tiếng Việt (G)
+  assert.equal(res.body.blockedCount, 5); // A, B, C, D, E
+
+  const items = res.body.items;
+  // Item A: Không có SGK
+  assert.equal(items[0].textbook.exists, false);
+  assert.equal(items[0].textbook.ready, false);
+  assert.equal(items[0].textbook.status, "not_found");
+  assert.equal(items[0].textbook.reason, "TEXTBOOK_NOT_FOUND");
+  assert.equal(items[0].isReadyForGeneration, false);
+
+  // Item B: Pending
+  assert.equal(items[1].textbook.exists, true);
+  assert.equal(items[1].textbook.ready, false);
+  assert.equal(items[1].textbook.status, "pending");
+  assert.equal(items[1].textbook.reason, "TEXTBOOK_PENDING");
+  assert.equal(items[1].isReadyForGeneration, false);
+
+  // Item C: Uploaded
+  assert.equal(items[2].textbook.exists, true);
+  assert.equal(items[2].textbook.ready, false);
+  assert.equal(items[2].textbook.status, "uploaded");
+  assert.equal(items[2].textbook.reason, "TEXTBOOK_NOT_INDEXED");
+  assert.equal(items[2].isReadyForGeneration, false);
+
+  // Item D: Indexing
+  assert.equal(items[3].textbook.exists, true);
+  assert.equal(items[3].textbook.ready, false);
+  assert.equal(items[3].textbook.status, "indexing");
+  assert.equal(items[3].textbook.reason, "TEXTBOOK_INDEXING");
+  assert.equal(items[3].isReadyForGeneration, false);
+
+  // Item E: Error
+  assert.equal(items[4].textbook.exists, true);
+  assert.equal(items[4].textbook.ready, false);
+  assert.equal(items[4].textbook.status, "error");
+  assert.equal(items[4].textbook.reason, "TEXTBOOK_INDEX_ERROR");
+  assert.equal(items[4].isReadyForGeneration, false);
+
+  // Item F: Indexed + Template
+  assert.equal(items[5].textbook.exists, true);
+  assert.equal(items[5].textbook.ready, true);
+  assert.equal(items[5].textbook.status, "indexed");
+  assert.equal(items[5].textbook.reason, null);
+  assert.equal(items[5].template.available, true);
+  assert.equal(items[5].isReadyForGeneration, true);
+
+  // Item G: Multiple candidates -> ranker chọn indexed dù uploaded được chèn trước
+  assert.equal(items[6].textbook.exists, true);
+  assert.equal(items[6].textbook.ready, true);
+  assert.equal(items[6].textbook.status, "indexed");
+  assert.equal(items[6].textbook.title, "Tiếng Việt 3 Bản Đã Index");
+  assert.equal(items[6].isReadyForGeneration, true);
+
+  // Item H: GVBM
+  assert.equal(items[7].isSpecialist, true);
+  assert.equal(items[7].isSkipped, true);
+  assert.equal(items[7].isReadyForGeneration, false);
+
+  tmpDb.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 21. Phase 2.3: Template Resolution Types
+test("Phase 2.3 - Template Resolution Types: exact-grade, range, education-level, all, general, none", () => {
+  assert.equal(getTemplateResolutionType(4, { grade_scope: "3" }), "exact-grade");
+  assert.equal(getTemplateResolutionType(3, { grade_scope: "1-3" }), "range");
+  assert.equal(getTemplateResolutionType(2, { grade_scope: "Tiểu học" }), "education-level");
+  assert.equal(getTemplateResolutionType(1, { grade_scope: "all" }), "all");
+  assert.equal(getTemplateResolutionType(1, { grade_scope: "" }), "all");
+  assert.equal(getTemplateResolutionType(0, { subject: "Mẫu chung" }), "general");
+  assert.equal(getTemplateResolutionType(0, null), "none");
+});
+
+// 22. Phase 2.3: Atomic Migration Rollback on Foreign Key Violation
+test("Phase 2.3 - Atomic Migration Rollback on Foreign Key Violation", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "teacher_fk_test_"));
+  const tmpDb = new TeacherDatabase(path.join(tmpDir, "test.db"));
+
+  const verBefore = tmpDb.db.prepare("PRAGMA user_version").get().user_version;
+  assert.equal(verBefore, 3);
+
+  let threw = false;
+  try {
+    tmpDb.executeAtomicMigration(4, () => {
+      // Chèn bản ghi mồ côi vào textbook_pages (tham chiếu tới textbook_id không tồn tại)
+      tmpDb.db.prepare(`
+        INSERT INTO textbook_pages (id, textbook_id, page_number)
+        VALUES ('orphan-page-1', 'non-existent-textbook-id', 1)
+      `).run();
+    });
+  } catch (err) {
+    threw = true;
+    assert.match(err.message, /Vi phạm foreign key/);
+  }
+  assert.equal(threw, true, "executeAtomicMigration phải ném lỗi khi có vi phạm FK");
+
+  const verAfter = tmpDb.db.prepare("PRAGMA user_version").get().user_version;
+  assert.equal(verAfter, 3, "user_version phải giữ nguyên là 3 sau khi rollback");
+
+  const orphan = tmpDb.db.prepare("SELECT * FROM textbook_pages WHERE id = 'orphan-page-1'").get();
+  assert.equal(orphan, undefined, "Bản ghi mồ côi phải bị rollback hoàn toàn");
+
+  tmpDb.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 23. Phase 2.3: Cascade Delete generated_lesson_plans khi xóa teaching_schedules
+test("Phase 2.3 - Cascade Delete generated_lesson_plans khi xóa teaching_schedules", () => {
+  const db = new TeacherDatabase(":memory:");
+
+  const sch = db.createSchedule({ weekNumber: 10 });
+  const itemId = db.addScheduleItem(sch.id, {
+    dayOfWeek: "Hai",
+    periodNumber: 1,
+    subject: "Toán",
+    lessonTitle: "Bài 10"
+  });
+
+  const planId = db.saveGeneratedLessonPlan({
+    scheduleItemId: itemId,
+    subject: "Toán",
+    grade: 3,
+    lessonTitle: "Bài 10",
+    plan: { title: "Bài 10" }
+  });
+
+  assert.ok(db.getSchedule(sch.id));
+  assert.equal(db.getScheduleItems(sch.id).length, 1);
+  assert.ok(db.getGeneratedLessonPlan(planId));
+
+  db.deleteSchedule(sch.id);
+
+  assert.equal(db.getSchedule(sch.id), null);
+  assert.equal(db.getScheduleItems(sch.id).length, 0);
+  assert.equal(db.getGeneratedLessonPlan(planId), null);
+
+  db.close();
+});
+
+// 24. Phase 2.3: Canonical Subject Matching & Profile Overrides
+test("Phase 2.3 - Canonical Subject Matching & Profile Overrides", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "teacher_canonical_test_"));
+  const tmpDb = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const tmpStorage = new TeacherStorage(path.join(tmpDir, "storage"));
+  const deps = { db: tmpDb, storage: tmpStorage };
+
+  // 1. Kiểm tra saveSubjectTemplate tự động canonicalize subject
+  const savedTpl = tmpDb.saveSubjectTemplate({
+    subject: "Tiếng Việt(TC)",
+    gradeScope: "3",
+    name: "Mẫu TV Tăng Cường"
+  });
+  assert.equal(savedTpl.subject, "Tiếng Việt");
+  const retrieved = tmpDb.getSubjectTemplate(savedTpl.id);
+  assert.equal(retrieved.subject, "Tiếng Việt");
+
+  // 2. Kiểm tra updateTeachingProfile tự canonicalize keys trong subjectOverrides
+  const profRes = await mockApiCall("POST", "/api/teacher/profile", {
+    defaultGrade: 3,
+    subjectOverrides: {
+      "TNXH": "canh-dieu",
+      "T.Việt-TC": "chan-troi-sang-tao"
+    }
+  }, deps);
+  assert.equal(profRes.status, 200);
+  assert.equal(profRes.body.profile.subjectOverrides["Tự nhiên và Xã hội"], "canh-dieu");
+  assert.equal(profRes.body.profile.subjectOverrides["Tiếng Việt"], "chan-troi-sang-tao");
+
+  // 3. Tạo SGK với tên chuẩn và lịch dạy với tên viết tắt/biến thể
+  tmpDb.createTextbook({
+    bookSeriesId: "canh-dieu",
+    grade: 3,
+    subject: "Tự nhiên và Xã hội",
+    title: "TNXH 3 Cánh Diều",
+    indexStatus: "indexed"
+  });
+  tmpDb.saveSubjectTemplate({
+    subject: "Tự nhiên và Xã hội",
+    gradeScope: "3",
+    name: "Mẫu TNXH 3"
+  });
+
+  const sch = tmpDb.createSchedule({ weekNumber: 5 });
+  tmpDb.addScheduleItem(sch.id, {
+    dayOfWeek: "Hai",
+    periodNumber: 1,
+    subject: "TNXH",
+    lessonTitle: "Bài 1: Gia đình em"
+  });
+
+  const availRes = await mockApiCall("GET", `/api/teacher/schedules/${sch.id}/availability`, null, deps);
+  assert.equal(availRes.status, 200);
+  const it = availRes.body.items[0];
+  assert.equal(it.subject, "Tự nhiên và Xã hội");
+  assert.equal(it.rawSubject, "TNXH");
+  assert.equal(it.textbook.exists, true);
+  assert.equal(it.textbook.ready, true);
+  assert.equal(it.textbook.bookSeriesId, "canh-dieu");
+  assert.equal(it.template.available, true);
+  assert.equal(it.isReadyForGeneration, true);
+
+  tmpDb.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 25. Phase 2.3: Strict Integer Validation Across All Endpoints
+test("Phase 2.3 - Strict Integer Validation Across All Endpoints", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "teacher_intval_test_"));
+  const tmpDb = new TeacherDatabase(path.join(tmpDir, "test.db"));
+  const tmpStorage = new TeacherStorage(path.join(tmpDir, "storage"));
+  const deps = { db: tmpDb, storage: tmpStorage };
+
+  // POST /schedules: weekNumber số thực
+  const r1 = await mockApiCall("POST", "/api/teacher/schedules", { weekNumber: 1.5 }, deps);
+  assert.equal(r1.status, 400);
+  assert.equal(r1.body.code, "INVALID_SCHEDULE_ITEM");
+
+  // POST /schedules/:id/items: period_number số thực
+  const sch = tmpDb.createSchedule({ weekNumber: 1 });
+  const r2 = await mockApiCall("POST", `/api/teacher/schedules/${sch.id}/items`, {
+    period_number: 1.5,
+    subject: "Toán",
+    lesson_title: "Bài 1"
+  }, deps);
+  assert.equal(r2.status, 400);
+  assert.equal(r2.body.code, "INVALID_SCHEDULE_ITEM");
+
+  // POST /textbooks: grade số thực
+  const r3 = await mockApiCall("POST", "/api/teacher/textbooks", {
+    grade: 3.5,
+    subject: "Toán",
+    bookSeriesId: "ket-noi-tri-thuc",
+    title: "Toán 3"
+  }, deps);
+  assert.equal(r3.status, 400);
+  assert.equal(r3.body.code, "INVALID_GRADE");
+
+  // POST /textbooks: volume số thực
+  const r4 = await mockApiCall("POST", "/api/teacher/textbooks", {
+    grade: 3,
+    volume: 1.5,
+    subject: "Toán",
+    bookSeriesId: "ket-noi-tri-thuc",
+    title: "Toán 3"
+  }, deps);
+  assert.equal(r4.status, 400);
+  assert.equal(r4.body.code, "INVALID_VOLUME");
+
+  // POST /profile: defaultGrade số thực
+  const r5 = await mockApiCall("POST", "/api/teacher/profile", {
+    defaultGrade: 3.5
+  }, deps);
+  assert.equal(r5.status, 400);
+  assert.equal(r5.body.code, "INVALID_GRADE");
+
+  tmpDb.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });

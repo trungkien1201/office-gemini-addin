@@ -106,6 +106,23 @@ function getTemplateGradeSpecificity(gradeScope, targetGrade) {
 }
 
 /**
+ * Returns human-readable resolution type for template matching
+ */
+function getTemplateResolutionType(specificity, template) {
+  if (!template) return "none";
+  const isGeneral = Boolean(
+    (template.subject && (template.subject.toLowerCase().includes("chung") || template.subject === "general")) ||
+    (template.name && template.name.toLowerCase().includes("chung"))
+  );
+  if (isGeneral) return "general";
+  if (specificity === 4) return "exact-grade";
+  if (specificity === 3) return "range";
+  if (specificity === 2) return "education-level";
+  if (specificity === 1) return "all";
+  return "none";
+}
+
+/**
  * Validates a slug against ^[a-z0-9]+(?:-[a-z0-9]+)*$
  */
 function isValidSlug(slug) {
@@ -120,24 +137,24 @@ function normalizeSubjectName(rawSubject) {
   if (!rawSubject || typeof rawSubject !== "string") return "";
   const s = rawSubject.trim().replace(/\s+/g, " ");
 
-  // Tiếng Việt family (bao gồm Tiếng Việt( TC), T.Việt-TC, etc.)
-  if (/^(?:tiếng việt|t\.việt|tieng viet|t việt)(?:\s*\(.*?\)|-.*?)?$/i.test(s) || /luyện từ và câu|tập đọc|chính tả/i.test(s)) {
+  // Tiếng Việt family (bao gồm Tiếng Việt( TC), T.Việt-TC, T.Việt -TC, etc.)
+  if (/^(?:tiếng việt|t\.?\s*việt|tieng viet)(?:\s*\(.*?\)|[\s\-–—]+(?:tc|tăng cường).*?|[\s\-–—].*?)?$/i.test(s) || /^(?:luyện từ và câu|tập đọc|chính tả|kể chuyện)$/i.test(s)) {
     return "Tiếng Việt";
   }
-  // Toán family (bao gồm Toán (TC-AI), Toán(TC), etc.)
-  if (/^(?:toán|toan)(?:\s*\(.*?\)|-.*?)?$/i.test(s)) {
+  // Toán family (bao gồm Toán (TC-AI), Toán(TC), Toán - TC, etc.)
+  if (/^(?:toán|toan)(?:\s*\(.*?\)|[\s\-–—]+(?:tc|tăng cường|ai).*?|[\s\-–—].*?)?$/i.test(s)) {
     return "Toán";
   }
   // Tự nhiên và Xã hội family
-  if (/^(?:tnxh|tự nhiên và xã hội|tự nhiên & xã hội|tu nhien va xa hoi)$/i.test(s)) {
+  if (/^(?:tnxh|tự nhiên và xã hội|tự nhiên & xã hội|tu nhien va xa hoi)(?:\s*\(.*?\)|[\s\-–—].*?)?$/i.test(s)) {
     return "Tự nhiên và Xã hội";
   }
   // Hoạt động trải nghiệm family
-  if (/^(?:hđtn|hdtn|hoạt động trải nghiệm|hoat dong trai nghiem)$/i.test(s)) {
+  if (/^(?:hđtn|hdtn|hoạt động trải nghiệm|hoat dong trai nghiem)(?:\s*\(.*?\)|[\s\-–—].*?)?$/i.test(s)) {
     return "Hoạt động trải nghiệm";
   }
   // Đạo đức
-  if (/^(?:đạo đức|dao duc)$/i.test(s)) {
+  if (/^(?:đạo đức|dao duc)(?:\s*\(.*?\)|[\s\-–—].*?)?$/i.test(s)) {
     return "Đạo đức";
   }
   // Công nghệ
@@ -295,6 +312,7 @@ module.exports = {
   normalizeLessonTitle,
   templateAppliesToGrade,
   getTemplateGradeSpecificity,
+  getTemplateResolutionType,
   slugifyVietnamese,
   isValidSlug,
   normalizeSubjectName,
