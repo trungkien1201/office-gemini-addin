@@ -336,6 +336,192 @@ async function handleTeacherApi(req, res, pathname, serverConfig) {
     }
   }
 
+  // 7. Book Series
+  if (resource === "book-series") {
+    if (req.method === "GET") {
+      return sendJson(res, 200, { series: db.listBookSeries() });
+    }
+    if (req.method === "POST") {
+      const created = db.createBookSeries(req.body || {});
+      return sendJson(res, 201, { series: created });
+    }
+  }
+
+  // 8. Teaching Profile (Cấu hình lớp và bộ sách mặc định)
+  if (resource === "profile") {
+    if (req.method === "GET") {
+      return sendJson(res, 200, { profile: db.getTeachingProfile() });
+    }
+    if (req.method === "POST") {
+      const updated = db.updateTeachingProfile(req.body || {});
+      return sendJson(res, 200, { profile: updated });
+    }
+  }
+
+  // 9. Textbooks Library (Thư viện SGK)
+  if (resource === "textbooks") {
+    if (!id) {
+      if (req.method === "GET") {
+        const query = new URL(req.url, "http://localhost").searchParams;
+        const filter = {
+          bookSeriesId: query.get("bookSeriesId") || query.get("series") || undefined,
+          grade: query.get("grade") || undefined,
+          subject: query.get("subject") || undefined,
+          volume: query.get("volume") || undefined
+        };
+        return sendJson(res, 200, { textbooks: db.listTextbooks(filter) });
+      }
+      if (req.method === "POST") {
+        const body = req.body || {};
+        let pdfPath = body.pdfPath || "";
+        if (body.base64 && body.filename) {
+          const buffer = Buffer.from(body.base64.replace(/^data:.*?;base64,/, ""), "base64");
+          const safeFilename = `${Date.now()}_${path.basename(body.filename).replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+          pdfPath = storage.getTextbookPath(body.bookSeriesId || "common", body.grade || 1, body.subject || "general", safeFilename);
+          fs.writeFileSync(pdfPath, buffer);
+        }
+        const created = db.createTextbook({
+          bookSeriesId: body.bookSeriesId || "ket-noi-tri-thuc",
+          grade: Number(body.grade) || 1,
+          subject: body.subject || "Toán",
+          volume: body.volume !== undefined && body.volume !== null && body.volume !== "" ? Number(body.volume) : null,
+          title: body.title || `${body.subject} Lớp ${body.grade}`,
+          editionYear: body.editionYear ? Number(body.editionYear) : 2023,
+          publisher: body.publisher || "",
+          pdfPath: pdfPath,
+          pageCount: Number(body.pageCount) || 0,
+          indexStatus: body.indexStatus || (pdfPath ? "uploaded" : "pending")
+        });
+        return sendJson(res, 201, { textbook: created });
+      }
+    } else {
+      if (req.method === "GET") {
+        const tb = db.getTextbook(id);
+        if (!tb) return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa." });
+        const pages = db.getTextbookPages(id);
+        const lessons = db.getCatalogLessons(id);
+        return sendJson(res, 200, { textbook: tb, pages, lessons });
+      }
+      if (req.method === "DELETE") {
+        db.deleteTextbook(id);
+        return sendJson(res, 200, { success: true });
+      }
+    }
+  }
+
+  // 10. Subject Templates (Mẫu giáo án theo môn)
+  if (resource === "subject-templates") {
+    if (!id) {
+      if (req.method === "GET") {
+        return sendJson(res, 200, { templates: db.listSubjectTemplates() });
+      }
+      if (req.method === "POST") {
+        const body = req.body || {};
+        let docxPath = body.docxPath || "";
+        if (body.base64 && body.filename) {
+          const buffer = Buffer.from(body.base64.replace(/^data:.*?;base64,/, ""), "base64");
+          const safeFilename = `${Date.now()}_${path.basename(body.filename).replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+          docxPath = storage.getSubjectTemplatePath(body.subject || "general", safeFilename);
+          fs.writeFileSync(docxPath, buffer);
+        }
+        const created = db.saveSubjectTemplate({
+          subject: body.subject || "Toán",
+          gradeScope: body.gradeScope || "Tiểu học",
+          name: body.name || `Mẫu giáo án ${body.subject}`,
+          docxPath: docxPath,
+          isDefault: body.isDefault !== undefined ? (body.isDefault ? 1 : 0) : 1,
+          analyzed: body.analyzed || {}
+        });
+        return sendJson(res, 201, { template: created });
+      }
+    } else {
+      if (req.method === "GET") {
+        const tpl = db.getSubjectTemplate(id);
+        if (!tpl) return sendJson(res, 404, { error: "Không tìm thấy mẫu môn học." });
+        return sendJson(res, 200, { template: tpl });
+      }
+      if (req.method === "DELETE") {
+        db.deleteSubjectTemplate(id);
+        return sendJson(res, 200, { success: true });
+      }
+    }
+  }
+
+  // 11. Teaching Schedules (Kế hoạch dạy học tuần)
+  if (resource === "schedules") {
+    if (!id) {
+      if (req.method === "GET") {
+        return sendJson(res, 200, { schedules: db.listSchedules() });
+      }
+      if (req.method === "POST") {
+        const body = req.body || {};
+        let rawFilename = body.filename || "";
+        if (body.base64 && body.filename) {
+          const buffer = Buffer.from(body.base64.replace(/^data:.*?;base64,/, ""), "base64");
+          const safeFilename = `${Date.now()}_${path.basename(body.filename).replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+          const targetPath = storage.getSchedulePath(safeFilename);
+          fs.writeFileSync(targetPath, buffer);
+          rawFilename = body.filename;
+        }
+        const schedule = db.createSchedule({
+          weekNumber: Number(body.weekNumber) || 1,
+          startDate: body.startDate || "",
+          endDate: body.endDate || "",
+          rawFilename: rawFilename
+        });
+
+        if (Array.isArray(body.items)) {
+          for (const it of body.items) {
+            db.addScheduleItem(schedule.id, it);
+          }
+        }
+        return sendJson(res, 201, { schedule: db.getSchedule(schedule.id) });
+      }
+    } else {
+      if (!subResource) {
+        if (req.method === "GET") {
+          const sch = db.getSchedule(id);
+          if (!sch) return sendJson(res, 404, { error: "Không tìm thấy kế hoạch tuần." });
+          return sendJson(res, 200, { schedule: sch });
+        }
+        if (req.method === "DELETE") {
+          db.deleteSchedule(id);
+          return sendJson(res, 200, { success: true });
+        }
+      } else if (subResource === "items") {
+        if (!subId) {
+          if (req.method === "POST") {
+            const itemId = db.addScheduleItem(id, req.body || {});
+            return sendJson(res, 201, { itemId });
+          }
+        } else {
+          if (req.method === "PATCH" || req.method === "PUT") {
+            const updated = db.updateScheduleItem(subId, req.body || {});
+            return sendJson(res, 200, { item: updated });
+          }
+        }
+      }
+    }
+  }
+
+  // 12. Quick Overview Stats
+  if (resource === "overview") {
+    const profile = db.getTeachingProfile();
+    const textbooks = db.listTextbooks({ grade: profile.defaultGrade, bookSeriesId: profile.defaultBookSeriesId });
+    const templates = db.listSubjectTemplates();
+    const schedules = db.listSchedules();
+    const latestSchedule = schedules.length > 0 ? db.getSchedule(schedules[0].id) : null;
+    return sendJson(res, 200, {
+      profile,
+      stats: {
+        textbooksCount: textbooks.length,
+        templatesCount: templates.length,
+        schedulesCount: schedules.length,
+        latestWeek: latestSchedule ? latestSchedule.week_number : null
+      }
+    });
+  }
+
   return sendJson(res, 404, { error: "Không tìm thấy API yêu cầu." });
 }
 
