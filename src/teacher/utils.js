@@ -63,9 +63,10 @@ function templateAppliesToGrade(gradeScope, targetGrade) {
     return grade >= 10 && grade <= 12;
   }
 
-  // Exact number
-  if (/^\d+$/.test(scope)) {
-    return Number(scope) === grade;
+  // Exact number or "Lớp 3"
+  const exactMatch = scope.match(/^(?:lớp|lop|khối|khoi)?\s*(\d+)$/);
+  if (exactMatch) {
+    return Number(exactMatch[1]) === grade;
   }
 
   // Range: "1-5" or "1..5"
@@ -81,7 +82,7 @@ function templateAppliesToGrade(gradeScope, targetGrade) {
 
 /**
  * Calculates grade specificity score for template ranking:
- * 4: Exact grade match (e.g. grade_scope = "3")
+ * 4: Exact grade match (e.g. grade_scope = "3" hoặc "Lớp 3")
  * 3: Explicit numeric range (e.g. "1-5", "1-3")
  * 2: Educational level (e.g. "Tiểu học", "THCS")
  * 1: All / global / empty (e.g. "all", "*", "")
@@ -92,7 +93,7 @@ function getTemplateGradeSpecificity(gradeScope, targetGrade) {
   if (!gradeScope || gradeScope === "all" || gradeScope === "*") return 1;
 
   const scope = String(gradeScope).trim().toLowerCase();
-  if (/^\d+$/.test(scope)) {
+  if (/^(?:lớp|lop|khối|khoi)?\s*\d+$/.test(scope)) {
     return 4; // Exact single grade match
   }
   if (/^\d+\s*[-..]\s*\d+$/.test(scope)) {
@@ -307,6 +308,28 @@ function escapeAttribute(str) {
     .replace(/>/g, "&gt;");
 }
 
+/**
+ * Safe text normalization for textbook pages.
+ * - Unicode NFC normalization
+ * - Replaces non-breaking spaces (\u00a0) with regular spaces
+ * - Normalizes line endings (\r\n -> \n)
+ * - Collapses excessive horizontal whitespace
+ * - Trims leading and trailing whitespace
+ */
+function normalizeTextbookPageText(text) {
+  if (!text || typeof text !== "string") return "";
+  let norm = text.normalize("NFC");
+  // Replace non-breaking space and other unicode space variants
+  norm = norm.replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, " ");
+  // Normalize line endings
+  norm = norm.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  // Collapse excessive horizontal spaces on each line
+  norm = norm.split("\n").map(line => line.replace(/[ \t]+/g, " ").trim()).join("\n");
+  // Collapse more than 2 consecutive newlines to 2
+  norm = norm.replace(/\n{3,}/g, "\n\n");
+  return norm.trim();
+}
+
 module.exports = {
   normalizePeriodLabel,
   normalizeLessonTitle,
@@ -319,6 +342,7 @@ module.exports = {
   sanitizeUploadFilename,
   validateFileSignature,
   getTextbookStatusPresentation,
+  normalizeTextbookPageText,
   escapeHtml,
   escapeAttribute
 };

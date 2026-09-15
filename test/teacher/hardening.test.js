@@ -187,7 +187,7 @@ test("Phase 2.1 - Database Migration: PRAGMA user_version = 3 và các cột met
   const db = new TeacherDatabase(":memory:");
   const ver = db.db.prepare("PRAGMA user_version").get().user_version;
   assert.equal(ver, DB_SCHEMA_VERSION);
-  assert.equal(ver, 3);
+  assert.ok(ver >= 3);
 
   const schCols = db.getTableColumns("teaching_schedules");
   assert.ok(schCols.includes("raw_path"));
@@ -605,27 +605,34 @@ test("Phase 2.2 - Legacy Database Migration: retrofit ON DELETE CASCADE cho data
     INSERT INTO lesson_catalog (id, textbook_id, lesson_number, title, normalized_title, start_page, end_page) VALUES ('c-1', 'tb-1', 1, 'Bài 1', 'bai 1', 1, 2);
     INSERT INTO teaching_schedules (id, week_number) VALUES ('sch-1', 1);
     INSERT INTO teaching_schedule_items (id, schedule_id, period_number, subject, lesson_title) VALUES ('it-1', 'sch-1', 1, 'Toán', 'Bài 1');
+    INSERT INTO generated_lesson_plans (id, schedule_item_id, subject, grade, lesson_title, plan_json) VALUES ('plan-1', 'it-1', 'Toán', 3, 'Bài 1', '{"title":"Bài 1"}');
   `);
   rawDb.close();
 
   const upgradedDb = new TeacherDatabase(dbFile);
   const version = upgradedDb.db.prepare("PRAGMA user_version").get().user_version;
-  assert.equal(version, 3);
+  assert.equal(version, DB_SCHEMA_VERSION);
+
+  // FK check sạch
+  const violations = upgradedDb.db.prepare("PRAGMA foreign_key_check;").all();
+  assert.equal(violations.length, 0);
 
   assert.equal(upgradedDb.getTextbook("tb-1").title, "Toán 3");
   assert.equal(upgradedDb.getTextbookPages("tb-1").length, 1);
   assert.equal(upgradedDb.getCatalogLessons("tb-1").length, 1);
   assert.equal(upgradedDb.getSchedule("sch-1").items.length, 1);
+  assert.ok(upgradedDb.getGeneratedLessonPlan("plan-1"));
 
   // Xóa textbook -> cascade xóa trang và catalog
   upgradedDb.deleteTextbook("tb-1");
   assert.equal(upgradedDb.getTextbookPages("tb-1").length, 0);
   assert.equal(upgradedDb.getCatalogLessons("tb-1").length, 0);
 
-  // Xóa schedule -> cascade xóa items
+  // Xóa schedule -> cascade xóa items và generated_lesson_plans
   upgradedDb.deleteSchedule("sch-1");
   const remainingItems = upgradedDb.db.prepare("SELECT * FROM teaching_schedule_items WHERE schedule_id = ?").all("sch-1");
   assert.equal(remainingItems.length, 0);
+  assert.equal(upgradedDb.getGeneratedLessonPlan("plan-1"), null);
 
   upgradedDb.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -635,7 +642,7 @@ test("Phase 2.2 - Legacy Database Migration: retrofit ON DELETE CASCADE cho data
 test("Phase 2.2 - Atomic Migration Rollback on Failure: rollback an toàn khi migration lỗi", () => {
   const dbInstance = new TeacherDatabase(":memory:");
   const initialVersion = dbInstance.db.prepare("PRAGMA user_version").get().user_version;
-  assert.equal(initialVersion, 3);
+  assert.equal(initialVersion, DB_SCHEMA_VERSION);
 
   assert.throws(() => {
     dbInstance.executeAtomicMigration(initialVersion + 1, () => {
@@ -1031,11 +1038,11 @@ test("Phase 2.3 - Atomic Migration Rollback on Foreign Key Violation", () => {
   const tmpDb = new TeacherDatabase(path.join(tmpDir, "test.db"));
 
   const verBefore = tmpDb.db.prepare("PRAGMA user_version").get().user_version;
-  assert.equal(verBefore, 3);
+  assert.equal(verBefore, DB_SCHEMA_VERSION);
 
   let threw = false;
   try {
-    tmpDb.executeAtomicMigration(4, () => {
+    tmpDb.executeAtomicMigration(verBefore + 1, () => {
       // Chèn bản ghi mồ côi vào textbook_pages (tham chiếu tới textbook_id không tồn tại)
       tmpDb.db.prepare(`
         INSERT INTO textbook_pages (id, textbook_id, page_number)
@@ -1049,7 +1056,7 @@ test("Phase 2.3 - Atomic Migration Rollback on Foreign Key Violation", () => {
   assert.equal(threw, true, "executeAtomicMigration phải ném lỗi khi có vi phạm FK");
 
   const verAfter = tmpDb.db.prepare("PRAGMA user_version").get().user_version;
-  assert.equal(verAfter, 3, "user_version phải giữ nguyên là 3 sau khi rollback");
+  assert.equal(verAfter, verBefore, "user_version phải giữ nguyên sau khi rollback");
 
   const orphan = tmpDb.db.prepare("SELECT * FROM textbook_pages WHERE id = 'orphan-page-1'").get();
   assert.equal(orphan, undefined, "Bản ghi mồ côi phải bị rollback hoàn toàn");
@@ -1209,4 +1216,49 @@ test("Phase 2.3 - Strict Integer Validation Across All Endpoints", async () => {
 
   tmpDb.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+// 26. Preflight 0.1: Template Wrong-Grade Fallback Prevention (Cases A, B, C, D)
+test("Preflight 0.1 - Template Wrong-Grade Fallback Prevention (Cases A, B, C, D)", () => {
+  // Case A: Tiếng Việt grade_scope=1, query grade=3 -> null (khi không có general phù hợp)
+  {
+    const db = new TeacherDatabase(":memory:");
+    db.saveSubjectTemplate({ subject: "Tiếng Việt", gradeScope: "1", name: "Mẫu TV Lớp 1" });
+    const res = db.getSubjectTemplateBySubject("Tiếng Việt", 3);
+    assert.equal(res, null, "Không được fallback lấy mẫu lớp 1 cho truy vấn lớp 3");
+    db.close();
+  }
+
+  // Case B: Tiếng Việt grade_scope=1, General grade_scope=all, query grade=3 -> general
+  {
+    const db = new TeacherDatabase(":memory:");
+    db.saveSubjectTemplate({ subject: "Tiếng Việt", gradeScope: "1", name: "Mẫu TV Lớp 1" });
+    db.saveSubjectTemplate({ subject: "chung", gradeScope: "all", name: "Mẫu Chung Toàn Cấp" });
+    const res = db.getSubjectTemplateBySubject("Tiếng Việt", 3);
+    assert.ok(res, "Phải fallback sang mẫu chung phù hợp khối lớp");
+    assert.equal(res.name, "Mẫu Chung Toàn Cấp");
+    db.close();
+  }
+
+  // Case C: Tiếng Việt grade_scope=1, General grade_scope=1, query grade=3 -> null
+  {
+    const db = new TeacherDatabase(":memory:");
+    db.saveSubjectTemplate({ subject: "Tiếng Việt", gradeScope: "1", name: "Mẫu TV Lớp 1" });
+    db.saveSubjectTemplate({ subject: "chung", gradeScope: "1", name: "Mẫu Chung Lớp 1" });
+    const res = db.getSubjectTemplateBySubject("Tiếng Việt", 3);
+    assert.equal(res, null, "Mẫu chung grade_scope=1 không được áp dụng cho lớp 3");
+    db.close();
+  }
+
+  // Case D: Tiếng Việt grade_scope=3, query grade=3 -> exact template
+  {
+    const db = new TeacherDatabase(":memory:");
+    db.saveSubjectTemplate({ subject: "Tiếng Việt", gradeScope: "1", name: "Mẫu TV Lớp 1" });
+    db.saveSubjectTemplate({ subject: "Tiếng Việt", gradeScope: "3", name: "Mẫu TV Chuẩn Lớp 3" });
+    db.saveSubjectTemplate({ subject: "chung", gradeScope: "all", name: "Mẫu Chung Toàn Cấp" });
+    const res = db.getSubjectTemplateBySubject("Tiếng Việt", 3);
+    assert.ok(res);
+    assert.equal(res.name, "Mẫu TV Chuẩn Lớp 3");
+    db.close();
+  }
 });

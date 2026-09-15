@@ -10,6 +10,7 @@ const { processSourceFile } = require("./pdfProcessor");
 const { getTeacherAiService, setSessionKeys, getSessionKeys } = require("./aiService");
 const { exportLessonPlanDocx } = require("./docxExporter");
 const { exportSlideDeckPptx } = require("./pptxExporter");
+const { TextbookIndexer, activeIndexingLocks } = require("./textbooks");
 const {
   sanitizeUploadFilename,
   validateFileSignature,
@@ -512,16 +513,95 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         }
       }
     } else {
-      if (req.method === "GET") {
+      if (!subResource) {
+        if (req.method === "GET") {
+          const tb = db.getTextbook(id);
+          if (!tb) return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa.", code: "NOT_FOUND" });
+          const pages = db.getTextbookPages(id);
+          const lessons = db.getCatalogLessons(id);
+          return sendJson(res, 200, { textbook: tb, pages, lessons });
+        }
+        if (req.method === "DELETE") {
+          db.deleteTextbook(id);
+          return sendJson(res, 200, { success: true });
+        }
+      } else if (subResource === "index") {
+        if (req.method === "POST") {
+          const tb = db.getTextbook(id);
+          if (!tb) return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa.", code: "NOT_FOUND" });
+          if (!tb.pdf_path || !fs.existsSync(tb.pdf_path)) {
+            return sendJson(res, 400, { error: "Tệp PDF của sách giáo khoa không tồn tại trên ổ đĩa.", code: "FILE_NOT_FOUND" });
+          }
+          if (tb.index_status === "indexing" || activeIndexingLocks.has(id)) {
+            return sendJson(res, 409, { error: "Sách giáo khoa đang trong tiến trình lập chỉ mục.", code: "TEXTBOOK_ALREADY_INDEXING" });
+          }
+
+          const job = db.createJob(id, "index_textbook");
+          const indexer = dependencies.indexer || new TextbookIndexer({ db, storage });
+
+          queue.runJob(job.id, "index_textbook", async (progress) => {
+            return await indexer.indexTextbook(id, {
+              renderImages: req.body && req.body.renderImages,
+              ocrProvider: dependencies.ocrProvider,
+              progressCallback: (pct, msg) => progress(pct, msg),
+              isCancelled: () => queue.isCancelled(job.id)
+            });
+          });
+
+          return sendJson(res, 202, {
+            ok: true,
+            jobId: job.id,
+            textbookId: id,
+            status: "indexing",
+            message: "Đã khởi chạy tiến trình lập chỉ mục SGK thành công."
+          });
+        }
+      } else if (subResource === "pages") {
         const tb = db.getTextbook(id);
         if (!tb) return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa.", code: "NOT_FOUND" });
-        const pages = db.getTextbookPages(id);
-        const lessons = db.getCatalogLessons(id);
-        return sendJson(res, 200, { textbook: tb, pages, lessons });
-      }
-      if (req.method === "DELETE") {
-        db.deleteTextbook(id);
-        return sendJson(res, 200, { success: true });
+
+        if (!subId) {
+          if (req.method === "GET") {
+            const query = new URL(req.url, "http://localhost").searchParams;
+            const q = query.get("q");
+            if (q) {
+              const limit = Math.min(50, Math.max(1, parseInt(query.get("limit"), 10) || 10));
+              const results = db.searchTextbookPagesFts(id, q, limit);
+              return sendJson(res, 200, { query: q, results });
+            }
+            const page = Math.max(1, parseInt(query.get("page"), 10) || 1);
+            const pageSize = Math.min(100, Math.max(1, parseInt(query.get("pageSize") || query.get("limit"), 10) || 20));
+            const paginated = db.getTextbookPagesPaginated(id, page, pageSize);
+            return sendJson(res, 200, paginated);
+          }
+        } else {
+          if (req.method === "GET") {
+            const pageNum = parseInt(subId, 10);
+            if (!Number.isInteger(pageNum) || pageNum < 1) {
+              return sendJson(res, 400, { error: "Số trang phải là số nguyên dương (> 0).", code: "INVALID_PAGE_NUMBER" });
+            }
+            const page = db.getTextbookPageByNumber(id, pageNum);
+            if (!page) {
+              return sendJson(res, 404, { error: "Không tìm thấy trang sách yêu cầu.", code: "NOT_FOUND" });
+            }
+            return sendJson(res, 200, { page });
+          }
+        }
+      } else if (subResource === "status") {
+        if (req.method === "GET") {
+          const tb = db.getTextbook(id);
+          if (!tb) return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa.", code: "NOT_FOUND" });
+          return sendJson(res, 200, {
+            textbookId: tb.id,
+            indexStatus: tb.index_status,
+            pageCount: tb.page_count,
+            indexError: tb.index_error,
+            indexStartedAt: tb.index_started_at,
+            indexCompletedAt: tb.index_completed_at,
+            indexerVersion: tb.indexer_version,
+            isIndexing: activeIndexingLocks.has(id)
+          });
+        }
       }
     }
   }

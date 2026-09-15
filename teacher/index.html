@@ -463,6 +463,34 @@
     </div>
   </div>
 
+  <!-- ==================== MODAL: XEM CÁC TRANG SGK ==================== -->
+  <div id="modal-view-textbook-pages" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width: 720px; max-height: 85vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <h3 id="modal-textbook-pages-title">📖 Các trang sách giáo khoa</h3>
+        <button class="btn-close" onclick="closeModal('modal-view-textbook-pages')">&times;</button>
+      </div>
+      <div class="modal-body" style="overflow-y: auto; flex: 1;">
+        <div style="display: flex; gap: 8px; margin-bottom: 12px;">
+          <input type="text" id="input-search-textbook-pages" class="form-control" placeholder="Tìm từ khóa trong nội dung sách..." />
+          <button id="btn-search-textbook-pages" class="btn btn-outline btn-sm">Tìm kiếm</button>
+          <button id="btn-clear-search-pages" class="btn btn-outline btn-sm">Xem tất cả</button>
+        </div>
+        <div id="textbook-pages-list">
+          <!-- Danh sách trang -->
+        </div>
+        <div id="textbook-pages-pagination" style="display: flex; justify-content: space-between; align-items: center; margin-top: 12px;">
+          <button id="btn-prev-textbook-page" class="btn btn-outline btn-sm">← Trang trước</button>
+          <span id="textbook-pages-counter" style="font-size: 13px; color: var(--text-muted);"></span>
+          <button id="btn-next-textbook-page" class="btn btn-outline btn-sm">Trang sau →</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline btn-sm" onclick="closeModal('modal-view-textbook-pages')">Đóng</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div id="toast-container" class="toast-container"></div>
 

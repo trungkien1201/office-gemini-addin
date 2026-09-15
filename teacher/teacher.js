@@ -192,19 +192,44 @@ async function loadTextbooks() {
       const statusInfo = getTextbookStatusPresentation(tb.index_status);
       const statusBadge = `<span class="${escapeAttribute(statusInfo.className)}">${escapeHtml(statusInfo.label)}</span>`;
 
+      let actionButtons = "";
+      if (tb.index_status === "uploaded") {
+        actionButtons += `<button class="btn btn-primary btn-sm btn-index-textbook" data-id="${escapeAttribute(tb.id)}" title="Lập chỉ mục">⚡ Đọc &amp; Index</button> `;
+      } else if (tb.index_status === "indexing") {
+        actionButtons += `<button class="btn btn-secondary btn-sm" disabled title="Đang xử lý">⏳ Đang đọc...</button> `;
+      } else if (tb.index_status === "error") {
+        actionButtons += `<button class="btn btn-warning btn-sm btn-index-textbook" data-id="${escapeAttribute(tb.id)}" title="Thử lại index">🔄 Thử lại</button> `;
+      } else if (tb.index_status === "indexed") {
+        actionButtons += `<button class="btn btn-outline btn-sm btn-view-textbook-pages" data-id="${escapeAttribute(tb.id)}" data-title="${escapeAttribute(tb.title)}" title="Xem nội dung các trang">📖 Xem</button> `;
+        actionButtons += `<button class="btn btn-outline btn-sm btn-index-textbook" data-id="${escapeAttribute(tb.id)}" title="Lập chỉ mục lại">🔄</button> `;
+      }
+      actionButtons += `<button class="btn btn-outline btn-sm btn-del-textbook" data-id="${escapeAttribute(tb.id)}" title="Xóa sách">🗑</button>`;
+
       return `
-        <tr>
+        <tr data-textbook-row="${escapeAttribute(tb.id)}">
           <td><strong>${escapeHtml(tb.subject)}</strong></td>
           <td>${volText}</td>
           <td>${escapeHtml(tb.title)}</td>
           <td>${tb.page_count ? escapeHtml(tb.page_count) + " trang" : "-"}</td>
           <td>${statusBadge}</td>
-          <td style="text-align: right;">
-            <button class="btn btn-outline btn-sm btn-del-textbook" data-id="${escapeAttribute(tb.id)}" title="Xóa sách">🗑</button>
+          <td style="text-align: right; white-space: nowrap;">
+            ${actionButtons}
           </td>
         </tr>
       `;
     }).join("");
+
+    tbody.querySelectorAll(".btn-index-textbook").forEach(btn => {
+      btn.addEventListener("click", () => {
+        startIndexingTextbook(btn.getAttribute("data-id"));
+      });
+    });
+
+    tbody.querySelectorAll(".btn-view-textbook-pages").forEach(btn => {
+      btn.addEventListener("click", () => {
+        openViewTextbookPages(btn.getAttribute("data-id"), btn.getAttribute("data-title"));
+      });
+    });
 
     tbody.querySelectorAll(".btn-del-textbook").forEach(btn => {
       btn.addEventListener("click", () => {
@@ -213,6 +238,170 @@ async function loadTextbooks() {
     });
   } catch (err) {
     tbody.innerHTML = `<tr><td colspan="6" class="text-center text-danger">Lỗi nạp danh sách SGK: ${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+async function startIndexingTextbook(textbookId) {
+  try {
+    showToast("info", "Đang khởi chạy tiến trình đọc và lập chỉ mục SGK...");
+    const res = await apiCall(`/api/teacher/textbooks/${textbookId}/index`, "POST");
+    showToast("success", "Đã khởi chạy tiến trình index.");
+    await pollTextbookJob(res.jobId, textbookId);
+  } catch (err) {
+    showToast("error", "Lỗi lập chỉ mục: " + err.message);
+  }
+}
+
+async function pollTextbookJob(jobId, textbookId) {
+  await loadTextbooks();
+  const timer = setInterval(async () => {
+    try {
+      const jobRes = await apiCall(`/api/teacher/jobs/${jobId}`);
+      const job = jobRes.job;
+      if (!job) {
+        clearInterval(timer);
+        return;
+      }
+      if (job.status === "completed") {
+        clearInterval(timer);
+        const count = job.result && job.result.pageCount ? `${job.result.pageCount} trang` : "";
+        showToast("success", `Hoàn thành index SGK ${count}!`);
+        await loadTextbooks();
+        await loadOverview();
+        if (TeacherState.activeSchedule) {
+          await refreshScheduleAvailability(TeacherState.activeSchedule.id);
+          renderSchedulePreview(TeacherState.activeSchedule);
+        }
+      } else if (job.status === "failed") {
+        clearInterval(timer);
+        showToast("error", "Lập chỉ mục thất bại: " + (job.error || job.message || "Lỗi không xác định"));
+        await loadTextbooks();
+      } else if (job.status === "cancelled") {
+        clearInterval(timer);
+        showToast("warning", "Tác vụ lập chỉ mục đã bị hủy.");
+        await loadTextbooks();
+      } else {
+        const row = document.querySelector(`[data-textbook-row="${textbookId}"]`);
+        if (row) {
+          const badge = row.querySelector(".badge-status");
+          if (badge) {
+            badge.className = "badge-status badge-warning";
+            badge.textContent = `🔄 Đang index ${job.progress || 0}%`;
+          }
+        }
+      }
+    } catch (_) {
+      clearInterval(timer);
+    }
+  }, 1200);
+}
+
+let viewingTextbookId = null;
+let viewingPage = 1;
+let viewingTotalPages = 1;
+
+async function openViewTextbookPages(textbookId, title) {
+  viewingTextbookId = textbookId;
+  viewingPage = 1;
+  const titleEl = document.getElementById("modal-textbook-pages-title");
+  if (titleEl) titleEl.textContent = `📖 Các trang: ${title || textbookId}`;
+  const inputSearch = document.getElementById("input-search-textbook-pages");
+  if (inputSearch) inputSearch.value = "";
+  openModal("modal-view-textbook-pages");
+  await fetchAndRenderPages(1);
+}
+
+async function fetchAndRenderPages(page = 1) {
+  if (!viewingTextbookId) return;
+  const listEl = document.getElementById("textbook-pages-list");
+  const counterEl = document.getElementById("textbook-pages-counter");
+  const btnPrev = document.getElementById("btn-prev-textbook-page");
+  const btnNext = document.getElementById("btn-next-textbook-page");
+
+  if (listEl) listEl.innerHTML = '<div class="text-center text-muted" style="padding: 20px;">Đang tải nội dung các trang...</div>';
+
+  try {
+    const data = await apiCall(`/api/teacher/textbooks/${viewingTextbookId}/pages?page=${page}&pageSize=10`);
+    viewingPage = data.page || 1;
+    viewingTotalPages = data.totalPages || 1;
+
+    if (counterEl) {
+      counterEl.textContent = `Trang ${viewingPage} / ${viewingTotalPages} (Tổng ${data.total} trang)`;
+    }
+    if (btnPrev) btnPrev.disabled = viewingPage <= 1;
+    if (btnNext) btnNext.disabled = viewingPage >= viewingTotalPages;
+
+    if (!data.pages || data.pages.length === 0) {
+      if (listEl) listEl.innerHTML = '<div class="text-center text-muted" style="padding: 20px;">Chưa có dữ liệu trang nào được lập chỉ mục.</div>';
+      return;
+    }
+
+    if (listEl) {
+      listEl.innerHTML = data.pages.map(p => {
+        const excerpt = p.raw_text ? escapeHtml(p.raw_text.substring(0, 300)) + (p.raw_text.length > 300 ? "..." : "") : "<i>(Trang không có chữ hoặc chỉ chứa ảnh)</i>";
+        const ocrBadge = p.ocr_applied ? '<span class="badge-status badge-warning" style="font-size: 11px;">OCR</span>' : '<span class="badge-status badge-success" style="font-size: 11px;">Native Text</span>';
+        return `
+          <div style="border: 1px solid var(--border-color, #e0e0e0); border-radius: 6px; padding: 10px; margin-bottom: 8px; background: var(--bg-card, #fff);">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+              <strong>Trang ${p.page_number}</strong>
+              ${ocrBadge}
+            </div>
+            <div style="font-size: 13px; color: var(--text-color, #333); white-space: pre-wrap; max-height: 120px; overflow-y: auto; line-height: 1.5; background: #fafafa; padding: 8px; border-radius: 4px;">${excerpt}</div>
+          </div>
+        `;
+      }).join("");
+    }
+  } catch (err) {
+    if (listEl) listEl.innerHTML = `<div class="text-center text-danger" style="padding: 20px;">Lỗi tải trang: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function searchTextbookPages() {
+  if (!viewingTextbookId) return;
+  const inputSearch = document.getElementById("input-search-textbook-pages");
+  const q = inputSearch ? inputSearch.value.trim() : "";
+  if (!q) {
+    await fetchAndRenderPages(1);
+    return;
+  }
+
+  const listEl = document.getElementById("textbook-pages-list");
+  const counterEl = document.getElementById("textbook-pages-counter");
+  const btnPrev = document.getElementById("btn-prev-textbook-page");
+  const btnNext = document.getElementById("btn-next-textbook-page");
+
+  if (btnPrev) btnPrev.disabled = true;
+  if (btnNext) btnNext.disabled = true;
+  if (listEl) listEl.innerHTML = `<div class="text-center text-muted" style="padding: 20px;">Đang tìm kiếm "${escapeHtml(q)}"...</div>`;
+
+  try {
+    const data = await apiCall(`/api/teacher/textbooks/${viewingTextbookId}/pages?q=${encodeURIComponent(q)}`);
+    const results = data.results || [];
+    if (counterEl) {
+      counterEl.textContent = `Tìm thấy ${results.length} kết quả`;
+    }
+
+    if (results.length === 0) {
+      if (listEl) listEl.innerHTML = `<div class="text-center text-muted" style="padding: 20px;">Không tìm thấy kết quả phù hợp cho "${escapeHtml(q)}".</div>`;
+      return;
+    }
+
+    if (listEl) {
+      listEl.innerHTML = results.map(p => {
+        const snippet = p.match_snippet || (p.raw_text ? escapeHtml(p.raw_text.substring(0, 200)) : "");
+        return `
+          <div style="border: 1px solid var(--border-color, #e0e0e0); border-radius: 6px; padding: 10px; margin-bottom: 8px; background: var(--bg-card, #fff);">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+              <strong>Trang ${p.page_number}</strong>
+              <span class="badge-status badge-success" style="font-size: 11px;">Khớp FTS</span>
+            </div>
+            <div style="font-size: 13px; line-height: 1.5; background: #fafafa; padding: 8px; border-radius: 4px;">...${snippet}...</div>
+          </div>
+        `;
+      }).join("");
+    }
+  } catch (err) {
+    if (listEl) listEl.innerHTML = `<div class="text-center text-danger" style="padding: 20px;">Lỗi tìm kiếm: ${escapeHtml(err.message)}</div>`;
   }
 }
 
@@ -869,6 +1058,44 @@ document.addEventListener("DOMContentLoaded", function () {
       } catch (err) {
         showToast("error", "Lỗi tải lên mẫu: " + err.message);
       }
+    });
+  }
+
+  // Textbook Pages Viewer Controls
+  const btnSearchPages = document.getElementById("btn-search-textbook-pages");
+  if (btnSearchPages) {
+    btnSearchPages.addEventListener("click", () => searchTextbookPages());
+  }
+
+  const inputSearchPages = document.getElementById("input-search-textbook-pages");
+  if (inputSearchPages) {
+    inputSearchPages.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        searchTextbookPages();
+      }
+    });
+  }
+
+  const btnClearSearchPages = document.getElementById("btn-clear-search-pages");
+  if (btnClearSearchPages) {
+    btnClearSearchPages.addEventListener("click", () => {
+      if (inputSearchPages) inputSearchPages.value = "";
+      fetchAndRenderPages(1);
+    });
+  }
+
+  const btnPrevPage = document.getElementById("btn-prev-textbook-page");
+  if (btnPrevPage) {
+    btnPrevPage.addEventListener("click", () => {
+      if (viewingPage > 1) fetchAndRenderPages(viewingPage - 1);
+    });
+  }
+
+  const btnNextPage = document.getElementById("btn-next-textbook-page");
+  if (btnNextPage) {
+    btnNextPage.addEventListener("click", () => {
+      if (viewingPage < viewingTotalPages) fetchAndRenderPages(viewingPage + 1);
     });
   }
 

@@ -14,7 +14,7 @@ const {
   isValidSlug
 } = require("./utils");
 
-const DB_SCHEMA_VERSION = 3;
+const DB_SCHEMA_VERSION = 4;
 
 class TeacherDatabase {
   constructor(dbPath) {
@@ -54,6 +54,13 @@ class TeacherDatabase {
         this.migration_2_to_3();
       });
       currentVersion = 3;
+    }
+
+    if (currentVersion < 4) {
+      this.executeAtomicMigration(4, () => {
+        this.migration_3_to_4();
+      });
+      currentVersion = 4;
     }
   }
 
@@ -211,6 +218,10 @@ class TeacherDatabase {
         page_count INTEGER DEFAULT 0,
         index_status TEXT DEFAULT 'pending',
         uploaded_at TEXT,
+        index_error TEXT,
+        index_started_at TEXT,
+        index_completed_at TEXT,
+        indexer_version TEXT,
         FOREIGN KEY(book_series_id) REFERENCES book_series(id) ON DELETE CASCADE
       );
 
@@ -537,6 +548,22 @@ class TeacherDatabase {
       DROP TABLE generated_lesson_plans;
       ALTER TABLE new_generated_lesson_plans RENAME TO generated_lesson_plans;
     `);
+  }
+
+  migration_3_to_4() {
+    const cols = this.getTableColumns("textbooks");
+    if (!cols.includes("index_error")) {
+      this.db.exec("ALTER TABLE textbooks ADD COLUMN index_error TEXT;");
+    }
+    if (!cols.includes("index_started_at")) {
+      this.db.exec("ALTER TABLE textbooks ADD COLUMN index_started_at TEXT;");
+    }
+    if (!cols.includes("index_completed_at")) {
+      this.db.exec("ALTER TABLE textbooks ADD COLUMN index_completed_at TEXT;");
+    }
+    if (!cols.includes("indexer_version")) {
+      this.db.exec("ALTER TABLE textbooks ADD COLUMN indexer_version TEXT;");
+    }
   }
 
   getTableColumns(tableName) {
@@ -996,12 +1023,25 @@ class TeacherDatabase {
     const pageCount = updates.page_count !== undefined ? Number(updates.page_count) : (updates.pageCount !== undefined ? Number(updates.pageCount) : current.page_count);
     const indexStatus = updates.index_status !== undefined ? updates.index_status : (updates.indexStatus !== undefined ? updates.indexStatus : current.index_status);
     const pdfPath = updates.pdf_path !== undefined ? updates.pdf_path : (updates.pdfPath !== undefined ? updates.pdfPath : current.pdf_path);
+    const indexError = updates.index_error !== undefined ? updates.index_error : (updates.indexError !== undefined ? updates.indexError : current.index_error);
+    const indexStartedAt = updates.index_started_at !== undefined ? updates.index_started_at : (updates.indexStartedAt !== undefined ? updates.indexStartedAt : current.index_started_at);
+    const indexCompletedAt = updates.index_completed_at !== undefined ? updates.index_completed_at : (updates.indexCompletedAt !== undefined ? updates.indexCompletedAt : current.index_completed_at);
+    const indexerVersion = updates.indexer_version !== undefined ? updates.indexer_version : (updates.indexerVersion !== undefined ? updates.indexerVersion : current.indexer_version);
 
     this.db.prepare(`
-      UPDATE textbooks SET title = ?, page_count = ?, index_status = ?, pdf_path = ?
+      UPDATE textbooks SET
+        title = ?, page_count = ?, index_status = ?, pdf_path = ?,
+        index_error = ?, index_started_at = ?, index_completed_at = ?, indexer_version = ?
       WHERE id = ?
-    `).run(title, pageCount, indexStatus, pdfPath, id);
+    `).run(title, pageCount, indexStatus, pdfPath, indexError, indexStartedAt, indexCompletedAt, indexerVersion, id);
     return this.getTextbook(id);
+  }
+
+  clearTextbookPages(textbookId) {
+    this.db.prepare("DELETE FROM textbook_pages WHERE textbook_id = ?").run(textbookId);
+    try {
+      this.db.prepare("DELETE FROM fts_textbook_pages WHERE textbook_id = ?").run(String(textbookId));
+    } catch (_) {}
   }
 
   deleteTextbook(id) {
@@ -1065,6 +1105,31 @@ class TeacherDatabase {
     return this.db.prepare(`
       SELECT * FROM textbook_pages WHERE textbook_id = ? ORDER BY page_number ASC
     `).all(textbookId);
+  }
+
+  getTextbookPagesPaginated(textbookId, page = 1, pageSize = 20) {
+    const p = Math.max(1, Number(page) || 1);
+    const ps = Math.max(1, Math.min(100, Number(pageSize) || 20));
+    const offset = (p - 1) * ps;
+    const totalRow = this.db.prepare("SELECT COUNT(*) as count FROM textbook_pages WHERE textbook_id = ?").get(textbookId);
+    const total = totalRow ? totalRow.count : 0;
+    const rows = this.db.prepare(`
+      SELECT * FROM textbook_pages
+      WHERE textbook_id = ?
+      ORDER BY page_number ASC
+      LIMIT ? OFFSET ?
+    `).all(textbookId, ps, offset);
+    return {
+      total,
+      page: p,
+      pageSize: ps,
+      totalPages: Math.ceil(total / ps),
+      pages: rows
+    };
+  }
+
+  getTextbookPageByNumber(textbookId, pageNumber) {
+    return this.db.prepare("SELECT * FROM textbook_pages WHERE textbook_id = ? AND page_number = ?").get(textbookId, Number(pageNumber));
   }
 
   searchTextbookPagesFts(textbookId, queryText, limit = 10) {
@@ -1260,33 +1325,60 @@ class TeacherDatabase {
       return rNorm === normSubject || r.subject === subject;
     });
 
-    if (rows.length > 0) {
-      if (grade !== undefined && grade !== null && grade !== "") {
-        const scored = rows
-          .map(r => ({ ...r, specificity: getTemplateGradeSpecificity(r.grade_scope, grade) }))
-          .filter(r => r.specificity > 0);
+    const hasGrade = grade !== undefined && grade !== null && grade !== "";
 
-        if (scored.length > 0) {
-          scored.sort((a, b) => {
-            if (b.specificity !== a.specificity) return b.specificity - a.specificity;
-            if (b.is_default !== a.is_default) return (b.is_default || 0) - (a.is_default || 0);
-            return (b.updated_at || "").localeCompare(a.updated_at || "");
-          });
+    if (hasGrade) {
+      // 1. Tìm trong các template cùng môn có grade_scope phù hợp (specificity > 0)
+      const scored = rows
+        .map(r => ({ ...r, specificity: getTemplateGradeSpecificity(r.grade_scope, grade) }))
+        .filter(r => r.specificity > 0);
 
-          const best = scored[0];
-          let analyzed = {};
-          try { if (best.analyzed_json) analyzed = JSON.parse(best.analyzed_json); } catch (_) {}
-          return { ...best, analyzed };
-        }
+      if (scored.length > 0) {
+        scored.sort((a, b) => {
+          if (b.specificity !== a.specificity) return b.specificity - a.specificity;
+          if (b.is_default !== a.is_default) return (b.is_default || 0) - (a.is_default || 0);
+          return (b.updated_at || "").localeCompare(a.updated_at || "");
+        });
+
+        const best = scored[0];
+        let analyzed = {};
+        try { if (best.analyzed_json) analyzed = JSON.parse(best.analyzed_json); } catch (_) {}
+        return { ...best, analyzed };
       }
 
+      // 2. KHÔNG fallback lấy template sai khối lớp của cùng môn.
+      // Thay vào đó, tìm mẫu chung (general/common) PHÙ HỢP khối lớp
+      const generalRows = allRows.filter(r => (r.subject && r.subject.toLowerCase().includes("chung")) || r.subject === "general");
+      const scoredGeneral = generalRows
+        .map(r => ({ ...r, specificity: getTemplateGradeSpecificity(r.grade_scope, grade) }))
+        .filter(r => r.specificity > 0);
+
+      if (scoredGeneral.length > 0) {
+        scoredGeneral.sort((a, b) => {
+          if (b.specificity !== a.specificity) return b.specificity - a.specificity;
+          if (b.is_default !== a.is_default) return (b.is_default || 0) - (a.is_default || 0);
+          return (b.updated_at || "").localeCompare(a.updated_at || "");
+        });
+
+        const bestGen = scoredGeneral[0];
+        let analyzed = {};
+        try { if (bestGen.analyzed_json) analyzed = JSON.parse(bestGen.analyzed_json); } catch (_) {}
+        return { ...bestGen, analyzed };
+      }
+
+      // 3. Nếu không có mẫu nào phù hợp khối lớp -> return null
+      return null;
+    }
+
+    // Khi không truyền grade:
+    if (rows.length > 0) {
       rows.sort((a, b) => (b.is_default || 0) - (a.is_default || 0));
       let analyzed = {};
       try { if (rows[0].analyzed_json) analyzed = JSON.parse(rows[0].analyzed_json); } catch (_) {}
       return { ...rows[0], analyzed };
     }
 
-    // Fallback: Mẫu chung
+    // Fallback mẫu chung khi không truyền grade
     const general = allRows.find(r => (r.subject && r.subject.toLowerCase().includes("chung")) || r.subject === "general");
     if (general) {
       let analyzed = {};
