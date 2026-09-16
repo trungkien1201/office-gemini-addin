@@ -26,7 +26,8 @@ const {
   buildLessonCatalog,
   resolveLesson,
   resolveScheduleLessons,
-  resolveBookSeriesForSubject
+  resolveBookSeriesForSubject,
+  validateLessonGrounding
 } = require("./lesson-catalog");
 
 function sendJson(res, status, data) {
@@ -649,13 +650,20 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             try {
               await new Promise(resolve => setImmediate(resolve));
               const result = buildLessonCatalog(db, id, req.body || {});
+              const tbRev = result.revision || 0;
+              const mappedLessons = (result.lessons || []).map(l => ({
+                ...l,
+                isStale: (tbRev > 0 && Number(l.textbook_index_revision || 0) !== tbRev)
+              }));
               return sendJson(res, 200, {
                 success: true,
                 textbookId: id,
                 revision: result.revision,
                 totalLessons: result.totalLessons,
                 qa: result.qa,
-                lessons: result.lessons
+                detectionQa: result.detectionQa,
+                finalCatalogQa: result.finalCatalogQa,
+                lessons: mappedLessons
               });
             } catch (err) {
               const code = err.code || "CATALOG_BUILD_FAILED";
@@ -669,12 +677,17 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             const query = new URL(req.url, "http://localhost").searchParams;
             const status = query.get("status") || undefined;
             const lessons = db.getCatalogLessons(id, { status });
+            const tbRev = tb.index_revision || 0;
+            const mappedLessons = lessons.map(l => ({
+              ...l,
+              isStale: (tbRev > 0 && Number(l.textbook_index_revision || 0) !== tbRev)
+            }));
             return sendJson(res, 200, {
               success: true,
               textbookId: id,
-              revision: tb.index_revision || 0,
+              revision: tbRev,
               total: lessons.length,
-              lessons
+              lessons: mappedLessons
             });
           }
           if (req.method === "POST") {
@@ -1073,6 +1086,24 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
 
           const tb = db.getTextbook(current.textbook_id);
 
+          // Requirement 24: Title validation (no blank/whitespace)
+          if (body.title !== undefined) {
+            const trimmedTitle = String(body.title).trim();
+            if (!trimmedTitle) {
+              return sendJson(res, 400, { error: "Tên bài học không được để trống.", code: "INVALID_LESSON_TITLE" });
+            }
+            body.title = trimmedTitle;
+          }
+
+          // Requirement 26: Lesson number validation (positive integer or null)
+          const rawLNum = body.lessonNumber !== undefined ? body.lessonNumber : body.lesson_number;
+          if (rawLNum !== undefined && rawLNum !== null) {
+            const lNum = Number(rawLNum);
+            if (!Number.isInteger(lNum) || lNum <= 0) {
+              return sendJson(res, 400, { error: "Số bài học phải là số nguyên dương hoặc null.", code: "INVALID_LESSON_NUMBER" });
+            }
+          }
+
           const rawStart = body.startPage !== undefined ? body.startPage : body.start_page;
           const finalStart = rawStart !== undefined ? Number(rawStart) : current.start_page;
 
@@ -1093,7 +1124,9 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             return sendJson(res, 400, { error: "Trạng thái không hợp lệ. Chỉ chấp nhận 'draft', 'confirmed', hoặc 'rejected'.", code: "INVALID_STATUS" });
           }
 
-          if (body.detectionMethod !== undefined && !["manual", "heading", "toc", "deterministic", "ai-assisted", "heading_toc"].includes(body.detectionMethod)) {
+          // Requirement 25: Both detectionMethod and detection_method
+          const rawMethod = body.detectionMethod !== undefined ? body.detectionMethod : body.detection_method;
+          if (rawMethod !== undefined && !["manual", "heading", "toc", "deterministic", "ai-assisted", "heading_toc"].includes(rawMethod)) {
             return sendJson(res, 400, { error: "Phương pháp phát hiện không hợp lệ.", code: "INVALID_DETECTION_METHOD" });
           }
 
@@ -1130,67 +1163,57 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           return sendJson(res, 404, { error: "Không tìm thấy mục kế hoạch.", code: "SCHEDULE_ITEM_NOT_FOUND" });
         }
 
+        // Requirement 27: Manual match rejected for skipped items
+        const teacherType = item.teacher_type || item.teacherType || "homeroom";
+        const shouldGenerate = item.should_generate !== undefined
+          ? Boolean(item.should_generate)
+          : (item.shouldGenerate !== undefined ? Boolean(item.shouldGenerate) : true);
+
+        if (teacherType === "specialist" || !shouldGenerate) {
+          return sendJson(res, 400, { error: "Không thể khớp bài cho tiết đã được đánh dấu bỏ qua.", code: "SCHEDULE_ITEM_SKIPPED" });
+        }
+
         if (!lessonId) {
           return sendJson(res, 400, { error: "Thiếu lessonId để khớp.", code: "LESSON_NOT_FOUND" });
         }
 
-        const lesson = db.getCatalogLesson(lessonId);
-        if (!lesson) {
-          return sendJson(res, 404, { error: "Không tìm thấy bài học trong catalog.", code: "LESSON_NOT_FOUND" });
-        }
+        const profile = (typeof db.getTeachingProfile === "function" ? db.getTeachingProfile() : (typeof db.getActiveProfile === "function" ? db.getActiveProfile() : null)) || {};
 
-        if (lesson.status === "rejected") {
-          return sendJson(res, 400, { error: "Không thể khớp bài học đã bị từ chối.", code: "LESSON_REJECTED" });
-        }
+        // Requirement 4, 5, 6: Shared Grounding Validator
+        const grounding = validateLessonGrounding(db, {
+          scheduleItem: item,
+          lessonId,
+          profile,
+          explicitSeriesId: body.seriesId,
+          explicitGrade: body.grade
+        });
 
-        const textbook = db.getTextbook(lesson.textbook_id);
-        if (!textbook) {
-          return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa của bài học.", code: "TEXTBOOK_NOT_FOUND" });
-        }
-
-        if (textbook.index_status !== "indexed") {
-          return sendJson(res, 400, { error: "Sách giáo khoa chưa hoàn tất lập chỉ mục.", code: "TEXTBOOK_NOT_INDEXED" });
-        }
-
-        const tbRev = textbook.index_revision || 0;
-        const lRev = lesson.textbook_index_revision !== undefined ? Number(lesson.textbook_index_revision) : 0;
-        if (tbRev > 0 && lRev !== tbRev) {
-          return sendJson(res, 400, { error: "Bài học thuộc phiên bản chỉ mục cũ.", code: "CATALOG_STALE" });
-        }
-
-        const schedule = db.getSchedule(item.schedule_id);
-        const profile = db.getTeachingProfile() || {};
-        const targetGrade = Number(item.grade || (schedule && schedule.grade) || profile.defaultGrade || profile.default_grade || 3);
-        if (Number(textbook.grade) !== targetGrade) {
-          return sendJson(res, 400, { error: `Khối lớp của sách (${textbook.grade}) không khớp với mục kế hoạch (${targetGrade}).`, code: "LESSON_GRADE_MISMATCH" });
-        }
-
-        const normItemSubj = normalizeSubjectName(item.subject);
-        const normTbSubj = normalizeSubjectName(textbook.subject);
-        if (normItemSubj !== normTbSubj) {
-          return sendJson(res, 400, { error: `Môn học của sách (${textbook.subject}) không khớp với mục (${item.subject}).`, code: "LESSON_SUBJECT_MISMATCH" });
-        }
-
-        const resolvedSeries = resolveBookSeriesForSubject(profile, normItemSubj, body.seriesId);
-        if (resolvedSeries && textbook.book_series_id !== resolvedSeries) {
-          return sendJson(res, 400, { error: `Bộ sách (${textbook.book_series_id}) không khớp với cấu hình (${resolvedSeries}).`, code: "LESSON_BOOK_SERIES_MISMATCH" });
+        if (!grounding.valid) {
+          const status = (grounding.code === "LESSON_NOT_FOUND" || grounding.code === "TEXTBOOK_NOT_FOUND") ? 404 : 400;
+          return sendJson(res, status, { error: grounding.reason, code: grounding.code });
         }
 
         try {
           const updated = db.updateScheduleItem(id, {
-            matched_lesson_id: lesson.id,
+            matched_lesson_id: grounding.lesson.id,
             match_method: "manual_confirmed",
             match_confidence: 1.0
           });
           return sendJson(res, 200, {
             success: true,
             item: updated,
-            lesson,
-            textbook,
+            lesson: grounding.lesson,
+            textbook: grounding.textbook,
             pages: {
-              start: lesson.start_page,
-              end: lesson.end_page,
+              start: grounding.lesson.start_page,
+              end: grounding.lesson.end_page,
               type: "pdf"
+            },
+            grounding: {
+              canonicalSubject: grounding.canonicalSubject,
+              grade: grounding.grade,
+              bookSeriesId: grounding.bookSeriesId,
+              currentRevision: grounding.currentRevision
             }
           });
         } catch (err) {

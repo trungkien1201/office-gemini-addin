@@ -103,12 +103,17 @@ function buildLessonCatalog(db, textbookId, options = {}) {
   }
 
   const finalLessons = db.getCatalogLessons(textbookId);
+  const currentUsableLessons = finalLessons.filter(l => Number(l.textbook_index_revision || 0) === indexRevision && l.status !== "rejected");
+  const finalCatalogQa = validateLessonCatalog(currentUsableLessons, pageCount);
+
   return {
     success: true,
     textbookId,
     revision: indexRevision,
     totalLessons: finalLessons.length,
-    qa,
+    qa: finalCatalogQa,
+    detectionQa: qa,
+    finalCatalogQa,
     lessons: finalLessons
   };
 }

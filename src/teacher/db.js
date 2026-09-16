@@ -1575,8 +1575,10 @@ class TeacherDatabase {
   updateTeachingProfile(data = {}) {
     const now = new Date().toISOString();
     const current = this.getTeachingProfile();
-    const grade = data.defaultGrade !== undefined ? Number(data.defaultGrade) : (data.default_grade !== undefined ? Number(data.default_grade) : current.defaultGrade);
-    const seriesId = data.defaultBookSeriesId || data.default_book_series_id || current.defaultBookSeriesId;
+    const rawGrade = data.defaultGrade !== undefined ? data.defaultGrade : data.default_grade;
+    const grade = (rawGrade === null || rawGrade === "") ? null : (rawGrade !== undefined ? Number(rawGrade) : current.defaultGrade);
+    const rawSeries = data.defaultBookSeriesId !== undefined ? data.defaultBookSeriesId : data.default_book_series_id;
+    const seriesId = (rawSeries === null || rawSeries === "") ? null : (rawSeries !== undefined ? rawSeries : current.defaultBookSeriesId);
 
     let overrides = current.subjectOverrides || {};
     const inputOverrides = data.subjectOverrides || data.subject_overrides;

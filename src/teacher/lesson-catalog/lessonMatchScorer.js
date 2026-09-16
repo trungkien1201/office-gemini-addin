@@ -41,8 +41,9 @@ function scoreLessonMatch(query = {}, catalogLesson = {}) {
   const rawQueryTitle = query.lesson_title || query.lessonTitle || query.lessonName || query.lesson_name || query.title || "";
   const { title: cleanQueryTitle, lessonPart: extractedPart } = extractLessonPartAndTitle(rawQueryTitle);
   const queryPart = query.lessonPart || query.lesson_part || query.period_label || query.periodLabel || extractedPart;
-  const normQuery = normalizeLessonTitle(cleanQueryTitle);
-  const normCatalog = normalizeLessonTitle(catalogLesson.normalized_title || catalogLesson.title || "");
+  const normQuery = normalizeLessonTitle(cleanQueryTitle) || cleanQueryTitle.trim().toLowerCase();
+  const rawCatTitle = catalogLesson.normalized_title || catalogLesson.title || "";
+  const normCatalog = normalizeLessonTitle(rawCatTitle) || rawCatTitle.trim().toLowerCase();
 
   const queryLessonNum = query.lessonNumber !== undefined && query.lessonNumber !== null
     ? Number(query.lessonNumber)

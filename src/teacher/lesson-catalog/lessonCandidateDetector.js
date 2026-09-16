@@ -49,6 +49,20 @@ function detectTableOfContents(pages = []) {
   return { tocPages, tocEntries };
 }
 
+function checkTocTitleMatch(norm1, norm2) {
+  if (!norm1 || !norm2) return false;
+  if (norm1 === norm2) return true;
+  if (norm1.includes(norm2) || norm2.includes(norm1)) return true;
+  const set1 = new Set(norm1.split(/\s+/).filter(Boolean));
+  const set2 = new Set(norm2.split(/\s+/).filter(Boolean));
+  let inter = 0;
+  for (const w of set1) {
+    if (set2.has(w)) inter++;
+  }
+  const union = new Set([...set1, ...set2]).size;
+  return union > 0 ? (inter / union) >= 0.40 : false;
+}
+
 /**
  * Detects lesson candidates across textbook pages and deduces page boundaries.
  */
@@ -84,19 +98,36 @@ function detectLessonCandidates(pages = [], totalPageCount = 0) {
       }
 
       if (parsed.headingType === "lesson") {
-        // Corroborate with TOC
+        // Corroborate with TOC (Requirement 18 & 19)
         let corroboratedByToc = false;
+        let numberOnlyToc = false;
+
         if (tocEntries.length > 0) {
-          corroboratedByToc = tocEntries.some(e => {
-            if (parsed.lessonNumber != null && e.lessonNumber != null) {
-              return parsed.lessonNumber === e.lessonNumber;
+          for (const e of tocEntries) {
+            const hasSameNumber = (parsed.lessonNumber != null && e.lessonNumber != null && parsed.lessonNumber === e.lessonNumber);
+            const hasMatchingTitle = checkTocTitleMatch(parsed.normalizedTitle, e.normalizedTitle);
+
+            if (hasSameNumber && hasMatchingTitle) {
+              corroboratedByToc = true;
+              break;
+            } else if (hasSameNumber && !hasMatchingTitle) {
+              numberOnlyToc = true;
+            } else if (!hasSameNumber && hasMatchingTitle) {
+              corroboratedByToc = true;
+              break;
             }
-            return e.normalizedTitle && parsed.normalizedTitle &&
-                   (e.normalizedTitle.includes(parsed.normalizedTitle) || parsed.normalizedTitle.includes(e.normalizedTitle));
-          });
+          }
         }
 
-        const confidence = corroboratedByToc ? 0.95 : 0.85;
+        let confidence = 0.85;
+        let detectionMethod = "heading";
+        if (corroboratedByToc) {
+          confidence = 0.95;
+          detectionMethod = "heading_toc";
+        } else if (numberOnlyToc) {
+          confidence = 0.88;
+          detectionMethod = "heading";
+        }
 
         rawCandidates.push({
           lessonNumber: parsed.lessonNumber,
@@ -112,26 +143,40 @@ function detectLessonCandidates(pages = [], totalPageCount = 0) {
           },
           corroboratedByToc,
           confidence,
-          detectionMethod: corroboratedByToc ? "heading_toc" : "heading"
+          detectionMethod
         });
       }
     }
   }
 
-  // Deduplicate candidates (same lessonNumber on consecutive pages)
+  // Deduplicate candidates (same lessonNumber or title)
   const deduplicated = [];
   for (const cand of rawCandidates) {
-    const existing = deduplicated.find(d => 
+    const existingIdx = deduplicated.findIndex(d => 
       cand.lessonNumber != null && d.lessonNumber != null 
-        ? d.lessonNumber === cand.lessonNumber && Math.abs(d.startPage - cand.startPage) <= 2
-        : d.normalizedTitle === cand.normalizedTitle && Math.abs(d.startPage - cand.startPage) <= 2
+        ? d.lessonNumber === cand.lessonNumber
+        : d.normalizedTitle === cand.normalizedTitle
     );
 
-    if (existing) {
-      if (cand.corroboratedByToc && !existing.corroboratedByToc) {
-        existing.confidence = cand.confidence;
-        existing.corroboratedByToc = true;
-        existing.detectionMethod = cand.detectionMethod;
+    if (existingIdx >= 0) {
+      const existing = deduplicated[existingIdx];
+      if (Math.abs(existing.startPage - cand.startPage) <= 2) {
+        if (cand.confidence > existing.confidence) {
+          deduplicated[existingIdx] = cand;
+        }
+      } else {
+        // Requirement 20: If distant pages share same lessonNumber, actual TOC-corroborated candidate wins over false heading
+        if (cand.corroboratedByToc && !existing.corroboratedByToc) {
+          deduplicated[existingIdx] = cand;
+        } else if (!cand.corroboratedByToc && existing.corroboratedByToc) {
+          // keep existing
+        } else if (cand.confidence > existing.confidence) {
+          deduplicated[existingIdx] = cand;
+        } else if (existing.confidence > cand.confidence) {
+          // keep existing
+        } else {
+          deduplicated.push(cand);
+        }
       }
     } else {
       deduplicated.push(cand);

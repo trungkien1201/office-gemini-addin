@@ -41,18 +41,18 @@ function validateLessonCatalog(lessons = [], pageCount = 0) {
     const start = lesson.start_page !== undefined ? lesson.start_page : lesson.startPage;
     const end = lesson.end_page !== undefined ? lesson.end_page : lesson.endPage;
 
-    // 2. INVALID_PAGE_RANGE checks
-    if (typeof start !== "number" || isNaN(start) || start < 1) {
+    // 2. INVALID_PAGE_RANGE checks (Requirement 16: must be integer > 0)
+    if (typeof start !== "number" || isNaN(start) || !Number.isInteger(start) || start < 1) {
       fatalErrors.push({
         code: "INVALID_PAGE_RANGE",
         message: `Bài '${rawTitle || i}' có start_page không hợp lệ: ${start}`
       });
     }
 
-    if (typeof end !== "number" || isNaN(end) || end < start) {
+    if (typeof end !== "number" || isNaN(end) || !Number.isInteger(end) || end < start) {
       fatalErrors.push({
         code: "INVALID_PAGE_RANGE",
-        message: `Bài '${rawTitle || i}' có end_page (${end}) nhỏ hơn start_page (${start})`
+        message: `Bài '${rawTitle || i}' có end_page (${end}) nhỏ hơn start_page (${start}) hoặc không phải số nguyên`
       });
     }
 
@@ -88,7 +88,7 @@ function validateLessonCatalog(lessons = [], pageCount = 0) {
       }
     }
 
-    // 5. Evidence check
+    // 5. Evidence check (Requirement 17: fatal INVALID_EVIDENCE_PAGE)
     let evidenceObj = lesson.evidence;
     if (!evidenceObj && lesson.evidence_json) {
       try { evidenceObj = JSON.parse(lesson.evidence_json); } catch (_) {}
@@ -99,12 +99,14 @@ function validateLessonCatalog(lessons = [], pageCount = 0) {
         message: `Bài '${rawTitle || i}' không có thông tin bằng chứng phát hiện.`
       });
     } else if (evidenceObj && typeof evidenceObj === "object") {
-      const evPage = evidenceObj.pageNumber || evidenceObj.page_number;
-      if (evPage !== undefined && pageCount > 0 && (evPage < 1 || evPage > pageCount)) {
-        warnings.push({
-          code: "PAGE_OUT_OF_BOUNDS",
-          message: `Bằng chứng bài '${rawTitle || i}' chỉ tới trang (${evPage}) ngoài giới hạn (1..${pageCount}).`
-        });
+      const evPage = evidenceObj.pageNumber !== undefined ? evidenceObj.pageNumber : evidenceObj.page_number;
+      if (evPage !== undefined && evPage !== null) {
+        if (!Number.isInteger(evPage) || evPage < 1 || (pageCount > 0 && evPage > pageCount)) {
+          fatalErrors.push({
+            code: "INVALID_EVIDENCE_PAGE",
+            message: `Bằng chứng bài '${rawTitle || i}' chỉ tới trang (${evPage}) không hợp lệ (phải là số nguyên 1..${pageCount || "max"}).`
+          });
+        }
       }
     }
 
@@ -131,7 +133,7 @@ function validateLessonCatalog(lessons = [], pageCount = 0) {
       }
     }
 
-    // 7. Ordering & Overlapping check
+    // 7. Ordering & Overlapping check (Requirement 15: start <= prevEnd)
     if (i > 0) {
       const prev = lessons[i - 1];
       const prevStart = prev.start_page !== undefined ? prev.start_page : prev.startPage;
@@ -144,7 +146,7 @@ function validateLessonCatalog(lessons = [], pageCount = 0) {
         });
       }
 
-      if (typeof start === "number" && typeof prevEnd === "number" && start < prevEnd) {
+      if (typeof start === "number" && typeof prevEnd === "number" && start <= prevEnd) {
         warnings.push({
           code: "OVERLAPPING_LESSONS",
           message: `Bài '${rawTitle}' (bắt đầu trang ${start}) chồng lấn với bài trước '${prev.title}' (kết thúc trang ${prevEnd})`

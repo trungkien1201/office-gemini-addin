@@ -2,6 +2,12 @@
 
 const { normalizeSubjectName, extractLessonPartAndTitle } = require("../utils");
 const { scoreLessonMatch } = require("./lessonMatchScorer");
+const {
+  resolveBookSeriesForSubject,
+  findGroundedTextbooks,
+  resolveTargetGrade,
+  validateLessonGrounding
+} = require("./lessonGroundingValidator");
 
 const AUTO_MATCH_THRESHOLD = 0.90;
 const REVIEW_THRESHOLD = 0.75;
@@ -22,35 +28,6 @@ function isSpecialistSubject(subject) {
   if (!subject || typeof subject !== "string") return false;
   const norm = normalizeSubjectName(subject).toLowerCase();
   return SPECIALIST_SUBJECTS.has(norm);
-}
-
-/**
- * Resolves book series ID for a subject based on profile configuration.
- * Priority:
- * 1. explicit context series if caller passed explicit override
- * 2. profile.subjectOverrides[canonicalSubject] (or normalized key match)
- * 3. profile.defaultBookSeriesId
- * 4. null (NO silent fallback)
- */
-function resolveBookSeriesForSubject(profile, canonicalSubject, explicitSeriesId) {
-  if (explicitSeriesId) return explicitSeriesId;
-  if (!profile) return null;
-
-  const overrides = profile.subjectOverrides || profile.subject_overrides;
-  if (overrides && typeof overrides === "object") {
-    if (canonicalSubject && overrides[canonicalSubject]) {
-      return overrides[canonicalSubject];
-    }
-    const targetNorm = normalizeSubjectName(canonicalSubject || "").toLowerCase();
-    for (const [key, seriesVal] of Object.entries(overrides)) {
-      if (normalizeSubjectName(key).toLowerCase() === targetNorm) {
-        return seriesVal;
-      }
-    }
-  }
-
-  const defaultSeries = profile.defaultBookSeriesId || profile.default_book_series_id || profile.book_series_id;
-  return defaultSeries || null;
 }
 
 /**
@@ -91,21 +68,31 @@ function resolveLesson(db, scheduleItem = {}, context = {}) {
     };
   }
 
-  const rawGrade = scheduleItem.grade || context.grade || (context.profile && (context.profile.defaultGrade || context.profile.default_grade));
-  const grade = Number(rawGrade || 3);
+  const grade = resolveTargetGrade({
+    scheduleItem,
+    schedule: context.schedule,
+    profile: context.profile,
+    explicitGrade: context.grade
+  });
 
-  const getBooks = (filter) => {
-    if (typeof db.getTextbooks === "function") return db.getTextbooks(filter);
-    if (typeof db.listTextbooks === "function") return db.listTextbooks(filter);
-    return [];
-  };
+  if (grade === null) {
+    return {
+      matched: false,
+      reason: "GRADE_NOT_CONFIGURED",
+      requiresConfirmation: true,
+      subject,
+      canonicalSubject,
+      candidates: []
+    };
+  }
 
-  // Find candidate textbooks strictly matching series, grade, canonicalSubject
-  const textbooks = getBooks({
-    subject: canonicalSubject,
+  // Find candidate textbooks strictly matching series, grade, canonicalSubject (using JS canonical subject filter)
+  const textbooks = findGroundedTextbooks(db, {
+    bookSeriesId: seriesId,
     grade,
-    bookSeriesId: seriesId
-  }).filter(b => b.index_status === "indexed");
+    canonicalSubject,
+    requireIndexed: true
+  });
 
   if (textbooks.length === 0) {
     return {
@@ -274,10 +261,15 @@ function resolveScheduleLessons(db, scheduleId, options = {}) {
   const schedule = db.getSchedule(scheduleId);
   const profile = (typeof db.getTeachingProfile === "function" ? db.getTeachingProfile() : (typeof db.getActiveProfile === "function" ? db.getActiveProfile() : null));
 
+  const contextGrade = options.grade !== undefined && options.grade !== null && options.grade !== ""
+    ? Number(options.grade)
+    : null;
+
   const context = {
     seriesId: options.seriesId || null,
     profile,
-    grade: options.grade || (schedule ? (schedule.grade || schedule.default_grade) : null) || (profile ? (profile.defaultGrade || profile.default_grade) : null) || 3
+    schedule,
+    grade: contextGrade
   };
 
   const results = [];
@@ -312,28 +304,51 @@ function resolveScheduleLessons(db, scheduleId, options = {}) {
       continue;
     }
 
-    // Requirement 28 & 29: Protect manual confirmed match across bulk resolve unless force: true
+    // Requirement 7 & 28: Revalidate manual match with shared grounding validator before preserving
     if (!options.force && (item.match_method === "manual_confirmed" || item.matchMethod === "manual_confirmed") && item.matched_lesson_id) {
-      const existingLesson = db.getCatalogLesson(item.matched_lesson_id);
-      if (existingLesson) {
+      const grounding = validateLessonGrounding(db, {
+        scheduleItem: item,
+        lessonId: item.matched_lesson_id,
+        profile,
+        explicitSeriesId: context.seriesId,
+        explicitGrade: context.grade
+      });
+
+      if (grounding.valid) {
         matchedCount++;
         results.push({
           itemId: item.id,
           matched: true,
           lessonId: item.matched_lesson_id,
-          lessonTitle: existingLesson.title,
+          lessonTitle: grounding.lesson.title,
           confidence: 1.0,
           matchMethod: "manual_confirmed",
           requiresConfirmation: false,
           isManualPreserved: true,
           pages: {
-            start: existingLesson.start_page,
-            end: existingLesson.end_page,
+            start: grounding.lesson.start_page,
+            end: grounding.lesson.end_page,
             type: "pdf"
+          },
+          grounding: {
+            canonicalSubject: grounding.canonicalSubject,
+            grade: grounding.grade,
+            bookSeriesId: grounding.bookSeriesId,
+            currentRevision: grounding.currentRevision
           },
           candidates: []
         });
         continue;
+      } else {
+        // Invalidated: clear manual match and set appropriate match_method
+        const invalidatedMethod = grounding.code === "CATALOG_STALE" ? "manual_stale" : "manual_invalidated";
+        db.updateScheduleItem(item.id, {
+          matched_lesson_id: null,
+          match_method: invalidatedMethod,
+          match_confidence: 0,
+          match_candidates_json: "[]"
+        });
+        // Fall through to resolveLesson below to find current candidates!
       }
     }
 
