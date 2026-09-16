@@ -3,10 +3,14 @@
 const fs = require("fs");
 const JSZip = require("jszip");
 const { scoreScheduleTable } = require("./scheduleTableDetector");
-const { normalizeScheduleRow } = require("./scheduleRowNormalizer");
+const { normalizeScheduleRow, isValidCalendarDate } = require("./scheduleRowNormalizer");
 
 const MAX_INPUT_BUFFER_SIZE = 50 * 1024 * 1024; // 50MB safety limit
 const MAX_DOCUMENT_XML_SIZE = 20 * 1024 * 1024; // 20MB document.xml safety limit
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
 
 /**
  * Decodes standard XML entities and numeric character references.
@@ -31,7 +35,8 @@ function extractScheduleHeadingMetadata(text) {
     weekNumber: null,
     startDate: "",
     endDate: "",
-    headingYear: null
+    headingYear: null,
+    warnings: []
   };
   if (!text || typeof text !== "string") return meta;
 
@@ -45,22 +50,31 @@ function extractScheduleHeadingMetadata(text) {
 
   const rangeMatch = text.match(/(?:từ|tu)\s*(?:ngày)?\s*([0-9]{1,2})[\/\-\.]([0-9]{1,2})(?:[\/\-\.]([0-9]{4}))?\s*(?:đến|den)\s*(?:ngày)?\s*([0-9]{1,2})[\/\-\.]([0-9]{1,2})(?:[\/\-\.]([0-9]{4}))?/i);
   if (rangeMatch) {
-    const startD = rangeMatch[1].padStart(2, "0");
-    const startM = rangeMatch[2].padStart(2, "0");
-    const startY = rangeMatch[3] || rangeMatch[6] || "";
-    const endD = rangeMatch[4].padStart(2, "0");
-    const endM = rangeMatch[5].padStart(2, "0");
-    const endY = rangeMatch[6] || startY || "";
-    if (startY) {
-      meta.startDate = `${startY}-${startM}-${startD}`;
-      meta.headingYear = parseInt(startY, 10);
+    const startD = parseInt(rangeMatch[1], 10);
+    const startM = parseInt(rangeMatch[2], 10);
+    const startY = rangeMatch[3] ? parseInt(rangeMatch[3], 10) : (rangeMatch[6] ? parseInt(rangeMatch[6], 10) : null);
+    const endD = parseInt(rangeMatch[4], 10);
+    const endM = parseInt(rangeMatch[5], 10);
+    const endY = rangeMatch[6] ? parseInt(rangeMatch[6], 10) : (startY || null);
+
+    if (!startY || !endY) {
+      meta.startDate = "";
+      meta.endDate = "";
     } else {
-      meta.startDate = `${startM}-${startD}`;
-    }
-    if (endY) {
-      meta.endDate = `${endY}-${endM}-${endD}`;
-    } else {
-      meta.endDate = `${endM}-${endD}`;
+      const validStart = isValidCalendarDate(startY, startM, startD);
+      const validEnd = isValidCalendarDate(endY, endM, endD);
+      if (validStart && validEnd) {
+        meta.startDate = `${startY}-${pad2(startM)}-${pad2(startD)}`;
+        meta.endDate = `${endY}-${pad2(endM)}-${pad2(endD)}`;
+        meta.headingYear = startY;
+      } else {
+        meta.startDate = "";
+        meta.endDate = "";
+        meta.warnings.push({
+          code: "INVALID_SCHEDULE_DATE_RANGE",
+          message: `Khoảng thời gian trong tiêu đề không hợp lệ theo lịch (${rangeMatch[1]}/${rangeMatch[2]}/${startY || ""} - ${rangeMatch[4]}/${rangeMatch[5]}/${endY || ""}).`
+        });
+      }
     }
   }
 
@@ -122,7 +136,8 @@ async function parseDocxSchedule(bufOrPath, options = {}) {
     weekNumber: null,
     startDate: "",
     endDate: "",
-    headingYear: null
+    headingYear: null,
+    warnings: []
   };
 
   const pMatches = [...xml.matchAll(/<w:p(?:\s[^>]*)?>([\s\S]*?)<\/w:p>/g)];
@@ -140,7 +155,7 @@ async function parseDocxSchedule(bufOrPath, options = {}) {
     }
 
     // Date range: Từ ngày 7/9/2026 đến hết ngày 11/9/2026
-    const dMatch = pText.match(/(?:từ\s+ngày\s+)?(\d{1,2}[\/\-]\d{1,2}(?:[\/\-]\d{4})?)\s+đến\s+(?:hết\s+ngày\s+)?(\d{1,2}[\/\-]\d{1,2}(?:[\/\-]\d{4})?)/i);
+    const dMatch = pText.match(/(?:từ\s+ngày\s+)?(\d{1,2}[\/\-\.]\d{1,2}(?:[\/\-\.]\d{4})?)\s+đến\s+(?:hết\s+ngày\s+)?(\d{1,2}[\/\-\.]\d{1,2}(?:[\/\-\.]\d{4})?)/i);
     if (dMatch) {
       const rawStart = dMatch[1];
       const rawEnd = dMatch[2];
@@ -149,16 +164,32 @@ async function parseDocxSchedule(bufOrPath, options = {}) {
         scheduleMeta.headingYear = parseInt(yearMatch[1], 10);
       }
       // Parse dates
-      const startParts = rawStart.match(/(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?/);
-      const endParts = rawEnd.match(/(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?/);
+      const startParts = rawStart.match(/(\d{1,2})[\/\-\.](\d{1,2})(?:[\/\-\.](\d{4}))?/);
+      const endParts = rawEnd.match(/(\d{1,2})[\/\-\.](\d{1,2})(?:[\/\-\.](\d{4}))?/);
       if (startParts && endParts) {
+        const startD = parseInt(startParts[1], 10);
+        const startM = parseInt(startParts[2], 10);
         const yStart = startParts[3] ? parseInt(startParts[3], 10) : scheduleMeta.headingYear;
+        const endD = parseInt(endParts[1], 10);
+        const endM = parseInt(endParts[2], 10);
         const yEnd = endParts[3] ? parseInt(endParts[3], 10) : scheduleMeta.headingYear;
-        if (yStart) {
-          scheduleMeta.startDate = `${yStart}-${String(startParts[2]).padStart(2, "0")}-${String(startParts[1]).padStart(2, "0")}`;
-        }
-        if (yEnd) {
-          scheduleMeta.endDate = `${yEnd}-${String(endParts[2]).padStart(2, "0")}-${String(endParts[1]).padStart(2, "0")}`;
+        if (yStart && yEnd) {
+          const validStart = isValidCalendarDate(yStart, startM, startD);
+          const validEnd = isValidCalendarDate(yEnd, endM, endD);
+          if (validStart && validEnd) {
+            scheduleMeta.startDate = `${yStart}-${pad2(startM)}-${pad2(startD)}`;
+            scheduleMeta.endDate = `${yEnd}-${pad2(endM)}-${pad2(endD)}`;
+          } else {
+            scheduleMeta.startDate = "";
+            scheduleMeta.endDate = "";
+            scheduleMeta.warnings.push({
+              code: "INVALID_SCHEDULE_DATE_RANGE",
+              message: `Khoảng thời gian trong tiêu đề không hợp lệ theo lịch.`
+            });
+          }
+        } else {
+          scheduleMeta.startDate = "";
+          scheduleMeta.endDate = "";
         }
       }
     }

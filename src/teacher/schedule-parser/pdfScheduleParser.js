@@ -1,7 +1,11 @@
 "use strict";
 
 const fs = require("fs");
-const { normalizeScheduleRow, setParseConfidence } = require("./scheduleRowNormalizer");
+const { normalizeScheduleRow, setParseConfidence, isValidCalendarDate } = require("./scheduleRowNormalizer");
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
 
 async function getPdfJs() {
   return await import("pdfjs-dist/legacy/build/pdf.mjs");
@@ -72,7 +76,8 @@ async function parsePdfSchedule(bufOrPath, options = {}) {
       weekNumber: null,
       startDate: "",
       endDate: "",
-      headingYear: null
+      headingYear: null,
+      warnings: []
     };
 
     for (const line of allLines.slice(0, 20)) {
@@ -84,17 +89,38 @@ async function parsePdfSchedule(bufOrPath, options = {}) {
           scheduleMeta.weekNumber = num;
         }
       }
-      const dMatch = text.match(/(?:từ|tu)?\s*(?:ngày|ngay)?\s*(\d{1,2}[\/\-]\d{1,2}(?:[\/\-]\d{4})?)\s+(?:đến|den)\s+(?:hết\s+ngày\s+|het\s+ngay\s+)?(\d{1,2}[\/\-]\d{1,2}(?:[\/\-]\d{4})?)/i);
+      const dMatch = text.match(/(?:từ|tu)?\s*(?:ngày|ngay)?\s*(\d{1,2}[\/\-\.]\d{1,2}(?:[\/\-\.]\d{4})?)\s+(?:đến|den)\s+(?:hết\s+ngày\s+|het\s+ngay\s+)?(\d{1,2}[\/\-\.]\d{1,2}(?:[\/\-\.]\d{4})?)/i);
       if (dMatch) {
         const yearMatch = text.match(/\b(20\d{2})\b/);
         if (yearMatch) scheduleMeta.headingYear = parseInt(yearMatch[1], 10);
-        const startParts = dMatch[1].match(/(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?/);
-        const endParts = dMatch[2].match(/(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?/);
+        const startParts = dMatch[1].match(/(\d{1,2})[\/\-\.](\d{1,2})(?:[\/\-\.](\d{4}))?/);
+        const endParts = dMatch[2].match(/(\d{1,2})[\/\-\.](\d{1,2})(?:[\/\-\.](\d{4}))?/);
         if (startParts && endParts) {
+          const startD = parseInt(startParts[1], 10);
+          const startM = parseInt(startParts[2], 10);
           const yStart = startParts[3] ? parseInt(startParts[3], 10) : scheduleMeta.headingYear;
+          const endD = parseInt(endParts[1], 10);
+          const endM = parseInt(endParts[2], 10);
           const yEnd = endParts[3] ? parseInt(endParts[3], 10) : scheduleMeta.headingYear;
-          if (yStart) scheduleMeta.startDate = `${yStart}-${String(startParts[2]).padStart(2, "0")}-${String(startParts[1]).padStart(2, "0")}`;
-          if (yEnd) scheduleMeta.endDate = `${yEnd}-${String(endParts[2]).padStart(2, "0")}-${String(endParts[1]).padStart(2, "0")}`;
+
+          if (yStart && yEnd) {
+            const validStart = isValidCalendarDate(yStart, startM, startD);
+            const validEnd = isValidCalendarDate(yEnd, endM, endD);
+            if (validStart && validEnd) {
+              scheduleMeta.startDate = `${yStart}-${pad2(startM)}-${pad2(startD)}`;
+              scheduleMeta.endDate = `${yEnd}-${pad2(endM)}-${pad2(endD)}`;
+            } else {
+              scheduleMeta.startDate = "";
+              scheduleMeta.endDate = "";
+              scheduleMeta.warnings.push({
+                code: "INVALID_SCHEDULE_DATE_RANGE",
+                message: `Khoảng thời gian trong tiêu đề không hợp lệ theo lịch.`
+              });
+            }
+          } else {
+            scheduleMeta.startDate = "";
+            scheduleMeta.endDate = "";
+          }
         }
       }
     }
@@ -103,11 +129,17 @@ async function parsePdfSchedule(bufOrPath, options = {}) {
     const items = [];
     let currentDay = "";
     let currentDate = "";
+    let inScheduleContext = false;
 
     for (let idx = 0; idx < allLines.length; idx++) {
       const line = allLines[idx];
       const text = line.text;
       const trimmed = text.trim();
+
+      // Check if entering schedule context
+      if (/(?:kế\s*hoạch\s*dạy\s*học|ke\s*hoach\s*day\s*hoc|thời\s*khóa\s*biểu|thoi\s*khoa\s*bieu|lịch\s*báo\s*giảng|lich\s*bao\s*giang|tuần\s*\d+|tuan\s*\d+)/i.test(trimmed)) {
+        inScheduleContext = true;
+      }
 
       // Stop scanning if entering detailed lesson plan section
       if (items.length > 0) {
@@ -122,8 +154,14 @@ async function parsePdfSchedule(bufOrPath, options = {}) {
       // Check day / date marker (supports accented and unaccented Vietnamese)
       const dayMatch = text.match(/^((?:(?:thứ|thu)\s+(?:hai|ba|tư|tu|năm|nam|sáu|sau|bảy|bay|[2-7])|(?:thứ|thu)\s*[2-7]|chủ\s*nhật|chu\s*nhat|cn|hai|ba|tư|tu|năm|nam|sáu|sau|bảy|bay))(?:\s*\(?(\d{1,2}[\/\-]\d{1,2}(?:[\/\-]\d{4})?)\)?)?/i);
       if (dayMatch) {
+        inScheduleContext = true;
         currentDay = dayMatch[1].trim();
         if (dayMatch[2]) currentDate = dayMatch[2].trim();
+      }
+
+      // Preamble guard: Do not parse lines before schedule context is recognized
+      if (!inScheduleContext) {
+        continue;
       }
 
       // Pattern for tabular row: Tiết [1-9] - Subject - Title

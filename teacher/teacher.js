@@ -782,9 +782,25 @@ function renderSchedulePreview(sch) {
       }
     }
 
-    const statusText = it.status === "completed"
-      ? '<span class="badge-status badge-success">✓ Đã soạn</span>'
-      : (it.status === "running" ? '<span class="badge-status badge-warning">🔄 Đang soạn</span>' : '<span class="text-muted">Chờ</span>');
+    const hasPlan = Boolean(it.status === "planned" || it.status === "completed");
+    let actionHtml = "";
+    if (isSpecialist) {
+      actionHtml = '<span class="text-muted" style="font-size: 11px;">Bỏ qua</span>';
+    } else if (!it.matched_lesson_id) {
+      actionHtml = '<span class="text-muted" style="font-size: 11px;" title="Cần khớp SGK trước khi soạn">Chờ khớp SGK</span>';
+    } else if (hasPlan) {
+      actionHtml = `
+        <div style="display: flex; flex-direction: column; gap: 4px; align-items: center;">
+          <span class="badge-status badge-success" style="font-size: 10px;">✓ Đã soạn</span>
+          <div style="display: flex; gap: 4px;">
+            <button class="btn btn-outline btn-sm btn-view-plan" data-item-id="${escapeAttribute(it.id)}" style="font-size: 10px; padding: 2px 6px;">👁 Xem</button>
+            <button class="btn btn-outline btn-sm btn-generate-single" data-item-id="${escapeAttribute(it.id)}" style="font-size: 10px; padding: 2px 6px;">🔄 Soạn lại</button>
+          </div>
+        </div>
+      `;
+    } else {
+      actionHtml = `<button class="btn btn-primary btn-sm btn-generate-single" data-item-id="${escapeAttribute(it.id)}" style="font-size: 11px; padding: 3px 8px; font-weight: 600;">✨ Soạn bài này</button>`;
+    }
 
     return `
       <tr ${rowClass} id="row-item-${escapeAttribute(it.id)}">
@@ -806,10 +822,46 @@ function renderSchedulePreview(sch) {
         <td>${sgkBadge}</td>
         <td>${tplBadge}</td>
         <td><small class="text-muted">${escapeHtml(it.adjustment || "")}</small></td>
-        <td style="text-align: center;">${statusText}</td>
+        <td style="text-align: center;">${actionHtml}</td>
       </tr>
     `;
   }).join("");
+
+  tbody.querySelectorAll(".btn-generate-single").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const itemId = btn.getAttribute("data-item-id");
+      const durSel = document.getElementById("select-default-duration");
+      const dur = durSel ? Number(durSel.value) || 35 : 35;
+      try {
+        btn.disabled = true;
+        btn.textContent = "⏳ Đang soạn...";
+        showToast("info", "AI đang phân tích ngữ liệu SGK và soạn giáo án...");
+        const res = await apiCall(`/api/teacher/schedule-items/${itemId}/generate-plan`, "POST", {
+          totalDurationMinutes: dur
+        });
+        showToast("success", "Đã soạn xong giáo án bài học.");
+        if (TeacherState.activeSchedule) {
+          await loadSchedule(TeacherState.activeSchedule.id);
+        }
+      } catch (err) {
+        showToast("error", "Lỗi soạn giáo án: " + (err.error || err.message));
+        btn.disabled = false;
+        btn.textContent = "✨ Soạn bài này";
+      }
+    });
+  });
+
+  tbody.querySelectorAll(".btn-view-plan").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const itemId = btn.getAttribute("data-item-id");
+      try {
+        const res = await apiCall(`/api/teacher/schedule-items/${itemId}/generated-plan`);
+        renderLessonPlanModal(res.plan, res.qaWarnings, res.freshness);
+      } catch (err) {
+        showToast("error", "Lỗi tải giáo án: " + err.message);
+      }
+    });
+  });
 
   tbody.querySelectorAll(".btn-apply-match").forEach(btn => {
     btn.addEventListener("click", async () => {
@@ -1195,6 +1247,54 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   }
 
+  const btnRunGenerate = document.getElementById("btn-run-generate-plan");
+  if (btnRunGenerate) {
+    btnRunGenerate.addEventListener("click", async () => {
+      if (!TeacherState.activeSchedule || !TeacherState.activeSchedule.id) {
+        return showToast("error", "Chưa có kế hoạch tuần nào được chọn.");
+      }
+      const durSel = document.getElementById("select-default-duration");
+      const dur = durSel ? Number(durSel.value) || 35 : 35;
+
+      const pBox = document.getElementById("generation-progress-box");
+      const pStatus = document.getElementById("gen-progress-status-text");
+      const pBar = document.getElementById("gen-progress-bar");
+      const pPercent = document.getElementById("gen-progress-percent");
+      const pLog = document.getElementById("gen-progress-item-log");
+
+      try {
+        btnRunGenerate.disabled = true;
+        btnRunGenerate.textContent = "⏳ Đang soạn toàn bộ...";
+        if (pBox) {
+          pBox.style.display = "block";
+          if (pStatus) pStatus.textContent = "Đang soạn giáo án tự động theo SGK...";
+          if (pBar) pBar.style.width = "20%";
+          if (pPercent) pPercent.textContent = "20%";
+          if (pLog) pLog.textContent = "Khởi tạo tiến trình và kiểm tra ngữ liệu SGK...";
+        }
+
+        const res = await apiCall(`/api/teacher/schedules/${TeacherState.activeSchedule.id}/generate-plans`, "POST", {
+          totalDurationMinutes: dur
+        });
+
+        if (pBar) pBar.style.width = "100%";
+        if (pPercent) pPercent.textContent = "100%";
+        if (pLog) pLog.textContent = `Hoàn tất! Đã soạn: ${res.generatedCount}, Bỏ qua GVBM: ${res.skippedSpecialist}, Thất bại: ${res.failedCount}`;
+
+        showToast("success", `Đã soạn thành công ${res.generatedCount} giáo án.`);
+        await loadSchedule(TeacherState.activeSchedule.id);
+      } catch (err) {
+        showToast("error", "Lỗi soạn giáo án tuần: " + err.message);
+      } finally {
+        btnRunGenerate.disabled = false;
+        btnRunGenerate.textContent = "✨ SOẠN TOÀN BỘ GIÁO ÁN";
+        setTimeout(() => {
+          if (pBox) pBox.style.display = "none";
+        }, 5000);
+      }
+    });
+  }
+
   // Catalog Auto Build & Manual Add Wiring
   const btnCatalogBuild = document.getElementById("btn-catalog-build-auto");
   if (btnCatalogBuild) {
@@ -1509,6 +1609,106 @@ document.addEventListener("DOMContentLoaded", function () {
     btnNextPage.addEventListener("click", () => {
       if (viewingPage < viewingTotalPages) fetchAndRenderPages(viewingPage + 1);
     });
+  }
+
+  function renderLessonPlanModal(plan, qaWarnings = [], freshness = {}) {
+    const modal = document.getElementById("modal-view-lesson-plan");
+    const title = document.getElementById("modal-lesson-plan-title");
+    const body = document.getElementById("modal-lesson-plan-body");
+    if (!modal || !body) return;
+
+    const identity = (plan && plan.identity) || {};
+    const reqs = (plan && plan.requirements) || {};
+    const mats = (plan && plan.materials) || {};
+    const acts = (plan && plan.activities) || [];
+
+    if (title) {
+      title.textContent = `📄 ${identity.lessonTitle || "Kế Hoạch Bài Dạy"} - ${identity.subject || ""} Lớp ${identity.grade || ""}`;
+    }
+
+    let warningsHtml = "";
+    if (qaWarnings && qaWarnings.length > 0) {
+      warningsHtml = `
+        <div style="background: rgba(245, 158, 11, 0.1); border: 1px solid #f59e0b; border-radius: 6px; padding: 10px; margin-bottom: 12px; font-size: 12px;">
+          <strong>⚠️ Cảnh báo QA (${qaWarnings.length}):</strong>
+          <ul style="margin: 4px 0 0 16px; padding: 0;">
+            ${qaWarnings.map(w => `<li>${escapeHtml(typeof w === "string" ? w : (w.message || w.code))}</li>`).join("")}
+          </ul>
+        </div>
+      `;
+    }
+
+    let freshnessHtml = "";
+    if (freshness && freshness.isStale) {
+      freshnessHtml = `
+        <div style="background: rgba(239, 68, 68, 0.1); border: 1px solid #ef4444; border-radius: 6px; padding: 10px; margin-bottom: 12px; font-size: 12px; color: #fca5a5;">
+          <strong>🔄 Cần cập nhật:</strong> ${escapeHtml(freshness.message || "Sách giáo khoa đã được lập chỉ mục lại.")}
+        </div>
+      `;
+    }
+
+    const competenciesHtml = (reqs.competencies || []).map(c => `<li><strong>[${escapeHtml(c.id)}]</strong> ${escapeHtml(c.description)}</li>`).join("");
+    const qualitiesHtml = (reqs.qualities || []).map(q => `<span class="badge" style="background: rgba(255,255,255,0.1); margin-right: 4px; padding: 2px 6px;">${escapeHtml(q)}</span>`).join("");
+
+    const activitiesHtml = acts.map((a, i) => {
+      const refs = (a.sourceReferences || []).map(r => `<span style="font-size: 11px; color: #60a5fa;">[Trang ${r.pdfPage}: "${escapeHtml(r.evidence)}"]</span>`).join(" ");
+      return `
+        <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 6px; padding: 12px; margin-bottom: 10px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+            <h4 style="font-size: 14px; margin: 0; color: #38bdf8;">${escapeHtml(a.name || `Hoạt động ${i + 1}`)} (${a.durationMinutes || 0} phút)</h4>
+            <span style="font-size: 11px; color: var(--text-muted);">Mục tiêu: ${(a.objectiveIds || []).join(", ")}</span>
+          </div>
+          <div style="margin-bottom: 6px;">
+            <strong>- Hoạt động của giáo viên:</strong>
+            <p style="margin: 2px 0 6px 0; font-size: 13px; white-space: pre-wrap;">${escapeHtml(a.teacherActions || "")}</p>
+          </div>
+          <div style="margin-bottom: 6px;">
+            <strong>- Hoạt động của học sinh:</strong>
+            <p style="margin: 2px 0 6px 0; font-size: 13px; white-space: pre-wrap;">${escapeHtml(a.studentActions || "")}</p>
+          </div>
+          ${refs ? `<div style="margin-top: 4px;"><strong>Trích dẫn SGK:</strong> ${refs}</div>` : ""}
+        </div>
+      `;
+    }).join("");
+
+    body.innerHTML = `
+      ${freshnessHtml}
+      ${warningsHtml}
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; background: rgba(255,255,255,0.02); padding: 10px; border-radius: 6px;">
+        <div><strong>Môn học:</strong> ${escapeHtml(identity.subject || "-")}</div>
+        <div><strong>Khối lớp:</strong> Lớp ${identity.grade || "-"} (${escapeHtml(identity.bookSeriesId || "-")})</div>
+        <div><strong>Thời lượng:</strong> ${identity.totalDurationMinutes || 35} phút</div>
+        <div><strong>Tiết phân phối:</strong> ${escapeHtml(identity.lessonPart || "Cả bài")}</div>
+      </div>
+
+      <div style="margin-bottom: 14px;">
+        <h4 style="font-size: 13px; color: #a5b4fc; margin-bottom: 6px;">I. YÊU CẦU CẦN ĐẠT</h4>
+        <ul style="margin: 0 0 6px 18px; font-size: 13px;">${competenciesHtml}</ul>
+        <div><strong>Phẩm chất:</strong> ${qualitiesHtml}</div>
+      </div>
+
+      <div style="margin-bottom: 14px;">
+        <h4 style="font-size: 13px; color: #a5b4fc; margin-bottom: 6px;">II. ĐỒ DÙNG DẠY HỌC</h4>
+        <div style="font-size: 13px;">
+          <div>- Giáo viên: ${(mats.teacher || []).join(", ") || "SGK, thiết bị dạy học"}</div>
+          <div>- Học sinh: ${(mats.students || []).join(", ") || "SGK, vở ghi"}</div>
+        </div>
+      </div>
+
+      <div style="margin-bottom: 14px;">
+        <h4 style="font-size: 13px; color: #a5b4fc; margin-bottom: 8px;">III. CÁC HOẠT ĐỘNG DẠY HỌC</h4>
+        ${activitiesHtml}
+      </div>
+
+      ${plan && plan.homework ? `
+        <div style="margin-bottom: 14px;">
+          <h4 style="font-size: 13px; color: #a5b4fc; margin-bottom: 6px;">IV. VẬN DỤNG / DẶN DÒ</h4>
+          <div style="font-size: 13px;">${escapeHtml(typeof plan.homework === "string" ? plan.homework : JSON.stringify(plan.homework))}</div>
+        </div>
+      ` : ""}
+    `;
+
+    openModal("modal-view-lesson-plan");
   }
 
   // Khởi động ứng dụng tuần tự, chống race conditions

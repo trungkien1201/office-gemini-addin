@@ -19,6 +19,16 @@ function validateParsedSchedule(resultOrItems = {}, optionalSchedule = {}) {
     items = resultOrItems.items || [];
   }
 
+  // Schedule level warnings (e.g. INVALID_SCHEDULE_DATE_RANGE)
+  if (schedule.warnings && Array.isArray(schedule.warnings)) {
+    for (const w of schedule.warnings) {
+      const wObj = typeof w === "string" ? { code: w, message: w } : w;
+      if (!warnings.some(existing => existing.code === wObj.code)) {
+        warnings.push(wObj);
+      }
+    }
+  }
+
   // Week number validation
   const rawWeek = schedule.weekNumber !== undefined ? schedule.weekNumber : schedule.week_number;
   if (rawWeek !== undefined && rawWeek !== null) {

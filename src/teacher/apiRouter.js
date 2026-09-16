@@ -31,6 +31,11 @@ const {
   validateLessonGrounding
 } = require("./lesson-catalog");
 const { parseTeachingSchedule } = require("./schedule-parser");
+const {
+  generateGroundedLessonPlan,
+  generateLessonPlansForSchedule,
+  checkLessonPlanFreshness
+} = require("./lesson-plan");
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
@@ -1128,6 +1133,24 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             return sendJson(res, 400, { error: err.message, code, qa: err.qa });
           }
         }
+      } else if (subResource === "generate-plans") {
+        if (req.method === "POST") {
+          const sch = db.getSchedule(id);
+          if (!sch) return sendJson(res, 404, { error: "Không tìm thấy kế hoạch tuần.", code: "SCHEDULE_NOT_FOUND" });
+
+          try {
+            const result = await generateLessonPlansForSchedule(db, id, {
+              ...req.body,
+              aiClient: aiService
+            });
+            return sendJson(res, 200, {
+              success: true,
+              ...result
+            });
+          } catch (err) {
+            return sendJson(res, 500, { error: err.message, code: "GENERATE_PLANS_FAILED" });
+          }
+        }
       }
     }
   }
@@ -1281,6 +1304,51 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         } catch (err) {
           return sendJson(res, 400, { error: err.message, code: "UPDATE_MATCH_FAILED" });
         }
+      }
+    }
+
+    if (id && (subResource === "generate-plan" || subResource === "generated-plan" || subResource === "plan")) {
+      if (req.method === "POST") {
+        try {
+          const result = await generateGroundedLessonPlan(db, id, {
+            ...(req.body || {}),
+            aiClient: aiService
+          });
+          return sendJson(res, 200, result);
+        } catch (err) {
+          const status = (err.code === "SCHEDULE_ITEM_NOT_FOUND") ? 404 : 400;
+          return sendJson(res, status, {
+            error: err.message,
+            code: err.code || "GENERATION_FAILED",
+            qa: err.qa,
+            fatalErrors: err.fatalErrors
+          });
+        }
+      }
+
+      if (req.method === "GET") {
+        const item = db.getScheduleItem(id);
+        if (!item) {
+          return sendJson(res, 404, { error: "Không tìm thấy tiết dạy.", code: "SCHEDULE_ITEM_NOT_FOUND" });
+        }
+        const planRecord = db.getGeneratedLessonPlanByScheduleItem(id);
+        if (!planRecord) {
+          return sendJson(res, 404, { error: "Chưa có giáo án được soạn cho tiết dạy này.", code: "PLAN_NOT_FOUND" });
+        }
+        const tb = (planRecord.plan && planRecord.plan.source && planRecord.plan.source.textbookId)
+          ? db.getTextbook(planRecord.plan.source.textbookId)
+          : (item.matched_lesson_id ? db.getTextbook(item.matched_lesson_id) : null);
+        const freshness = checkLessonPlanFreshness(planRecord.plan, tb, item);
+        return sendJson(res, 200, {
+          success: true,
+          plan: planRecord.plan,
+          qaStatus: planRecord.qa_status,
+          qaWarnings: planRecord.qaWarnings,
+          freshness,
+          docxArtifactPath: planRecord.docx_artifact_path,
+          createdAt: planRecord.created_at,
+          updatedAt: planRecord.updated_at
+        });
       }
     }
   }

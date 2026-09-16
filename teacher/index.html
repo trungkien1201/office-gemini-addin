@@ -238,12 +238,20 @@
           <h2>✨ Bảng Duyệt Tiết &amp; Soạn Giáo Án</h2>
           <p class="section-subtitle">Kiểm tra thông tin từng tiết học. Tiết "GVBM dạy" được tự động bỏ chọn.</p>
         </div>
-        <div class="action-buttons">
+        <div class="action-buttons" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+          <div style="display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--text-muted);">
+            <span>Thời lượng:</span>
+            <select id="select-default-duration" class="form-control form-control-sm" style="width: 85px;">
+              <option value="35" selected>35 phút</option>
+              <option value="40">40 phút</option>
+              <option value="45">45 phút</option>
+            </select>
+          </div>
           <button id="btn-select-all-items" class="btn btn-outline btn-sm">Chọn tất cả</button>
           <button id="btn-deselect-all-items" class="btn btn-outline btn-sm">Bỏ chọn</button>
           <button id="btn-resolve-schedule-lessons" class="btn btn-outline btn-sm" style="border-color: #10b981; color: #34d399;">🎯 Khớp bài SGK tự động</button>
-          <button id="btn-run-generate-plan" class="btn btn-primary" disabled title="Sẽ được kích hoạt ở Phase Soạn Giáo Án AI" style="padding: 6px 16px; font-weight: 700; opacity: 0.6; cursor: not-allowed;">
-            ✨ SOẠN GIÁO ÁN ĐÃ CHỌN (<span id="count-selected-items">0</span> bài) <span class="badge" style="background: rgba(255,255,255,0.2); font-size: 10px; margin-left: 4px; padding: 2px 4px; border-radius: 3px;">Sắp có</span>
+          <button id="btn-run-generate-plan" class="btn btn-primary" style="padding: 6px 16px; font-weight: 700;">
+            ✨ SOẠN TOÀN BỘ GIÁO ÁN (<span id="count-selected-items">0</span> bài)
           </button>
         </div>
       </div>
@@ -274,7 +282,7 @@
               <th style="width: 90px;">SGK</th>
               <th style="width: 90px;">Mẫu Word</th>
               <th>Điều chỉnh</th>
-              <th style="width: 80px; text-align: center;">Trạng thái</th>
+              <th style="width: 130px; text-align: center;">Giáo án AI</th>
             </tr>
           </thead>
           <tbody id="tbody-schedule-items">
@@ -568,6 +576,22 @@
       </div>
       <div class="modal-footer">
         <button class="btn btn-outline btn-sm" onclick="closeModal('modal-lesson-catalog')">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: XEM CHI TIẾT GIÁO ÁN ==================== -->
+  <div id="modal-view-lesson-plan" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width: 860px; max-height: 85vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <h3 id="modal-lesson-plan-title">📄 Kế Hoạch Bài Dạy</h3>
+        <button class="btn-close" onclick="closeModal('modal-view-lesson-plan')">&times;</button>
+      </div>
+      <div class="modal-body" style="overflow-y: auto; flex: 1;" id="modal-lesson-plan-body">
+        <!-- Nội dung giáo án -->
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline btn-sm" onclick="closeModal('modal-view-lesson-plan')">Đóng</button>
       </div>
     </div>
   </div>

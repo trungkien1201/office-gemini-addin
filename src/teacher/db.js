@@ -2095,8 +2095,14 @@ class TeacherDatabase {
 
   // --- Generated Lesson Plans ---
   saveGeneratedLessonPlan(data = {}) {
-    const id = data.id || crypto.randomUUID();
+    const scheduleItemId = data.schedule_item_id || data.scheduleItemId || null;
+    let existing = null;
+    if (scheduleItemId) {
+      existing = this.db.prepare("SELECT id, created_at FROM generated_lesson_plans WHERE schedule_item_id = ?").get(scheduleItemId);
+    }
+    const id = data.id || (existing ? existing.id : crypto.randomUUID());
     const now = new Date().toISOString();
+    const createdAt = existing ? existing.created_at : (data.created_at || now);
     const planJson = typeof data.plan === "object" ? JSON.stringify(data.plan) : (data.plan_json || "{}");
     const warningsJson = typeof data.qa_warnings === "object" ? JSON.stringify(data.qa_warnings) : (data.qa_warnings_json || "[]");
 
@@ -2106,18 +2112,32 @@ class TeacherDatabase {
         lesson_part, plan_json, qa_status, qa_warnings_json, docx_artifact_path, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      id, data.schedule_item_id || data.scheduleItemId || null,
+      id, scheduleItemId,
       data.subject, Number(data.grade) || 1, data.book_series_id || data.bookSeriesId || "",
       data.lesson_title || data.lessonTitle, data.lesson_part || data.lessonPart || "",
       planJson, data.qa_status || data.qaStatus || "pass", warningsJson,
       data.docx_artifact_path || data.docxArtifactPath || "",
-      data.created_at || now, now
+      createdAt, now
     );
     return id;
   }
 
+  upsertGeneratedLessonPlan(data = {}) {
+    return this.saveGeneratedLessonPlan(data);
+  }
+
   getGeneratedLessonPlan(id) {
     const row = this.db.prepare("SELECT * FROM generated_lesson_plans WHERE id = ?").get(id);
+    if (!row) return null;
+    let plan = {};
+    let qaWarnings = [];
+    try { if (row.plan_json) plan = JSON.parse(row.plan_json); } catch (_) {}
+    try { if (row.qa_warnings_json) qaWarnings = JSON.parse(row.qa_warnings_json); } catch (_) {}
+    return { ...row, plan, qaWarnings };
+  }
+
+  getGeneratedLessonPlanByScheduleItem(scheduleItemId) {
+    const row = this.db.prepare("SELECT * FROM generated_lesson_plans WHERE schedule_item_id = ?").get(scheduleItemId);
     if (!row) return null;
     let plan = {};
     let qaWarnings = [];
