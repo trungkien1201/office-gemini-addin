@@ -824,10 +824,13 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
       if (req.method === "POST") {
         try {
           const body = req.body || {};
-          const rawWeek = body.weekNumber !== undefined ? body.weekNumber : (body.week_number !== undefined ? body.week_number : 1);
-          const weekNumber = Number(rawWeek);
-          if (!Number.isInteger(weekNumber) || weekNumber <= 0) {
-            return sendJson(res, 400, { error: "Số thứ tự tuần phải là số nguyên dương (> 0).", code: "INVALID_SCHEDULE_ITEM" });
+          const rawWeek = body.weekNumber !== undefined ? body.weekNumber : (body.week_number !== undefined ? body.week_number : null);
+          let weekNumber = null;
+          if (rawWeek !== undefined && rawWeek !== null) {
+            weekNumber = Number(rawWeek);
+            if (!Number.isInteger(weekNumber) || weekNumber <= 0 || weekNumber > 60) {
+              return sendJson(res, 400, { error: "Số thứ tự tuần phải là số nguyên từ 1 đến 60.", code: "INVALID_SCHEDULE_ITEM" });
+            }
           }
           let rawFilename = body.filename || "";
           let rawPath = "";
@@ -1094,6 +1097,10 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             return sendJson(res, 404, { error: "Tệp thời khóa biểu không tồn tại trên hệ thống lưu trữ.", code: "SCHEDULE_FILE_NOT_FOUND" });
           }
 
+          const previousParseStatus = sch.parse_status || "uploaded";
+          const previousParseError = sch.parse_error || "";
+          const previousParserVersion = sch.parser_version || "";
+
           try {
             db.updateSchedule(id, { parse_status: "parsing" });
             const parseResult = await parseTeachingSchedule(sch.raw_path, req.body || {});
@@ -1109,6 +1116,11 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             });
           } catch (err) {
             if (err.code === "SCHEDULE_HAS_MANUAL_CHANGES") {
+              db.updateSchedule(id, {
+                parse_status: previousParseStatus,
+                parse_error: previousParseError,
+                parser_version: previousParserVersion
+              });
               return sendJson(res, 409, { error: err.message, code: err.code });
             }
             db.updateSchedule(id, { parse_status: "error", parse_error: err.message });

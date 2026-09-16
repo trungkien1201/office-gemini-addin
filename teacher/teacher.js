@@ -85,7 +85,13 @@ async function apiCall(endpoint, method = "GET", body = null) {
   if (body) options.body = JSON.stringify(body);
   const res = await fetch(endpoint, options);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || ("Lỗi HTTP " + res.status));
+  if (!res.ok) {
+    const error = new Error(data.error || ("Lỗi HTTP " + res.status));
+    error.status = res.status;
+    error.code = data.code || null;
+    error.data = data;
+    throw error;
+  }
   return data;
 }
 
@@ -694,9 +700,10 @@ function showScheduleInfo(sch) {
   const meta = document.getElementById("schedule-meta-text");
   if (!box || !sch) return;
   box.style.display = "block";
-  if (title) title.textContent = "KẾ HOẠCH DẠY HỌC TUẦN " + (sch.week_number || 1);
+  if (title) title.textContent = "KẾ HOẠCH DẠY HỌC " + (sch.week_number ? ("TUẦN " + sch.week_number) : "— TUẦN: Chưa xác định");
   const itemCount = (sch.items || []).length;
-  if (meta) meta.textContent = "Từ " + (sch.start_date || "Đầu tuần") + " đến " + (sch.end_date || "Cuối tuần") + " • " + itemCount + " tiết học";
+  const weekPart = sch.week_number ? ("Tuần " + sch.week_number + " • ") : "Tuần: Chưa xác định • ";
+  if (meta) meta.textContent = weekPart + "Từ " + (sch.start_date || "Đầu tuần") + " đến " + (sch.end_date || "Cuối tuần") + " • " + itemCount + " tiết học";
 }
 
 function renderSchedulePreview(sch) {
@@ -1102,12 +1109,31 @@ document.addEventListener("DOMContentLoaded", function () {
         btnParseSch.disabled = true;
         btnParseSch.textContent = "⏳ Đang đọc kế hoạch...";
         showToast("info", "Đang trích xuất thời khóa biểu từ tệp...");
-        const res = await apiCall(`/api/teacher/schedules/${TeacherState.activeScheduleId}/parse`, "POST");
+        let res;
+        try {
+          res = await apiCall(`/api/teacher/schedules/${TeacherState.activeScheduleId}/parse`, "POST");
+        } catch (parseErr) {
+          if (parseErr.code === "SCHEDULE_HAS_MANUAL_CHANGES" || parseErr.status === 409) {
+            const confirmed = confirm("Thời khóa biểu đã có bài học được xác nhận thủ công hoặc đã sinh giáo án.\nBạn có chắc chắn muốn đọc lại từ tệp nguồn và ghi đè không?");
+            if (confirmed) {
+              res = await apiCall(`/api/teacher/schedules/${TeacherState.activeScheduleId}/parse`, "POST", { force: true });
+            } else {
+              btnParseSch.disabled = false;
+              btnParseSch.textContent = "⚡ Bắt đầu bóc tách";
+              showToast("info", "Đã hủy thao tác đọc lại tệp.");
+              return;
+            }
+          } else {
+            throw parseErr;
+          }
+        }
+
         const summary = res.summary || {};
         const title = document.getElementById("schedule-title-text");
         const meta = document.getElementById("schedule-meta-text");
-        if (title) title.textContent = "KẾ HOẠCH DẠY HỌC TUẦN " + (summary.weekNumber || 1);
-        if (meta) meta.textContent = "Từ " + (summary.startDate || "Đầu tuần") + " đến " + (summary.endDate || "Cuối tuần") + " • " + (summary.totalItems || 0) + " tiết học";
+        if (title) title.textContent = "KẾ HOẠCH DẠY HỌC " + (summary.weekNumber ? ("TUẦN " + summary.weekNumber) : "— TUẦN: Chưa xác định");
+        const weekPrefix = summary.weekNumber ? ("Tuần " + summary.weekNumber + " • ") : "Tuần: Chưa xác định • ";
+        if (meta) meta.textContent = weekPrefix + "Từ " + (summary.startDate || "Đầu tuần") + " đến " + (summary.endDate || "Cuối tuần") + " • " + (summary.totalItems || 0) + " tiết học";
         btnParseSch.style.display = "none";
 
         // Reload schedule data and preview
@@ -1117,7 +1143,8 @@ document.addEventListener("DOMContentLoaded", function () {
           await refreshScheduleAvailability(full.schedule.id);
           renderSchedulePreview(full.schedule);
         }
-        showToast("success", `✅ Đã đọc ${summary.totalItems} tiết (Tuần ${summary.weekNumber}: ${summary.startDate || "?"} - ${summary.endDate || "?"})`);
+        const weekToast = summary.weekNumber ? `Tuần ${summary.weekNumber}` : "Tuần chưa xác định";
+        showToast("success", `✅ Đã đọc ${summary.totalItems} tiết (${weekToast}: ${summary.startDate || "?"} - ${summary.endDate || "?"})`);
       } catch (err) {
         showToast("error", "Lỗi đọc kế hoạch: " + err.message);
         btnParseSch.disabled = false;
@@ -1303,8 +1330,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
       const res = await apiCall("/api/teacher/schedules", "POST", {
         filename: file.name,
-        base64: base64Data,
-        weekNumber: 1
+        base64: base64Data
       });
 
       if (res && res.scheduleId) {

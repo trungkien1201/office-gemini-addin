@@ -1769,6 +1769,9 @@ class TeacherDatabase {
   createSchedule(data = {}) {
     const id = data.id || crypto.randomUUID();
     const now = new Date().toISOString();
+    const rawWeek = data.week_number !== undefined ? data.week_number : data.weekNumber;
+    const weekNumber = (rawWeek !== undefined && rawWeek !== null) ? Number(rawWeek) : null;
+
     this.db.prepare(`
       INSERT INTO teaching_schedules (
         id, week_number, start_date, end_date, raw_filename,
@@ -1777,7 +1780,7 @@ class TeacherDatabase {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
-      data.week_number !== undefined ? Number(data.week_number) : (data.weekNumber !== undefined ? Number(data.weekNumber) : 1),
+      weekNumber,
       data.start_date || data.startDate || "",
       data.end_date || data.endDate || "",
       data.raw_filename || data.rawFilename || "",
@@ -1814,7 +1817,8 @@ class TeacherDatabase {
     if (!current) throw new Error("Không tìm thấy thời khóa biểu.");
 
     const now = new Date().toISOString();
-    const weekNumber = updates.week_number !== undefined ? Number(updates.week_number) : (updates.weekNumber !== undefined ? Number(updates.weekNumber) : current.week_number);
+    const rawWeek = updates.week_number !== undefined ? updates.week_number : updates.weekNumber;
+    const weekNumber = rawWeek !== undefined ? (rawWeek === null ? null : Number(rawWeek)) : current.week_number;
     const startDate = updates.start_date !== undefined ? updates.start_date : (updates.startDate !== undefined ? updates.startDate : current.start_date);
     const endDate = updates.end_date !== undefined ? updates.end_date : (updates.endDate !== undefined ? updates.endDate : current.end_date);
     const rawFilename = updates.raw_filename !== undefined ? updates.raw_filename : (updates.rawFilename !== undefined ? updates.rawFilename : current.raw_filename);
@@ -1876,7 +1880,8 @@ class TeacherDatabase {
       }
 
       // 3. Update schedule metadata & status
-      const weekNum = meta.weekNumber !== undefined ? Number(meta.weekNumber) : schedule.week_number;
+      const rawMetaWeek = meta.weekNumber !== undefined ? meta.weekNumber : meta.week_number;
+      const weekNum = (rawMetaWeek !== undefined && rawMetaWeek !== null) ? Number(rawMetaWeek) : schedule.week_number;
       const startD = meta.startDate || schedule.start_date || "";
       const endD = meta.endDate || schedule.end_date || "";
 
@@ -1930,13 +1935,13 @@ class TeacherDatabase {
     const lessonTitle = rawTitle !== undefined && rawTitle !== null ? String(rawTitle).trim() : "GVBM dạy";
 
     const rawParseConf = item.parse_confidence !== undefined ? item.parse_confidence : item.parseConfidence;
-    const parseConfidence = rawParseConf !== undefined ? Number(rawParseConf) : 0;
+    const parseConfidence = rawParseConf !== undefined && rawParseConf !== null ? Number(rawParseConf) : 0;
     if (typeof parseConfidence !== "number" || isNaN(parseConfidence) || parseConfidence < 0 || parseConfidence > 1) {
       throw new Error("parse_confidence phải nằm trong khoảng từ 0 đến 1.");
     }
 
     const rawMatchConf = item.match_confidence !== undefined ? item.match_confidence : item.matchConfidence;
-    const matchConfidence = rawMatchConf !== undefined ? Number(rawMatchConf) : 0;
+    const matchConfidence = rawMatchConf !== undefined && rawMatchConf !== null ? Number(rawMatchConf) : 0;
     if (typeof matchConfidence !== "number" || isNaN(matchConfidence) || matchConfidence < 0 || matchConfidence > 1) {
       throw new Error("match_confidence phải nằm trong khoảng từ 0 đến 1.");
     }
@@ -1946,6 +1951,11 @@ class TeacherDatabase {
     const rawMatchCandidates = item.match_candidates_json !== undefined
       ? (typeof item.match_candidates_json === "string" ? item.match_candidates_json : JSON.stringify(item.match_candidates_json))
       : (item.matchCandidates !== undefined ? JSON.stringify(item.matchCandidates) : null);
+
+    const rawParseNotes = item.parse_notes !== undefined ? item.parse_notes : item.parseNotes;
+    const parseNotes = typeof rawParseNotes === "object" && rawParseNotes !== null
+      ? JSON.stringify(rawParseNotes)
+      : (rawParseNotes || "");
 
     this.db.prepare(`
       INSERT INTO teaching_schedule_items (
@@ -1967,7 +1977,7 @@ class TeacherDatabase {
       rawMatchCandidates,
       parseConfidence,
       item.raw_text || item.rawText || "",
-      item.parse_notes || item.parseNotes || "",
+      parseNotes,
       item.status || "pending",
       now
     );

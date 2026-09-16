@@ -10,9 +10,10 @@ const {
   normalizeScheduleDate,
   detectSpecialistMarker,
   detectGvbmSpecialist,
-  calculateRowConfidence
+  calculateRowConfidence,
+  setParseConfidence
 } = require("./scheduleRowNormalizer");
-const { parseDocxSchedule, extractScheduleHeadingMetadata } = require("./docxScheduleParser");
+const { parseDocxSchedule, extractScheduleHeadingMetadata, decodeXmlText } = require("./docxScheduleParser");
 const { parsePdfSchedule } = require("./pdfScheduleParser");
 const { extractLessonPartAndTitle } = require("../utils");
 
@@ -29,8 +30,10 @@ module.exports = {
   detectSpecialistMarker,
   detectGvbmSpecialist,
   calculateRowConfidence,
+  setParseConfidence,
   extractScheduleHeadingMetadata,
   extractLessonPartAndTitle,
+  decodeXmlText,
   parseDocxSchedule,
   parsePdfSchedule
 };

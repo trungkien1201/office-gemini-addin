@@ -5,14 +5,30 @@ const JSZip = require("jszip");
 const { scoreScheduleTable } = require("./scheduleTableDetector");
 const { normalizeScheduleRow } = require("./scheduleRowNormalizer");
 
-const MAX_DECOMPRESSED_SIZE = 25 * 1024 * 1024; // 25MB safety limit
+const MAX_INPUT_BUFFER_SIZE = 50 * 1024 * 1024; // 50MB safety limit
+const MAX_DOCUMENT_XML_SIZE = 20 * 1024 * 1024; // 20MB document.xml safety limit
+
+/**
+ * Decodes standard XML entities and numeric character references.
+ */
+function decodeXmlText(str) {
+  if (!str || typeof str !== "string") return "";
+  return str
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, "\"")
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
 
 /**
  * Extracts schedule heading metadata from text paragraphs
  */
 function extractScheduleHeadingMetadata(text) {
   const meta = {
-    weekNumber: 1,
+    weekNumber: null,
     startDate: "",
     endDate: "",
     headingYear: null
@@ -21,7 +37,10 @@ function extractScheduleHeadingMetadata(text) {
 
   const wMatch = text.match(/(?:tuần|tuan)\s*([0-9]{1,2})/i);
   if (wMatch) {
-    meta.weekNumber = parseInt(wMatch[1], 10);
+    const num = parseInt(wMatch[1], 10);
+    if (num >= 1 && num <= 60) {
+      meta.weekNumber = num;
+    }
   }
 
   const rangeMatch = text.match(/(?:từ|tu)\s*(?:ngày)?\s*([0-9]{1,2})[\/\-\.]([0-9]{1,2})(?:[\/\-\.]([0-9]{4}))?\s*(?:đến|den)\s*(?:ngày)?\s*([0-9]{1,2})[\/\-\.]([0-9]{1,2})(?:[\/\-\.]([0-9]{4}))?/i);
@@ -57,6 +76,15 @@ async function parseDocxSchedule(bufOrPath, options = {}) {
     buf = fs.readFileSync(bufOrPath);
   }
 
+  const maxInputBufferSize = options.maxInputBufferSize || MAX_INPUT_BUFFER_SIZE;
+  const maxDocumentXmlSize = options.maxDocumentXmlSize || MAX_DOCUMENT_XML_SIZE;
+
+  if (buf.length > maxInputBufferSize) {
+    const error = new Error("Tệp DOCX vượt quá kích thước cho phép (50MB).");
+    error.code = "FILE_TOO_LARGE";
+    throw error;
+  }
+
   let zip;
   try {
     zip = await JSZip.loadAsync(buf);
@@ -66,17 +94,10 @@ async function parseDocxSchedule(bufOrPath, options = {}) {
     throw error;
   }
 
-  // Security check: Zip Slip & size bomb
-  let totalDecompressedSize = 0;
-  for (const [filename, fileObj] of Object.entries(zip.files)) {
+  // Security check: Zip Slip
+  for (const filename of Object.keys(zip.files)) {
     if (filename.includes("..") || filename.startsWith("/") || filename.startsWith("\\")) {
       const error = new Error("Tệp DOCX chứa đường dẫn nén không an toàn (Zip Slip).");
-      error.code = "INVALID_SCHEDULE_FILE";
-      throw error;
-    }
-    totalDecompressedSize += (fileObj._data ? fileObj._data.uncompressedSize || 0 : 0);
-    if (totalDecompressedSize > MAX_DECOMPRESSED_SIZE) {
-      const error = new Error("Tệp DOCX vượt quá giới hạn kích thước giải nén an toàn (25MB).");
       error.code = "INVALID_SCHEDULE_FILE";
       throw error;
     }
@@ -90,10 +111,15 @@ async function parseDocxSchedule(bufOrPath, options = {}) {
   }
 
   const xml = await docXmlFile.async("text");
+  if (xml.length > maxDocumentXmlSize) {
+    const error = new Error("Tệp document.xml trong DOCX vượt quá giới hạn an toàn (20MB).");
+    error.code = "INVALID_SCHEDULE_FILE";
+    throw error;
+  }
 
   // 1. Extract headings before tables
   const scheduleMeta = {
-    weekNumber: 1,
+    weekNumber: null,
     startDate: "",
     endDate: "",
     headingYear: null
@@ -101,13 +127,16 @@ async function parseDocxSchedule(bufOrPath, options = {}) {
 
   const pMatches = [...xml.matchAll(/<w:p(?:\s[^>]*)?>([\s\S]*?)<\/w:p>/g)];
   for (let i = 0; i < Math.min(25, pMatches.length); i++) {
-    const pText = [...pMatches[i][1].matchAll(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g)].map(m => m[1]).join("").trim();
+    const pText = [...pMatches[i][1].matchAll(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g)].map(m => decodeXmlText(m[1])).join("").trim();
     if (!pText) continue;
 
     // Week number
     const wMatch = pText.match(/(?:kế\s*hoạch\s*dạy\s*học\s*)?tuần\s*(\d+)/i);
     if (wMatch) {
-      scheduleMeta.weekNumber = parseInt(wMatch[1], 10);
+      const num = parseInt(wMatch[1], 10);
+      if (num >= 1 && num <= 60) {
+        scheduleMeta.weekNumber = num;
+      }
     }
 
     // Date range: Từ ngày 7/9/2026 đến hết ngày 11/9/2026
@@ -155,7 +184,7 @@ async function parseDocxSchedule(bufOrPath, options = {}) {
     const rawGrid = rowMatches.map(r => {
       const cellMatches = [...r[1].matchAll(/<w:tc(?:\s[^>]*)?>([\s\S]*?)<\/w:tc>/g)];
       return cellMatches.map(c => {
-        return [...c[1].matchAll(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g)].map(m => m[1]).join("").trim();
+        return [...c[1].matchAll(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g)].map(m => decodeXmlText(m[1])).join("").trim();
       });
     });
 
@@ -189,7 +218,7 @@ async function parseDocxSchedule(bufOrPath, options = {}) {
     const expandedCells = [];
     for (const cMatch of cellMatches) {
       const cXml = cMatch[1];
-      const text = [...cXml.matchAll(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g)].map(m => m[1]).join("").trim();
+      const text = [...cXml.matchAll(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g)].map(m => decodeXmlText(m[1])).join("").trim();
       const vMergeMatch = cXml.match(/<w:vMerge(?:\s+w:val="([^"]*)")?\s*\/>/);
       let vMergeType = null;
       if (vMergeMatch) {
@@ -300,6 +329,7 @@ async function parseDocxSchedule(bufOrPath, options = {}) {
 }
 
 module.exports = {
+  decodeXmlText,
   extractScheduleHeadingMetadata,
   parseDocxSchedule
 };

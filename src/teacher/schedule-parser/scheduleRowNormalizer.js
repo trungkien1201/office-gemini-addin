@@ -58,8 +58,19 @@ function pad2(n) {
   return String(n).padStart(2, "0");
 }
 
+function isLeapYear(year) {
+  return (year % 4 === 0 && year % 100 !== 0) || (year % 400 === 0);
+}
+
+function isValidCalendarDate(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const daysInMonth = [31, (isLeapYear(year) ? 29 : 28), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return day <= daysInMonth[month - 1];
+}
+
 function normalizeDate(val, headingYear = null) {
-  if (!val || typeof val !== "string") return { date: "", yearKnown: false };
+  if (!val || typeof val !== "string") return { date: "", yearKnown: false, rawDate: "", invalidDate: false };
   const cleaned = val.trim();
 
   // Full date: 07/09/2026, 7-9-2026, 7/9/2026
@@ -68,9 +79,10 @@ function normalizeDate(val, headingYear = null) {
     const day = parseInt(fullMatch[1], 10);
     const month = parseInt(fullMatch[2], 10);
     const year = parseInt(fullMatch[3], 10);
-    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-      return { date: `${year}-${pad2(month)}-${pad2(day)}`, yearKnown: true };
+    if (!isValidCalendarDate(year, month, day)) {
+      return { date: "", yearKnown: true, rawDate: cleaned, invalidDate: true, year, month, day };
     }
+    return { date: `${year}-${pad2(month)}-${pad2(day)}`, yearKnown: true, rawDate: cleaned, invalidDate: false, year, month, day };
   }
 
   // Partial date: 07/09 or 7-9
@@ -78,22 +90,37 @@ function normalizeDate(val, headingYear = null) {
   if (partMatch) {
     const day = parseInt(partMatch[1], 10);
     const month = parseInt(partMatch[2], 10);
-    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-      if (headingYear) {
-        return { date: `${headingYear}-${pad2(month)}-${pad2(day)}`, yearKnown: true };
+    if (headingYear) {
+      if (!isValidCalendarDate(headingYear, month, day)) {
+        return { date: "", yearKnown: true, rawDate: cleaned, invalidDate: true, year: headingYear, month, day };
       }
-      return { date: `${pad2(month)}-${pad2(day)}`, yearKnown: false };
+      return { date: `${headingYear}-${pad2(month)}-${pad2(day)}`, yearKnown: true, rawDate: cleaned, invalidDate: false, year: headingYear, month, day };
     }
+    // Item 22: If year is UNKNOWN, date = "" (do not store partial "MM-DD" as date)
+    const validMonthDay = (month >= 1 && month <= 12 && day >= 1 && day <= 31);
+    return { date: "", yearKnown: false, rawDate: cleaned, invalidDate: !validMonthDay, month, day };
   }
 
-  return { date: "", yearKnown: false };
+  return { date: "", yearKnown: false, rawDate: cleaned, invalidDate: false };
 }
 
 function detectSpecialistMarker(text) {
   if (!text || typeof text !== "string") return false;
-  return /\b(?:gvbm|giáo\s+viên\s+bộ\s+môn)(?:\s+dạy|\s+giảng)?\b/i.test(text) ||
-    /\b(?:cô|thầy)\s+[a-zà-ỹA-ZÀ-Ỹ0-9\s]+\s+dạy\b/i.test(text) ||
-    /\bgvbm\b/i.test(text);
+  const t = text.trim();
+  // 1. Explicit GVBM markers
+  if (/\b(?:gvbm|giáo\s+viên\s+bộ\s+môn)\b/i.test(t)) return true;
+  // 2. Parenthesized teacher annotation, e.g. (Cô Hương dạy) or (Thầy Nam dạy)
+  if (/\(\s*(?:cô|thầy)\s+(?!giáo\b)[a-zà-ỹA-ZÀ-Ỹ0-9\s]+\s+dạy\s*\)/i.test(t)) return true;
+  // 3. Short standalone annotation (< 25 chars), e.g. "Cô Hương dạy", "Thầy Nam dạy"
+  if (t.length <= 25 && /^(?:cô|thầy)\s+(?!giáo\b)[a-zà-ỹA-ZÀ-Ỹ0-9\s]+\s+dạy$/i.test(t)) return true;
+  return false;
+}
+
+function setParseConfidence(item, value) {
+  if (!item) return;
+  const clamped = Number(Math.max(0.0, Math.min(1.0, value)).toFixed(2));
+  item.parseConfidence = clamped;
+  item.parse_confidence = clamped;
 }
 
 function normalizeScheduleRow({
@@ -112,6 +139,29 @@ function normalizeScheduleRow({
   const dayOfWeek = normalizeDayOfWeek(rawDay);
   const dateInfo = normalizeDate(rawDate, headingYear);
   const date = dateInfo.date;
+
+  const warnings = [];
+
+  // Calendar validation warning
+  if (dateInfo.invalidDate) {
+    warnings.push("INVALID_DATE");
+  } else if (rawDate && !dateInfo.yearKnown) {
+    warnings.push("DATE_YEAR_UNKNOWN");
+  }
+
+  // Day / Date consistency check
+  if (dateInfo.year && dateInfo.month && dateInfo.day && !dateInfo.invalidDate) {
+    const d = new Date(Date.UTC(dateInfo.year, dateInfo.month - 1, dateInfo.day));
+    const weekdayMap = ["Chủ Nhật", "Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy"];
+    const actualDayOfWeek = weekdayMap[d.getUTCDay()];
+    if (dayOfWeek && actualDayOfWeek && dayOfWeek !== actualDayOfWeek) {
+      warnings.push("DAY_DATE_MISMATCH");
+    }
+  }
+
+  if (isDayMerged) warnings.push("MERGED_DAY_PROPAGATED");
+  if (isDateMerged) warnings.push("MERGED_DATE_PROPAGATED");
+  if (!dayOfWeek) warnings.push("DAY_MISSING");
 
   let periodNumber = null;
   const periodMatch = String(rawPeriod).match(/\b(\d+)\b/);
@@ -142,9 +192,13 @@ function normalizeScheduleRow({
   const shouldGenerate = !isSpecialist;
 
   let dateConf = 1.0;
-  if (!date) dateConf = 0.0;
-  else if (!dateInfo.yearKnown) dateConf = 0.75;
-  else if (isDateMerged) dateConf = 0.90;
+  if (!date) {
+    dateConf = dateInfo.invalidDate ? 0.0 : (rawDate ? 0.25 : 0.0);
+  } else if (!dateInfo.yearKnown) {
+    dateConf = 0.75;
+  } else if (isDateMerged) {
+    dateConf = 0.90;
+  }
 
   let dayConf = 1.0;
   if (!dayOfWeek) dayConf = 0.0;
@@ -156,6 +210,10 @@ function normalizeScheduleRow({
 
   let totalConfidence = (dateConf * 0.2) + (dayConf * 0.2) + (periodConf * 0.25) + (subjectConf * 0.2) + (titleConf * 0.15);
   totalConfidence = Number(Math.max(0.0, Math.min(1.0, totalConfidence)).toFixed(2));
+
+  if (totalConfidence < 0.75) {
+    warnings.push("LOW_PARSE_CONFIDENCE");
+  }
 
   const rawParts = [
     rawDay.trim(),
@@ -176,8 +234,11 @@ function normalizeScheduleRow({
       lessonTitle: titleConf
     },
     dateInfo: {
-      yearKnown: dateInfo.yearKnown
+      yearKnown: dateInfo.yearKnown,
+      rawDate: dateInfo.rawDate,
+      invalidDate: dateInfo.invalidDate
     },
+    warnings,
     isSpecialist,
     source: {
       tableIndex,
@@ -209,7 +270,8 @@ function normalizeScheduleRow({
     raw_text: rawText,
     parseNotes,
     parse_notes: parseNotes,
-    dateInfo
+    dateInfo,
+    warnings
   };
 }
 
@@ -245,11 +307,14 @@ function normalizeScheduleDate(val, year) {
 }
 
 module.exports = {
+  isLeapYear,
+  isValidCalendarDate,
   normalizeDayOfWeek,
   normalizeDate,
   normalizeScheduleDate,
   detectSpecialistMarker,
   detectGvbmSpecialist,
   calculateRowConfidence,
+  setParseConfidence,
   normalizeScheduleRow
 };

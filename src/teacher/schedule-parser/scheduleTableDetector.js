@@ -1,46 +1,45 @@
 "use strict";
 
-const ACTIVITY_KEYWORDS = [
-  "hoạt động của giáo viên",
-  "hoạt động của học sinh",
-  "hoạt động dạy học",
-  "tiến trình dạy học",
-  "mục tiêu",
-  "khởi động",
-  "khám phá",
-  "luyện tập",
-  "vận dụng",
-  "đánh giá kết quả cuối tuần",
-  "kế hoạch tuần tới"
-];
+const MAX_HEADER_SCAN_ROWS = 8;
+
+/**
+ * Detects explicit activity plan headers (strong rejection signals).
+ */
+function isExplicitActivityHeader(row = []) {
+  const rowText = row.map(c => String(c || "").toLowerCase().trim()).join(" ");
+  const hasGv = /hoạt\s*động\s*(?:của\s*)?gv|hoạt\s*động\s*(?:của\s*)?giáo\s*viên/i.test(rowText);
+  const hasHs = /hoạt\s*động\s*(?:của\s*)?hs|hoạt\s*động\s*(?:của\s*)?học\s*sinh/i.test(rowText);
+  if (hasGv && hasHs) return true;
+  if (/tiến\s*trình\s*(?:dạy\s*học|tiết\s*dạy)/i.test(rowText)) return true;
+  if (/nội\s*dung\s*hoạt\s*động/i.test(rowText) && (hasGv || hasHs)) return true;
+  return false;
+}
 
 /**
  * Evaluates whether a table is a teaching schedule table or an activity table.
  * Returns { score, isScheduleTable, headerRowIndex, columnMap }
  */
-function scoreScheduleTable(tableRows = []) {
+function scoreScheduleTable(tableRows = [], options = {}) {
   if (!tableRows || tableRows.length === 0) {
     return { score: -100, isScheduleTable: false, headerRowIndex: -1, columnMap: null };
   }
 
-  // First inspect all rows for activity table contamination
-  let activityCount = 0;
-  for (let r = 0; r < Math.min(10, tableRows.length); r++) {
-    const rowText = (tableRows[r] || []).join(" ").toLowerCase();
-    for (const kw of ACTIVITY_KEYWORDS) {
-      if (rowText.includes(kw)) activityCount++;
+  const maxScan = options.maxHeaderScanRows || MAX_HEADER_SCAN_ROWS;
+  const scanLimit = Math.min(maxScan, tableRows.length);
+
+  // 1. Check for explicit activity table headers (strong rejection)
+  for (let r = 0; r < scanLimit; r++) {
+    if (isExplicitActivityHeader(tableRows[r] || [])) {
+      return { score: -100, isScheduleTable: false, headerRowIndex: -1, columnMap: null };
     }
-  }
-  if (activityCount >= 2) {
-    return { score: -100, isScheduleTable: false, headerRowIndex: -1, columnMap: null };
   }
 
   let bestScore = -1;
   let bestHeaderIdx = -1;
   let bestColumnMap = null;
 
-  // Search the first 3 rows for the best schedule header row
-  for (let r = 0; r < Math.min(3, tableRows.length); r++) {
+  // 2. Search up to MAX_HEADER_SCAN_ROWS for the best schedule header row
+  for (let r = 0; r < scanLimit; r++) {
     const row = tableRows[r] || [];
     let score = 0;
     const colMap = {

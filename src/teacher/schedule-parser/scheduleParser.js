@@ -76,7 +76,7 @@ async function parseTeachingSchedule(input, options = {}) {
     diagnostics: parseResult.diagnostics,
     qa,
     summary: {
-      weekNumber: sched.weekNumber || 1,
+      weekNumber: sched.weekNumber !== undefined ? sched.weekNumber : null,
       startDate: sched.startDate || "",
       endDate: sched.endDate || "",
       totalItems: qa.stats.totalItems,

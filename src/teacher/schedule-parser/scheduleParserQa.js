@@ -19,6 +19,23 @@ function validateParsedSchedule(resultOrItems = {}, optionalSchedule = {}) {
     items = resultOrItems.items || [];
   }
 
+  // Week number validation
+  const rawWeek = schedule.weekNumber !== undefined ? schedule.weekNumber : schedule.week_number;
+  if (rawWeek !== undefined && rawWeek !== null) {
+    const wNum = Number(rawWeek);
+    if (!Number.isInteger(wNum) || wNum < 1 || wNum > 60) {
+      warnings.push({
+        code: "INVALID_WEEK_NUMBER",
+        message: `Số tuần không hợp lệ: ${rawWeek} (chỉ chấp nhận từ 1 đến 60).`
+      });
+    }
+  } else {
+    warnings.push({
+      code: "WEEK_NUMBER_UNKNOWN",
+      message: "Chưa xác định được số tuần trong kế hoạch dạy học."
+    });
+  }
+
   // 1. FATAL: NO_SCHEDULE_ITEMS
   if (!items || items.length === 0) {
     fatalErrors.push({
@@ -35,7 +52,7 @@ function validateParsedSchedule(resultOrItems = {}, optionalSchedule = {}) {
   }
 
   let specialistCount = 0;
-  let reviewCount = 0;
+  const reviewRows = new Set();
   const seenItems = new Set();
 
   for (let i = 0; i < items.length; i++) {
@@ -69,6 +86,7 @@ function validateParsedSchedule(resultOrItems = {}, optionalSchedule = {}) {
       specialistCount++;
     } else {
       if (!lessonTitle || !String(lessonTitle).trim()) {
+        reviewRows.add(i);
         warnings.push({
           code: "LESSON_TITLE_MISSING",
           message: `Tiết ${periodNumber} môn '${subject}' chưa có tên bài dạy.`
@@ -76,7 +94,26 @@ function validateParsedSchedule(resultOrItems = {}, optionalSchedule = {}) {
       }
     }
 
+    const itemWarnings = item.warnings || (item.parseNotes && item.parseNotes.warnings) || [];
+
+    if (itemWarnings.includes("INVALID_DATE")) {
+      reviewRows.add(i);
+      warnings.push({
+        code: "INVALID_DATE",
+        message: `Tiết ${periodNumber} môn '${subject}' có ngày lịch không hợp lệ.`
+      });
+    }
+
+    if (itemWarnings.includes("DAY_DATE_MISMATCH")) {
+      reviewRows.add(i);
+      warnings.push({
+        code: "DAY_DATE_MISMATCH",
+        message: `Tiết ${periodNumber} môn '${subject}': Thứ (${dayOfWeek}) và Ngày (${date}) không khớp theo lịch thực tế.`
+      });
+    }
+
     if (!date) {
+      reviewRows.add(i);
       warnings.push({
         code: "DATE_MISSING",
         message: `Tiết ${periodNumber} môn '${subject}' chưa xác định được ngày học.`
@@ -89,6 +126,7 @@ function validateParsedSchedule(resultOrItems = {}, optionalSchedule = {}) {
     }
 
     if (!dayOfWeek) {
+      reviewRows.add(i);
       warnings.push({
         code: "DAY_MISSING",
         message: `Tiết ${periodNumber} môn '${subject}' chưa xác định được thứ trong tuần.`
@@ -96,18 +134,20 @@ function validateParsedSchedule(resultOrItems = {}, optionalSchedule = {}) {
     }
 
     if (parseConfidence !== undefined && parseConfidence !== null && parseConfidence < 0.75) {
-      reviewCount++;
+      reviewRows.add(i);
       warnings.push({
         code: "LOW_PARSE_CONFIDENCE",
         message: `Tiết ${periodNumber} môn '${subject}' có độ tin cậy trích xuất thấp (${parseConfidence}).`
       });
     }
 
-    // DATE_OUTSIDE_SCHEDULE_RANGE check
+    // DATE_OUTSIDE_SCHEDULE_RANGE check (only compare full YYYY-MM-DD dates)
     const schedStart = schedule.startDate || schedule.start_date;
     const schedEnd = schedule.endDate || schedule.end_date;
-    if (schedStart && schedEnd && date) {
+    const isFullIsoDate = /^\d{4}-\d{2}-\d{2}$/;
+    if (schedStart && schedEnd && date && isFullIsoDate.test(schedStart) && isFullIsoDate.test(schedEnd) && isFullIsoDate.test(date)) {
       if (date < schedStart || date > schedEnd) {
+        reviewRows.add(i);
         warnings.push({
           code: "DATE_OUTSIDE_SCHEDULE_RANGE",
           message: `Ngày ${date} nằm ngoài khoảng thời gian tuần (${schedStart} đến ${schedEnd}).`
@@ -118,6 +158,7 @@ function validateParsedSchedule(resultOrItems = {}, optionalSchedule = {}) {
     // DUPLICATE_SCHEDULE_ITEM check
     const dedupKey = `${date}_${periodNumber}_${subject}_${lessonTitle}`.toLowerCase();
     if (seenItems.has(dedupKey)) {
+      reviewRows.add(i);
       warnings.push({
         code: "DUPLICATE_SCHEDULE_ITEM",
         message: `Trùng lặp tiết dạy: ${dayOfWeek} tiết ${periodNumber} môn '${subject}' - '${lessonTitle}'.`
@@ -137,7 +178,7 @@ function validateParsedSchedule(resultOrItems = {}, optionalSchedule = {}) {
     stats: {
       totalItems: items.length,
       specialistItems: specialistCount,
-      reviewItems: reviewCount
+      reviewItems: reviewRows.size
     }
   };
 }
