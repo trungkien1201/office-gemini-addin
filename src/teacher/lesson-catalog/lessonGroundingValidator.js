@@ -1,6 +1,7 @@
 "use strict";
 
 const { normalizeSubjectName } = require("../utils");
+const { validateLessonCatalog } = require("./lessonCatalogQa");
 
 /**
  * Resolves book series ID for a subject based on profile configuration.
@@ -102,20 +103,26 @@ function resolveTargetGrade({ scheduleItem, schedule, profile, explicitGrade } =
  * Shared validator for lesson grounding invariants across Auto Match, Manual Match,
  * and Preserved Manual Match.
  */
-function validateLessonGrounding(db, {
-  scheduleItem = {},
-  lesson = null,
-  lessonId = null,
-  profile = null,
-  explicitSeriesId = null,
-  explicitGrade = null
-} = {}) {
+function validateLessonGrounding(db, targetArg = {}) {
+  const options = (typeof targetArg === "string")
+    ? { lessonId: targetArg }
+    : (targetArg && targetArg.textbook_id ? { lesson: targetArg, lessonId: targetArg.id } : (targetArg || {}));
+
+  const {
+    scheduleItem = {},
+    lesson = null,
+    lessonId = null,
+    profile = null,
+    explicitSeriesId = null,
+    explicitGrade = null
+  } = options;
+
   const targetProfile = profile !== undefined && profile !== null
     ? profile
     : ((db && typeof db.getTeachingProfile === "function") ? db.getTeachingProfile() : null) || {};
 
   // 1. Resolve lesson
-  let targetLesson = lesson;
+  let targetLesson = (lesson && typeof lesson === "object") ? lesson : null;
   const targetId = lessonId || (lesson && typeof lesson === "object" ? lesson.id : (typeof lesson === "string" ? lesson : null));
   if (!targetLesson && targetId && db) {
     targetLesson = db.getCatalogLesson(targetId);
@@ -194,6 +201,28 @@ function validateLessonGrounding(db, {
       bookSeriesId: null,
       currentRevision: tbRev
     };
+  }
+
+  // Check if current usable catalog has fatal QA errors
+  if (db && typeof db.getCatalogLessons === "function") {
+    const allLessons = db.getCatalogLessons(textbook.id);
+    const usable = allLessons.filter(l => Number(l.textbook_index_revision || 0) === tbRev && l.status !== "rejected");
+    if (usable.length > 0) {
+      const catQa = validateLessonCatalog(usable, textbook.page_count || 100);
+      if (!catQa.isValid) {
+        return {
+          valid: false,
+          code: "CATALOG_QA_FAILED",
+          reason: "Danh mục bài học của sách giáo khoa có lỗi kiểm định nghiêm trọng (QA fatal).",
+          lesson: targetLesson,
+          textbook,
+          canonicalSubject: null,
+          grade: null,
+          bookSeriesId: null,
+          currentRevision: tbRev
+        };
+      }
+    }
   }
 
   // 3. Resolve target grade

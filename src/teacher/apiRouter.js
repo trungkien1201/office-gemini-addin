@@ -20,7 +20,8 @@ const {
   isValidSlug,
   normalizeSubjectName,
   getTemplateGradeSpecificity,
-  getTemplateResolutionType
+  getTemplateResolutionType,
+  isPathInside
 } = require("./utils");
 const {
   buildLessonCatalog,
@@ -29,6 +30,7 @@ const {
   resolveBookSeriesForSubject,
   validateLessonGrounding
 } = require("./lesson-catalog");
+const { parseTeachingSchedule } = require("./schedule-parser");
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
@@ -657,6 +659,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
               }));
               return sendJson(res, 200, {
                 success: true,
+                catalogUsable: Boolean(result.finalCatalogQa && result.finalCatalogQa.isValid),
                 textbookId: id,
                 revision: result.revision,
                 totalLessons: result.totalLessons,
@@ -814,7 +817,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
 
   // 11. Teaching Schedules
   if (resource === "schedules") {
-    if (!id) {
+    if (!id || id === "upload") {
       if (req.method === "GET") {
         return sendJson(res, 200, { schedules: db.listSchedules() });
       }
@@ -864,7 +867,13 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
               db.addScheduleItem(schedule.id, it);
             }
           }
-          return sendJson(res, 201, { schedule: db.getSchedule(schedule.id) });
+          return sendJson(res, 201, {
+            scheduleId: schedule.id,
+            filename: rawFilename,
+            type: rawFilename.toLowerCase().endsWith(".pdf") ? "pdf" : "docx",
+            status: parseStatus,
+            schedule: db.getSchedule(schedule.id)
+          });
         } catch (err) {
           return sendJson(res, 400, { error: err.message, code: "INVALID_SCHEDULE_ITEM" });
         }
@@ -1064,6 +1073,47 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             });
           } catch (err) {
             return sendJson(res, 500, { error: err.message, code: "RESOLVE_LESSONS_FAILED" });
+          }
+        }
+      } else if (subResource === "parse") {
+        if (req.method === "POST") {
+          const sch = db.getSchedule(id);
+          if (!sch) return sendJson(res, 404, { error: "Không tìm thấy kế hoạch tuần.", code: "SCHEDULE_NOT_FOUND" });
+
+          if (!sch.raw_path) {
+            return sendJson(res, 400, { error: "Kế hoạch tuần chưa có tệp nguồn để bóc tách.", code: "SCHEDULE_FILE_NOT_FOUND" });
+          }
+
+          // Section III: Path safety validation strictly within storage root
+          const storageRoot = storage.baseDir || storage.root || (storage.paths && storage.paths.root);
+          if (!isPathInside(storageRoot, sch.raw_path)) {
+            return sendJson(res, 400, { error: "Đường dẫn tệp nằm ngoài thư mục lưu trữ an toàn.", code: "INVALID_SCHEDULE_FILE" });
+          }
+
+          if (!fs.existsSync(sch.raw_path)) {
+            return sendJson(res, 404, { error: "Tệp thời khóa biểu không tồn tại trên hệ thống lưu trữ.", code: "SCHEDULE_FILE_NOT_FOUND" });
+          }
+
+          try {
+            db.updateSchedule(id, { parse_status: "parsing" });
+            const parseResult = await parseTeachingSchedule(sch.raw_path, req.body || {});
+            
+            const savedSchedule = db.saveParsedScheduleItems(id, parseResult, { force: Boolean(req.body && req.body.force) });
+
+            return sendJson(res, 200, {
+              success: true,
+              scheduleId: id,
+              summary: parseResult.summary,
+              qa: parseResult.qa,
+              items: savedSchedule.items
+            });
+          } catch (err) {
+            if (err.code === "SCHEDULE_HAS_MANUAL_CHANGES") {
+              return sendJson(res, 409, { error: err.message, code: err.code });
+            }
+            db.updateSchedule(id, { parse_status: "error", parse_error: err.message });
+            const code = err.code || "SCHEDULE_PARSE_FAILED";
+            return sendJson(res, 400, { error: err.message, code, qa: err.qa });
           }
         }
       }

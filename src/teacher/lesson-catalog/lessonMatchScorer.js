@@ -113,9 +113,17 @@ function scoreLessonMatch(query = {}, catalogLesson = {}) {
 
   // Period / Part match
   let periodAdjustment = 0;
-  const catalogPeriod = catalogLesson.period_label;
+  const catalogPeriod = catalogLesson.period_label || catalogLesson.periodLabel;
   if (queryPart && catalogPeriod) {
-    if (queryPart.toUpperCase() === catalogPeriod.toUpperCase()) {
+    const qPartNorm = String(queryPart).toUpperCase().replace(/\s+/g, "");
+    const cPartNorm = String(catalogPeriod).toUpperCase().replace(/\s+/g, "");
+    const qNum = (qPartNorm.match(/\d+/) || [])[0];
+    const cNums = cPartNorm.match(/\d+/g) || [];
+
+    if (qPartNorm === cPartNorm) {
+      periodAdjustment = 0.02;
+    } else if (qNum && cNums.includes(qNum)) {
+      // Query part number is contained in multi-period catalog lesson (e.g., T1 in Tiết 1, 2)
       periodAdjustment = 0.02;
     } else {
       periodAdjustment = -0.25;

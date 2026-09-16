@@ -126,6 +126,17 @@ class TeacherStorage {
     return target;
   }
 
+  saveScheduleFile(filename, buffer) {
+    const safeFile = sanitizeUploadFilename(filename, [".docx", ".pdf"]);
+    const target = path.join(this.paths.schedules, safeFile);
+    fs.writeFileSync(target, buffer);
+    return {
+      relativePath: path.relative(this.root, target),
+      absolutePath: target,
+      filename: safeFile
+    };
+  }
+
   getSubjectTemplatePath(subject, filename) {
     const safeSub = slugifyVietnamese(subject || "general");
     const safeFile = sanitizeUploadFilename(filename, [".docx"]);

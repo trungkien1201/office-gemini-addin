@@ -108,6 +108,7 @@ function buildLessonCatalog(db, textbookId, options = {}) {
 
   return {
     success: true,
+    catalogUsable: Boolean(finalCatalogQa && finalCatalogQa.isValid),
     textbookId,
     revision: indexRevision,
     totalLessons: finalLessons.length,

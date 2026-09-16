@@ -104,15 +104,20 @@ function detectLessonCandidates(pages = [], totalPageCount = 0) {
 
         if (tocEntries.length > 0) {
           for (const e of tocEntries) {
-            const hasSameNumber = (parsed.lessonNumber != null && e.lessonNumber != null && parsed.lessonNumber === e.lessonNumber);
+            const bothHaveNumber = (parsed.lessonNumber != null && e.lessonNumber != null);
+            const hasSameNumber = bothHaveNumber && (parsed.lessonNumber === e.lessonNumber);
+            const hasDiffNumber = bothHaveNumber && (parsed.lessonNumber !== e.lessonNumber);
             const hasMatchingTitle = checkTocTitleMatch(parsed.normalizedTitle, e.normalizedTitle);
 
-            if (hasSameNumber && hasMatchingTitle) {
+            if (hasDiffNumber) {
+              // DIFFERENT number -> NEVER strong corroboration dù title giống
+              continue;
+            } else if (hasSameNumber && hasMatchingTitle) {
               corroboratedByToc = true;
               break;
             } else if (hasSameNumber && !hasMatchingTitle) {
               numberOnlyToc = true;
-            } else if (!hasSameNumber && hasMatchingTitle) {
+            } else if (!bothHaveNumber && hasMatchingTitle) {
               corroboratedByToc = true;
               break;
             }

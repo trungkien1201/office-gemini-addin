@@ -67,7 +67,8 @@ function extractLessonPartAndTitle(rawTitle) {
 
   return {
     title: str,
-    lessonPart
+    cleanTitle: str,
+    lessonPart: lessonPart || null
   };
 }
 

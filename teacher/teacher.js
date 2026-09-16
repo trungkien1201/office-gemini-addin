@@ -784,8 +784,11 @@ function renderSchedulePreview(sch) {
         <td style="text-align: center;">
           <input type="checkbox" class="cb-item-generate" data-id="${escapeAttribute(it.id)}" data-specialist="${isSpecialist}" ${checkAttr} ${disabledAttr} />
         </td>
-        <td>${escapeHtml(it.day_of_week || "-")}</td>
-        <td>${escapeHtml(it.period_number || "-")}</td>
+        <td>${escapeHtml(it.day_of_week || "-")}${it.date ? `<br><small class="text-muted" style="font-size: 11px;">${escapeHtml(it.date)}</small>` : ""}</td>
+        <td>
+          ${escapeHtml(it.period_number || "-")}
+          ${it.parse_confidence !== undefined && it.parse_confidence !== null && it.parse_confidence < 0.8 ? `<br><span class="badge" style="background: #f59e0b; color: #000; font-size: 9px; padding: 1px 3px; border-radius: 2px;" title="Độ tin cậy trích xuất: ${Math.round(it.parse_confidence * 100)}%">⚠ ${Math.round(it.parse_confidence * 100)}%</span>` : ""}
+        </td>
         <td><strong>${escapeHtml(it.subject)}</strong></td>
         <td>
           <input type="text" class="form-control form-control-sm input-item-title" data-id="${escapeAttribute(it.id)}" value="${escapeAttribute(it.lesson_title || "")}" style="width: 100%; min-width: 140px;" />
@@ -1089,6 +1092,40 @@ document.addEventListener("DOMContentLoaded", function () {
   const btnGotoGen = document.getElementById("btn-goto-generate");
   if (btnGotoGen) btnGotoGen.addEventListener("click", () => switchTab("tab-generate"));
 
+  const btnParseSch = document.getElementById("btn-parse-schedule");
+  if (btnParseSch) {
+    btnParseSch.addEventListener("click", async () => {
+      if (!TeacherState.activeScheduleId) {
+        return showToast("error", "Chưa có tệp kế hoạch nào được chọn.");
+      }
+      try {
+        btnParseSch.disabled = true;
+        btnParseSch.textContent = "⏳ Đang đọc kế hoạch...";
+        showToast("info", "Đang trích xuất thời khóa biểu từ tệp...");
+        const res = await apiCall(`/api/teacher/schedules/${TeacherState.activeScheduleId}/parse`, "POST");
+        const summary = res.summary || {};
+        const title = document.getElementById("schedule-title-text");
+        const meta = document.getElementById("schedule-meta-text");
+        if (title) title.textContent = "KẾ HOẠCH DẠY HỌC TUẦN " + (summary.weekNumber || 1);
+        if (meta) meta.textContent = "Từ " + (summary.startDate || "Đầu tuần") + " đến " + (summary.endDate || "Cuối tuần") + " • " + (summary.totalItems || 0) + " tiết học";
+        btnParseSch.style.display = "none";
+
+        // Reload schedule data and preview
+        const full = await apiCall("/api/teacher/schedules/" + TeacherState.activeScheduleId);
+        if (full && full.schedule) {
+          TeacherState.activeSchedule = full.schedule;
+          await refreshScheduleAvailability(full.schedule.id);
+          renderSchedulePreview(full.schedule);
+        }
+        showToast("success", `✅ Đã đọc ${summary.totalItems} tiết (Tuần ${summary.weekNumber}: ${summary.startDate || "?"} - ${summary.endDate || "?"})`);
+      } catch (err) {
+        showToast("error", "Lỗi đọc kế hoạch: " + err.message);
+        btnParseSch.disabled = false;
+        btnParseSch.textContent = "⚡ Thử đọc lại";
+      }
+    });
+  }
+
   // Select all / deselect all (bỏ qua GVBM disabled)
   const btnSelectAll = document.getElementById("btn-select-all-items");
   const btnDeselectAll = document.getElementById("btn-deselect-all-items");
@@ -1233,7 +1270,7 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   }
 
-  function handleScheduleFileSelected(file) {
+  async function handleScheduleFileSelected(file) {
     const safeName = file.name;
     const isDocx = safeName.toLowerCase().endsWith(".docx");
     const isPdf = safeName.toLowerCase().endsWith(".pdf");
@@ -1245,12 +1282,48 @@ document.addEventListener("DOMContentLoaded", function () {
     const banner = document.getElementById("schedule-info-box");
     const title = document.getElementById("schedule-title-text");
     const meta = document.getElementById("schedule-meta-text");
+    const btnParse = document.getElementById("btn-parse-schedule");
+
     if (banner && title && meta) {
       banner.style.display = "block";
-      title.textContent = "📁 Tệp đã chọn: " + safeName;
-      meta.textContent = "Chức năng AI tự động đọc kế hoạch sẽ được kích hoạt ở Phase Schedule Parser. Bạn có thể bấm nút [🧪 Nạp dữ liệu demo Tuần 1] để thử nghiệm ngay.";
+      title.textContent = "⏳ Đang tải tệp: " + safeName;
+      meta.textContent = "Đang tải tệp lên hệ thống lưu trữ...";
     }
-    showToast("info", "Đã nhận tệp: " + safeName + ". Bộ đọc AI sẽ sẵn sàng ở Phase Schedule Parser.");
+    if (btnParse) {
+      btnParse.style.display = "none";
+    }
+
+    try {
+      const reader = new FileReader();
+      const base64Data = await new Promise((resolve, reject) => {
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error("Không thể đọc tệp từ thiết bị."));
+        reader.readAsDataURL(file);
+      });
+
+      const res = await apiCall("/api/teacher/schedules", "POST", {
+        filename: file.name,
+        base64: base64Data,
+        weekNumber: 1
+      });
+
+      if (res && res.scheduleId) {
+        TeacherState.activeScheduleId = res.scheduleId;
+        TeacherState.activeSchedule = res.schedule;
+        if (title) title.textContent = "📁 Đã tải lên: " + safeName;
+        if (meta) meta.textContent = "Tệp đã sẵn sàng. Bấm [⚡ Đọc kế hoạch] để trích xuất thời khóa biểu.";
+        if (btnParse) {
+          btnParse.style.display = "inline-block";
+          btnParse.disabled = false;
+          btnParse.textContent = "⚡ Đọc kế hoạch";
+        }
+        showToast("success", "Đã tải lên tệp " + safeName + ". Hãy bấm [Đọc kế hoạch].");
+      }
+    } catch (err) {
+      if (title) title.textContent = "❌ Lỗi tải tệp: " + safeName;
+      if (meta) meta.textContent = err.message;
+      showToast("error", "Lỗi tải tệp: " + err.message);
+    }
   }
 
   // Submit Add Book Series

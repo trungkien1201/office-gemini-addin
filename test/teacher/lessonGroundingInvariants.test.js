@@ -512,3 +512,65 @@ test("Phase 4.2 - Invariant 18: Alias and subject override work together", () =>
   assert.strictEqual(res.lessonId, lCd);
   assert.strictEqual(res.textbook.bookSeriesId, "canh-dieu");
 });
+
+// 19. PREFLIGHT 0.1: TOC NUMBER CONFLICT NEVER CORROBORATES
+test("Phase 5 Preflight 0.1: Different lesson numbers between TOC and heading never corroborate even with identical title", () => {
+  const { detectLessonCandidates } = require("../../src/teacher/lesson-catalog/lessonCandidateDetector");
+  
+  const pages = [
+    {
+      pageNumber: 10,
+      textContent: "BÀI 4: ÔN TẬP\nNội dung bài học ôn tập lại kiến thức cũ..."
+    }
+  ];
+
+  const tocEntries = [
+    {
+      lessonNumber: 3,
+      title: "Bài 3: Ôn tập",
+      normalizedTitle: "ôn tập",
+      pageNumber: 8
+    }
+  ];
+
+  const candidates = detectLessonCandidates(pages, tocEntries);
+  assert.strictEqual(candidates.length, 1);
+  assert.strictEqual(candidates[0].lessonNumber, 4);
+  assert.strictEqual(candidates[0].corroboratedByToc, false, "Conflicting numbers must never corroborate");
+  assert.strictEqual(candidates[0].confidence, 0.85);
+  assert.strictEqual(candidates[0].detectionMethod, "heading");
+});
+
+// 20. PREFLIGHT 0.2: FATAL CATALOG QA BLOCKS RESOLUTION AND VALIDATION
+test("Phase 5 Preflight 0.2: Fatal catalog QA blocks auto-matching and marks catalogUsable false", () => {
+  const db = new TeacherDatabase(":memory:");
+
+  // Textbook with pageCount = 20
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    title: "Toán 3",
+    indexStatus: "indexed",
+    pageCount: 20
+  });
+
+  // Add lessons with fatal out of bounds page range (pageCount is 20)
+  const l1 = db.addCatalogLesson({ textbookId: tb.id, lessonNumber: 1, title: "Bài 1: Phép cộng", status: "confirmed", startPage: 5, endPage: 8 });
+  const l2 = db.addCatalogLesson({ textbookId: tb.id, lessonNumber: 2, title: "Bài 2: Phép trừ", status: "confirmed", startPage: 25, endPage: 30 });
+
+  // 1. Grounding validation fails with CATALOG_QA_FAILED
+  const val = validateLessonGrounding(db, l1);
+  assert.strictEqual(val.valid, false);
+  assert.strictEqual(val.code, "CATALOG_QA_FAILED");
+
+  // 2. Auto-match via resolveLesson skips this fatal textbook
+  const res = resolveLesson(db, {
+    subject: "Toán",
+    lesson_title: "Bài 1: Phép cộng"
+  }, {
+    profile: { defaultGrade: 3, defaultBookSeriesId: "ket-noi-tri-thuc" }
+  });
+  assert.strictEqual(res.matched, false, "Resolver must not auto-match from textbook with fatal catalog QA");
+});
+

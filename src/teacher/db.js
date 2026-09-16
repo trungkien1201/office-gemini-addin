@@ -1808,6 +1808,95 @@ class TeacherDatabase {
     return true;
   }
 
+  updateSchedule(id, updates = {}) {
+    const rawId = (id && typeof id === "object") ? id.id : id;
+    const current = this.db.prepare("SELECT * FROM teaching_schedules WHERE id = ?").get(rawId);
+    if (!current) throw new Error("Không tìm thấy thời khóa biểu.");
+
+    const now = new Date().toISOString();
+    const weekNumber = updates.week_number !== undefined ? Number(updates.week_number) : (updates.weekNumber !== undefined ? Number(updates.weekNumber) : current.week_number);
+    const startDate = updates.start_date !== undefined ? updates.start_date : (updates.startDate !== undefined ? updates.startDate : current.start_date);
+    const endDate = updates.end_date !== undefined ? updates.end_date : (updates.endDate !== undefined ? updates.endDate : current.end_date);
+    const rawFilename = updates.raw_filename !== undefined ? updates.raw_filename : (updates.rawFilename !== undefined ? updates.rawFilename : current.raw_filename);
+    const rawPath = updates.raw_path !== undefined ? updates.raw_path : (updates.rawPath !== undefined ? updates.rawPath : current.raw_path);
+    const fileHash = updates.file_hash !== undefined ? updates.file_hash : (updates.fileHash !== undefined ? updates.fileHash : current.file_hash);
+    const parseStatus = updates.parse_status !== undefined ? updates.parse_status : (updates.parseStatus !== undefined ? updates.parseStatus : current.parse_status);
+    const parseError = updates.parse_error !== undefined ? updates.parse_error : (updates.parseError !== undefined ? updates.parseError : current.parse_error);
+    const parserVersion = updates.parser_version !== undefined ? updates.parser_version : (updates.parserVersion !== undefined ? updates.parserVersion : current.parser_version);
+
+    this.db.prepare(`
+      UPDATE teaching_schedules SET
+        week_number = ?, start_date = ?, end_date = ?, raw_filename = ?,
+        raw_path = ?, file_hash = ?, parse_status = ?, parse_error = ?, parser_version = ?,
+        updated_at = ?
+      WHERE id = ?
+    `).run(weekNumber, startDate, endDate, rawFilename, rawPath, fileHash, parseStatus, parseError, parserVersion, now, rawId);
+
+    return this.getSchedule(rawId);
+  }
+
+  saveParsedScheduleItems(scheduleId, parseResult = {}, options = {}) {
+    const schedule = this.getSchedule(scheduleId);
+    if (!schedule) {
+      const error = new Error("Không tìm thấy thời khóa biểu.");
+      error.code = "SCHEDULE_NOT_FOUND";
+      throw error;
+    }
+
+    const existingItems = this.getScheduleItems(scheduleId);
+    const hasManualMatch = existingItems.some(it => it.match_method === "manual_confirmed");
+    const itemIds = existingItems.map(it => it.id);
+    let hasGeneratedPlans = false;
+    if (itemIds.length > 0) {
+      const placeholders = itemIds.map(() => "?").join(",");
+      const plans = this.db.prepare(`SELECT count(*) as count FROM generated_lesson_plans WHERE schedule_item_id IN (${placeholders})`).get(...itemIds);
+      if (plans && plans.count > 0) hasGeneratedPlans = true;
+    }
+
+    if ((hasManualMatch || hasGeneratedPlans) && !options.force) {
+      const error = new Error("Thời khóa biểu đã có bài học được xác nhận thủ công hoặc đã sinh giáo án. Sử dụng force=true để ghi đè.");
+      error.code = "SCHEDULE_HAS_MANUAL_CHANGES";
+      throw error;
+    }
+
+    const items = parseResult.items || [];
+    const meta = parseResult.schedule || {};
+    const parserVersion = parseResult.parserVersion || "schedule-parser-v1";
+    const now = new Date().toISOString();
+
+    const rawDb = this.db;
+    rawDb.exec("BEGIN IMMEDIATE;");
+    try {
+      // 1. Delete old items
+      rawDb.prepare("DELETE FROM teaching_schedule_items WHERE schedule_id = ?").run(scheduleId);
+
+      // 2. Insert new items
+      for (const item of items) {
+        this.addScheduleItem(scheduleId, item);
+      }
+
+      // 3. Update schedule metadata & status
+      const weekNum = meta.weekNumber !== undefined ? Number(meta.weekNumber) : schedule.week_number;
+      const startD = meta.startDate || schedule.start_date || "";
+      const endD = meta.endDate || schedule.end_date || "";
+
+      rawDb.prepare(`
+        UPDATE teaching_schedules SET
+          week_number = ?, start_date = ?, end_date = ?,
+          parse_status = 'parsed', parse_error = '', parser_version = ?, updated_at = ?
+        WHERE id = ?
+      `).run(weekNum, startD, endD, parserVersion, now, scheduleId);
+
+      rawDb.exec("COMMIT;");
+    } catch (err) {
+      try { rawDb.exec("ROLLBACK;"); } catch (_) {}
+      this.updateSchedule(scheduleId, { parse_status: "error", parse_error: err.message });
+      throw err;
+    }
+
+    return this.getSchedule(scheduleId);
+  }
+
   addScheduleItem(scheduleId, item = {}) {
     const id = item.id || crypto.randomUUID();
     const now = new Date().toISOString();

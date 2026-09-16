@@ -1,6 +1,7 @@
 "use strict";
 
 const { normalizeSubjectName, extractLessonPartAndTitle } = require("../utils");
+const { validateLessonCatalog } = require("./lessonCatalogQa");
 const { scoreLessonMatch } = require("./lessonMatchScorer");
 const {
   resolveBookSeriesForSubject,
@@ -118,6 +119,15 @@ function resolveLesson(db, scheduleItem = {}, context = {}) {
   for (const tb of textbooks) {
     const lessons = db.getCatalogLessons(tb.id);
     const tbRev = tb.index_revision || 0;
+
+    // Preflight 0.2: Do not auto-match lessons if current catalog fails fatal QA
+    const currentUsable = lessons.filter(l => Number(l.textbook_index_revision || 0) === tbRev && l.status !== "rejected");
+    if (currentUsable.length > 0) {
+      const catQa = validateLessonCatalog(currentUsable, tb.page_count || 100);
+      if (!catQa.isValid) {
+        continue;
+      }
+    }
 
     for (const l of lessons) {
       // Requirement 23: Rejected catalog entries never resolve
