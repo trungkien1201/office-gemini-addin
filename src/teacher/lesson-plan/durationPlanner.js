@@ -14,7 +14,7 @@ function verifyDurationSum(activities = [], totalDurationMinutes = 35) {
   }
 
   const sum = activities.reduce((acc, act) => {
-    const d = Number(act.durationMinutes || act.duration_minutes || act.duration || 0);
+    const d = act && typeof act === "object" ? Number(act.durationMinutes || act.duration_minutes || act.duration || 0) : 0;
     return acc + (Number.isFinite(d) ? d : 0);
   }, 0);
 
@@ -87,7 +87,7 @@ function adjustActivityDurations(activities = [], totalDurationMinutes = 35) {
   if (!Array.isArray(activities) || activities.length === 0) return [];
   const targetTotal = Math.max(15, Number(totalDurationMinutes) || 35);
 
-  const cloned = activities.map(a => ({ ...a }));
+  const cloned = activities.map(a => (a && typeof a === "object" ? { ...a } : {}));
   const initialSum = cloned.reduce((acc, a) => acc + (Number(a.durationMinutes) || 0), 0);
 
   if (initialSum === targetTotal) {

@@ -1138,18 +1138,43 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           const sch = db.getSchedule(id);
           if (!sch) return sendJson(res, 404, { error: "Không tìm thấy kế hoạch tuần.", code: "SCHEDULE_NOT_FOUND" });
 
-          try {
-            const result = await generateLessonPlansForSchedule(db, id, {
-              ...req.body,
-              aiClient: aiService
-            });
-            return sendJson(res, 200, {
-              success: true,
-              ...result
-            });
-          } catch (err) {
-            return sendJson(res, 500, { error: err.message, code: "GENERATE_PLANS_FAILED" });
-          }
+          const body = req.body || {};
+          const totalDurationMinutes = body.totalDurationMinutes !== undefined
+            ? Number(body.totalDurationMinutes)
+            : (body.durationMinutes !== undefined ? Number(body.durationMinutes) : undefined);
+          const approvedLowConfidence = Boolean(body.approvedLowConfidence !== undefined ? body.approvedLowConfidence : body.allowLowConfidence);
+          const regenerate = Boolean(body.regenerate);
+          const model = body.model ? String(body.model).trim() : ((aiService && aiService.config && aiService.config.model) || (serverConfig && serverConfig.model) || undefined);
+          const provider = (aiService && aiService.config && aiService.config.provider) || (serverConfig && serverConfig.provider) || "google";
+
+          const job = db.createJob(id, "batch_generate_plans");
+
+          const runPromise = queue.runJob(job.id, "batch_generate_plans", async (progress) => {
+            const batchOptions = {
+              totalDurationMinutes,
+              approvedLowConfidence,
+              regenerate,
+              model,
+              provider,
+              aiClient: aiService,
+              progressCallback: (pct, msg) => progress(pct, msg),
+              isCancelled: () => queue.isCancelled(job.id)
+            };
+            if (dependencies.mockAiResponse) batchOptions.mockAiResponse = dependencies.mockAiResponse;
+            if (dependencies.repairAiResponse) batchOptions.repairAiResponse = dependencies.repairAiResponse;
+
+            return await generateLessonPlansForSchedule(db, id, batchOptions);
+          });
+
+          Promise.resolve(runPromise).catch(() => {});
+
+          return sendJson(res, 202, {
+            ok: true,
+            success: true,
+            jobId: job.id,
+            status: "pending",
+            message: "Đã đưa tác vụ soạn giáo án tuần vào hàng đợi."
+          });
         }
       }
     }
@@ -1310,10 +1335,27 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
     if (id && (subResource === "generate-plan" || subResource === "generated-plan" || subResource === "plan")) {
       if (req.method === "POST") {
         try {
-          const result = await generateGroundedLessonPlan(db, id, {
-            ...(req.body || {}),
+          const body = req.body || {};
+          const totalDurationMinutes = body.totalDurationMinutes !== undefined
+            ? Number(body.totalDurationMinutes)
+            : (body.durationMinutes !== undefined ? Number(body.durationMinutes) : undefined);
+          const approvedLowConfidence = Boolean(body.approvedLowConfidence !== undefined ? body.approvedLowConfidence : body.allowLowConfidence);
+          const regenerate = Boolean(body.regenerate);
+          const model = body.model ? String(body.model).trim() : ((aiService && aiService.config && aiService.config.model) || (serverConfig && serverConfig.model) || undefined);
+          const provider = (aiService && aiService.config && aiService.config.provider) || (serverConfig && serverConfig.provider) || "google";
+
+          const planOptions = {
+            totalDurationMinutes,
+            approvedLowConfidence,
+            regenerate,
+            model,
+            provider,
             aiClient: aiService
-          });
+          };
+          if (dependencies.mockAiResponse) planOptions.mockAiResponse = dependencies.mockAiResponse;
+          if (dependencies.repairAiResponse) planOptions.repairAiResponse = dependencies.repairAiResponse;
+
+          const result = await generateGroundedLessonPlan(db, id, planOptions);
           return sendJson(res, 200, result);
         } catch (err) {
           const status = (err.code === "SCHEDULE_ITEM_NOT_FOUND") ? 404 : 400;
@@ -1335,9 +1377,15 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         if (!planRecord) {
           return sendJson(res, 404, { error: "Chưa có giáo án được soạn cho tiết dạy này.", code: "PLAN_NOT_FOUND" });
         }
-        const tb = (planRecord.plan && planRecord.plan.source && planRecord.plan.source.textbookId)
-          ? db.getTextbook(planRecord.plan.source.textbookId)
-          : (item.matched_lesson_id ? db.getTextbook(item.matched_lesson_id) : null);
+        let tb = null;
+        if (planRecord.plan && planRecord.plan.source && planRecord.plan.source.textbookId) {
+          tb = db.getTextbook(planRecord.plan.source.textbookId);
+        } else if (item.matched_lesson_id) {
+          const cat = db.getCatalogLesson(item.matched_lesson_id);
+          if (cat && cat.textbook_id) {
+            tb = db.getTextbook(cat.textbook_id);
+          }
+        }
         const freshness = checkLessonPlanFreshness(planRecord.plan, tb, item);
         return sendJson(res, 200, {
           success: true,

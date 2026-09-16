@@ -856,7 +856,7 @@ function renderSchedulePreview(sch) {
       const itemId = btn.getAttribute("data-item-id");
       try {
         const res = await apiCall(`/api/teacher/schedule-items/${itemId}/generated-plan`);
-        renderLessonPlanModal(res.plan, res.qaWarnings, res.freshness);
+        renderLessonPlanModal(res.plan, res.qaWarnings, res.freshness, res.qaStatus);
       } catch (err) {
         showToast("error", "Lỗi tải giáo án: " + err.message);
       }
@@ -1274,15 +1274,51 @@ document.addEventListener("DOMContentLoaded", function () {
         }
 
         const res = await apiCall(`/api/teacher/schedules/${TeacherState.activeSchedule.id}/generate-plans`, "POST", {
-          totalDurationMinutes: dur
+          totalDurationMinutes: dur,
+          regenerate: false
         });
 
-        if (pBar) pBar.style.width = "100%";
-        if (pPercent) pPercent.textContent = "100%";
-        if (pLog) pLog.textContent = `Hoàn tất! Đã soạn: ${res.generatedCount}, Bỏ qua GVBM: ${res.skippedSpecialist}, Thất bại: ${res.failedCount}`;
+        if (res.jobId) {
+          await new Promise((resolve, reject) => {
+            const timer = setInterval(async () => {
+              try {
+                const jobRes = await apiCall(`/api/teacher/jobs/${res.jobId}`);
+                const job = jobRes && jobRes.job;
+                if (!job) return;
 
-        showToast("success", `Đã soạn thành công ${res.generatedCount} giáo án.`);
-        await loadSchedule(TeacherState.activeSchedule.id);
+                const progress = job.progress || 0;
+                if (pBar) pBar.style.width = `${progress}%`;
+                if (pPercent) pPercent.textContent = `${progress}%`;
+                if (pLog && job.message) pLog.textContent = job.message;
+
+                if (job.status === "completed") {
+                  clearInterval(timer);
+                  const result = job.result || {};
+                  if (pBar) pBar.style.width = "100%";
+                  if (pPercent) pPercent.textContent = "100%";
+                  if (pLog) pLog.textContent = `Hoàn tất! Đã soạn: ${result.generatedCount || 0}, Đã có sẵn: ${result.skippedFresh || 0}, Bỏ qua GVBM: ${result.skippedSpecialist || 0}, Thất bại: ${result.failedCount || 0}`;
+                  showToast("success", `Đã xử lý xong giáo án tuần (${result.generatedCount || 0} mới, ${result.skippedFresh || 0} đã có).`);
+                  resolve(result);
+                } else if (job.status === "failed") {
+                  clearInterval(timer);
+                  reject(new Error(job.error || job.message || "Tác vụ thất bại"));
+                } else if (job.status === "cancelled") {
+                  clearInterval(timer);
+                  reject(new Error("Tác vụ đã bị hủy"));
+                }
+              } catch (_) {
+                // Ignore transient network errors during polling
+              }
+            }, 800);
+          });
+          await loadSchedule(TeacherState.activeSchedule.id);
+        } else {
+          if (pBar) pBar.style.width = "100%";
+          if (pPercent) pPercent.textContent = "100%";
+          if (pLog) pLog.textContent = `Hoàn tất! Đã soạn: ${res.generatedCount || 0}, Bỏ qua GVBM: ${res.skippedSpecialist || 0}, Thất bại: ${res.failedCount || 0}`;
+          showToast("success", `Đã soạn thành công ${res.generatedCount || 0} giáo án.`);
+          await loadSchedule(TeacherState.activeSchedule.id);
+        }
       } catch (err) {
         showToast("error", "Lỗi soạn giáo án tuần: " + err.message);
       } finally {
@@ -1611,7 +1647,7 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   }
 
-  function renderLessonPlanModal(plan, qaWarnings = [], freshness = {}) {
+  function renderLessonPlanModal(plan, qaWarnings = [], freshness = {}, qaStatus = "") {
     const modal = document.getElementById("modal-view-lesson-plan");
     const title = document.getElementById("modal-lesson-plan-title");
     const body = document.getElementById("modal-lesson-plan-body");
@@ -1624,6 +1660,13 @@ document.addEventListener("DOMContentLoaded", function () {
 
     if (title) {
       title.textContent = `📄 ${identity.lessonTitle || "Kế Hoạch Bài Dạy"} - ${identity.subject || ""} Lớp ${identity.grade || ""}`;
+    }
+
+    let qaBadgeHtml = "";
+    if (qaStatus === "passed" || qaStatus === "pass") {
+      qaBadgeHtml = `<div style="margin-bottom: 12px;"><span class="badge" style="background: rgba(34, 197, 94, 0.15); color: #4ade80; border: 1px solid #22c55e; padding: 4px 10px; border-radius: 4px; font-size: 12px;">✓ Đạt chuẩn chất lượng GDPT 2018</span></div>`;
+    } else if (qaStatus === "review") {
+      qaBadgeHtml = `<div style="margin-bottom: 12px;"><span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b; padding: 4px 10px; border-radius: 4px; font-size: 12px;">⚠️ Cần rà soát (${qaWarnings.length} cảnh báo)</span></div>`;
     }
 
     let warningsHtml = "";
@@ -1672,6 +1715,7 @@ document.addEventListener("DOMContentLoaded", function () {
     }).join("");
 
     body.innerHTML = `
+      ${qaBadgeHtml}
       ${freshnessHtml}
       ${warningsHtml}
       <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; background: rgba(255,255,255,0.02); padding: 10px; border-radius: 6px;">

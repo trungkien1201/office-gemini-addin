@@ -8,6 +8,7 @@ const fs = require("fs");
 const { TeacherDatabase } = require("../../src/teacher/db");
 const { extractScheduleHeadingMetadata } = require("../../src/teacher/schedule-parser/docxScheduleParser");
 const { parseTeachingSchedule } = require("../../src/teacher/schedule-parser");
+const { JobQueue } = require("../../src/teacher/jobQueue");
 const {
   LessonPlanV1Schema,
   verifyDurationSum,
@@ -16,6 +17,7 @@ const {
   validateSourceReferences,
   validateLessonPlan,
   buildGroundedLessonSourceContext,
+  lockGroundedPlanMetadata,
   generateGroundedLessonPlan,
   generateLessonPlansForSchedule,
   checkLessonPlanFreshness
@@ -224,7 +226,7 @@ test("Scenario 1: Canonical lesson-plan-v1 schema accepts valid plan and rejects
         expectedProducts: "Đáp số của HS",
         assessment: "Nhận xét",
         sourceReferences: [],
-        isAiSupplemented: false
+        isAiSupplemented: true
       }
     ],
     homework: "Ôn lại bảng nhân 6.",
@@ -413,7 +415,7 @@ test("Scenario 7: generateGroundedLessonPlan executes with mock AI and repairs d
         durationMinutes: 30, // 30 != 35
         objectiveIds: ["OBJ-1"],
         teacherActions: "Giáo viên giảng bảng nhân 6.",
-        studentActions: "", // Missing student actions
+        studentActions: "Học sinh chú ý lắng nghe và tích cực thảo luận.",
         questions: ["6 x 1 = ?"],
         expectedProducts: "Vở",
         assessment: "Quan sát",
@@ -573,7 +575,8 @@ test("Scenario 11: API endpoints POST /generate-plan and GET /generated-plan", a
       objectiveIds: ["OBJ-1"],
       teacherActions: "GV hướng dẫn",
       studentActions: "HS làm bài",
-      sourceReferences: [{ pdfPage: 10, evidence: "6 nhân 1 bằng 6" }]
+      sourceReferences: [{ pdfPage: 10, evidence: "6 nhân 1 bằng 6" }],
+      isAiSupplemented: false
     }],
     homework: "BTVN"
   });
@@ -582,10 +585,10 @@ test("Scenario 11: API endpoints POST /generate-plan and GET /generated-plan", a
   const postReq = {
     method: "POST",
     url: "/api/teacher/schedule-items/item-1/generate-plan",
-    body: { mockAiResponse: validMock, totalDurationMinutes: 35 }
+    body: { totalDurationMinutes: 35 }
   };
   const postRes = mockResponse();
-  await handleTeacherApi(postReq, postRes, postReq.url, {}, { db });
+  await handleTeacherApi(postReq, postRes, postReq.url, {}, { db, mockAiResponse: validMock });
 
   assert.strictEqual(postRes.statusCode, 200);
   const postData = postRes.json();
@@ -607,7 +610,7 @@ test("Scenario 11: API endpoints POST /generate-plan and GET /generated-plan", a
   assert.strictEqual(getData.freshness.isStale, false);
 });
 
-test("Scenario 12: API endpoint POST /schedules/:id/generate-plans triggers bulk generation", async () => {
+test("Scenario 12: API endpoint POST /schedules/:id/generate-plans triggers async bulk generation with JobQueue", async () => {
   const db = createTestDb();
 
   const validMock = JSON.stringify({
@@ -624,7 +627,8 @@ test("Scenario 12: API endpoint POST /schedules/:id/generate-plans triggers bulk
       objectiveIds: ["OBJ-1"],
       teacherActions: "GV hướng dẫn",
       studentActions: "HS làm bài",
-      sourceReferences: [{ pdfPage: 10, evidence: "6 nhân 1 bằng 6" }]
+      sourceReferences: [{ pdfPage: 10, evidence: "6 nhân 1 bằng 6" }],
+      isAiSupplemented: false
     }],
     homework: "BTVN"
   });
@@ -632,16 +636,303 @@ test("Scenario 12: API endpoint POST /schedules/:id/generate-plans triggers bulk
   const postReq = {
     method: "POST",
     url: "/api/teacher/schedules/sch-1/generate-plans",
-    body: { mockAiResponse: validMock, totalDurationMinutes: 35 }
+    body: { totalDurationMinutes: 35 }
   };
   const postRes = mockResponse();
-  await handleTeacherApi(postReq, postRes, postReq.url, {}, { db });
+  const queue = new JobQueue({ db });
+  await handleTeacherApi(postReq, postRes, postReq.url, {}, { db, queue, mockAiResponse: validMock });
+
+  assert.strictEqual(postRes.statusCode, 202);
+  const data = postRes.json();
+  assert.strictEqual(data.ok, true);
+  assert.strictEqual(data.success, true);
+  assert.ok(data.jobId);
+
+  // Wait briefly for job in queue to finish
+  await new Promise(r => setTimeout(r, 100));
+  const finishedJob = db.getJob(data.jobId);
+  assert.strictEqual(finishedJob.status, "completed");
+  assert.strictEqual(finishedJob.result.totalItems, 4);
+  assert.strictEqual(finishedJob.result.generatedCount, 1);
+  assert.strictEqual(finishedJob.result.skippedSpecialist, 1);
+  assert.strictEqual(finishedJob.result.skippedUngrounded, 1);
+});
+
+// =========================================================================
+// 6. PHASE 6.1 GROUNDING INTEGRITY & INVARIANTS TESTS
+// =========================================================================
+
+test("Scenario 13: Server-owned metadata lock overrides AI attempts to alter identity and source", () => {
+  const context = {
+    canonicalSubject: "Toán",
+    grade: 3,
+    bookSeriesId: "ket-noi-tri-thuc",
+    scheduleItem: { id: "item-1", subject: "Toán", lesson_title: "Bảng nhân 6", lesson_part: "Tiết 1" },
+    catalogLesson: { id: "cat-toan-5", title: "Bảng nhân 6" },
+    textbook: { id: "tb-toan-3" },
+    startPage: 10,
+    endPage: 11,
+    currentRevision: 1
+  };
+
+  const maliciousCandidate = {
+    schemaVersion: "hacked-version",
+    identity: {
+      subject: "Vật lí",
+      grade: 12,
+      bookSeriesId: "canh-dieu",
+      lessonTitle: "Cơ học lượng tử",
+      lessonPart: "Tiết 99",
+      totalDurationMinutes: 120
+    },
+    source: {
+      textbookId: "tb-evil",
+      catalogLessonId: "cat-evil",
+      startPage: 1,
+      endPage: 999,
+      revision: 99
+    },
+    requirements: { competencies: [], qualities: [] },
+    activities: []
+  };
+
+  const locked = lockGroundedPlanMetadata(maliciousCandidate, context, { totalDurationMinutes: 35 });
+  assert.strictEqual(locked.schemaVersion, "lesson-plan-v1");
+  assert.strictEqual(locked.identity.subject, "Toán");
+  assert.strictEqual(locked.identity.grade, 3);
+  assert.strictEqual(locked.identity.bookSeriesId, "ket-noi-tri-thuc");
+  assert.strictEqual(locked.identity.lessonTitle, "Bảng nhân 6");
+  assert.strictEqual(locked.identity.lessonPart, "Tiết 1");
+  assert.strictEqual(locked.identity.totalDurationMinutes, 35);
+  assert.strictEqual(locked.source.textbookId, "tb-toan-3");
+  assert.strictEqual(locked.source.catalogLessonId, "cat-toan-5");
+  assert.strictEqual(locked.source.startPage, 10);
+  assert.strictEqual(locked.source.endPage, 11);
+  assert.strictEqual(locked.source.revision, 1);
+});
+
+test("Scenario 14: Grounding QA catches IDENTITY_GROUNDING_MISMATCH and SOURCE_GROUNDING_MISMATCH", () => {
+  const context = {
+    canonicalSubject: "Toán",
+    grade: 3,
+    bookSeriesId: "ket-noi-tri-thuc",
+    catalogLesson: { id: "cat-1" },
+    textbook: { id: "tb-1" },
+    startPage: 10,
+    endPage: 11,
+    currentRevision: 1
+  };
+
+  const plan = {
+    schemaVersion: "lesson-plan-v1",
+    identity: { subject: "Tiếng Việt", grade: 4, bookSeriesId: "canh-dieu", lessonTitle: "Tập đọc", totalDurationMinutes: 35 },
+    source: { textbookId: "tb-wrong", catalogLessonId: "cat-wrong", startPage: 20, endPage: 25, revision: 2 },
+    requirements: { competencies: [{ id: "OBJ-1", category: "specific", description: "Mục tiêu" }], qualities: [] },
+    materials: { teacher: [], students: [] },
+    activities: [{
+      id: "act-1",
+      name: "Khám phá",
+      phase: "explore",
+      durationMinutes: 35,
+      objectiveIds: ["OBJ-1"],
+      teacherActions: "GV dạy",
+      studentActions: "HS học",
+      sourceReferences: [{ pdfPage: 10, evidence: "nội dung" }],
+      isAiSupplemented: false
+    }]
+  };
+
+  const qa = validateLessonPlan(plan, context);
+  assert.strictEqual(qa.isValid, false);
+  assert.ok(qa.fatalErrors.some(e => e.code === "IDENTITY_GROUNDING_MISMATCH"));
+  assert.ok(qa.fatalErrors.some(e => e.code === "SOURCE_GROUNDING_MISMATCH"));
+});
+
+test("Scenario 15: Strict citation contract rejects UNGROUNDED_ACTIVITY and NO_GROUNDED_ACTIVITY", () => {
+  const basePlan = {
+    schemaVersion: "lesson-plan-v1",
+    identity: { subject: "Toán", grade: 3, bookSeriesId: "kntt", lessonTitle: "Bài", totalDurationMinutes: 35 },
+    source: { textbookId: "tb-1", catalogLessonId: "cat-1", startPage: 10, endPage: 11, revision: 1 },
+    requirements: { competencies: [{ id: "OBJ-1", category: "specific", description: "Mục tiêu" }], qualities: [] },
+    materials: { teacher: [], students: [] },
+    activities: [
+      {
+        id: "act-1",
+        name: "Hoạt động không nguồn",
+        phase: "explore",
+        durationMinutes: 35,
+        objectiveIds: ["OBJ-1"],
+        teacherActions: "GV dạy",
+        studentActions: "HS học",
+        sourceReferences: [], // Empty refs!
+        isAiSupplemented: false // NOT ai supplemented!
+      }
+    ]
+  };
+
+  const qa1 = validateLessonPlan(basePlan);
+  assert.strictEqual(qa1.isValid, false);
+  assert.ok(qa1.fatalErrors.some(e => e.code === "UNGROUNDED_ACTIVITY"));
+  assert.ok(qa1.fatalErrors.some(e => e.code === "NO_GROUNDED_ACTIVITY"));
+
+  // Only AI supplemented activities -> NO_GROUNDED_ACTIVITY
+  basePlan.activities[0].isAiSupplemented = true;
+  const qa2 = validateLessonPlan(basePlan);
+  assert.strictEqual(qa2.isValid, false);
+  assert.ok(!qa2.fatalErrors.some(e => e.code === "UNGROUNDED_ACTIVITY"), "No UNGROUNDED_ACTIVITY when isAiSupplemented=true");
+  assert.ok(qa2.fatalErrors.some(e => e.code === "NO_GROUNDED_ACTIVITY"), "Must emit NO_GROUNDED_ACTIVITY when 0 grounded core activities");
+
+  // Valid when at least 1 grounded core activity present
+  basePlan.activities[0].durationMinutes = 15;
+  basePlan.activities.push({
+    id: "act-core",
+    name: "Hoạt động cốt lõi",
+    phase: "practice",
+    durationMinutes: 20,
+    objectiveIds: ["OBJ-1"],
+    teacherActions: "GV hướng dẫn",
+    studentActions: "HS luyện tập",
+    sourceReferences: [{ pdfPage: 10, evidence: "ngữ liệu" }],
+    isAiSupplemented: false
+  });
+  const qa3 = validateLessonPlan(basePlan);
+  assert.ok(!qa3.fatalErrors.some(e => e.code === "NO_GROUNDED_ACTIVITY"));
+});
+
+test("Scenario 16: Source reference validator strictly rejects quotes with fabricated suffix even if prefix matches", () => {
+  const pagesMap = {
+    10: "Bài 5: Bảng nhân 6. Khám phá: 6 nhân 1 bằng 6. 6 nhân 2 bằng 12."
+  };
+
+  // Prefix has 40 matching chars, but suffix is fabricated:
+  const badEvidence = "Bài 5: Bảng nhân 6. Khám phá: 6 nhân 1 bằng 6. Phần này hoàn toàn bịa đặt.";
+  const acts = [{
+    id: "act-1",
+    sourceReferences: [{ pdfPage: 10, evidence: badEvidence }]
+  }];
+
+  const check = validateSourceReferences(acts, pagesMap, { startPage: 10, endPage: 10 });
+  assert.strictEqual(check.isValid, false);
+  assert.strictEqual(check.invalidReferences[0].reason, "EVIDENCE_NOT_FOUND_IN_PAGE");
+});
+
+test("Scenario 17: checkLessonPlanFreshness flags TEXTBOOK_MISSING and MATCHED_LESSON_CHANGED", () => {
+  const plan = { source: { catalogLessonId: "cat-old", revision: 1 } };
+  const textbook = { index_revision: 1 };
+  const scheduleItemSame = { matched_lesson_id: "cat-old" };
+  const scheduleItemChanged = { matched_lesson_id: "cat-new" };
+
+  // Missing textbook
+  const checkMissingTb = checkLessonPlanFreshness(plan, null, scheduleItemSame);
+  assert.strictEqual(checkMissingTb.isStale, true);
+  assert.strictEqual(checkMissingTb.reason, "TEXTBOOK_MISSING");
+
+  // Matched lesson changed
+  const checkLessonChanged = checkLessonPlanFreshness(plan, textbook, scheduleItemChanged);
+  assert.strictEqual(checkLessonChanged.isStale, true);
+  assert.strictEqual(checkLessonChanged.reason, "MATCHED_LESSON_CHANGED");
+});
+
+test("Scenario 18: QA validation does not crash on non-string fields and flags schema errors safely", () => {
+  const weirdPlan = {
+    schemaVersion: "lesson-plan-v1",
+    identity: { subject: 123, grade: "abc" },
+    source: null,
+    requirements: { competencies: [null, 123, { id: "OBJ-1" }] },
+    activities: [
+      null,
+      {
+        id: 999,
+        name: null,
+        durationMinutes: "invalid",
+        studentActions: { not: "a string" },
+        teacherActions: 12345,
+        assessment: 555,
+        expectedProducts: [1, 2],
+        sourceReferences: "invalid"
+      }
+    ],
+    homework: { nested: true }
+  };
+
+  assert.doesNotThrow(() => {
+    const qa = validateLessonPlan(weirdPlan);
+    assert.strictEqual(qa.isValid, false);
+    assert.ok(qa.fatalErrors.some(e => e.code === "INVALID_SCHEMA"));
+  });
+});
+
+test("Scenario 19: API parameter whitelist ignores mockAiResponse in HTTP body and prevents client mock injection", async () => {
+  const db = createTestDb();
+
+  // Try to inject mock AI in body
+  const postReq = {
+    method: "POST",
+    url: "/api/teacher/schedule-items/item-1/generate-plan",
+    body: {
+      mockAiResponse: JSON.stringify({ hacked: true }),
+      totalDurationMinutes: 35
+    }
+  };
+  const postRes = mockResponse();
+  let aiClientCalled = false;
+  const mockAiClient = {
+    callAi: async () => {
+      aiClientCalled = true;
+      return JSON.stringify({
+        requirements: { competencies: [{ id: "OBJ-1", category: "specific", description: "Học bảng nhân 6" }] },
+        activities: [{
+          id: "act-1",
+          name: "Khám phá",
+          phase: "explore",
+          durationMinutes: 35,
+          objectiveIds: ["OBJ-1"],
+          teacherActions: "GV giảng",
+          studentActions: "HS nghe",
+          sourceReferences: [{ pdfPage: 10, evidence: "6 nhân 1 bằng 6" }],
+          isAiSupplemented: false
+        }],
+        homework: "BTVN"
+      });
+    }
+  };
+
+  await handleTeacherApi(postReq, postRes, postReq.url, {}, { db, aiService: mockAiClient });
 
   assert.strictEqual(postRes.statusCode, 200);
-  const data = postRes.json();
-  assert.strictEqual(data.success, true);
-  assert.strictEqual(data.totalItems, 4);
-  assert.strictEqual(data.generatedCount, 1);
-  assert.strictEqual(data.skippedSpecialist, 1);
-  assert.strictEqual(data.skippedUngrounded, 1);
+  assert.strictEqual(aiClientCalled, true, "Must call server AI service because req.body.mockAiResponse was ignored");
 });
+
+test("Scenario 20: Bulk generation skips fresh plans with PLAN_ALREADY_FRESH unless regenerate=true", async () => {
+  const db = createTestDb();
+  const validMock = JSON.stringify({
+    requirements: { competencies: [{ id: "OBJ-1", category: "specific", description: "Bảng nhân 6" }] },
+    activities: [{
+      id: "act-1",
+      name: "Khám phá",
+      phase: "explore",
+      durationMinutes: 35,
+      objectiveIds: ["OBJ-1"],
+      teacherActions: "GV giảng",
+      studentActions: "HS nghe",
+      sourceReferences: [{ pdfPage: 10, evidence: "6 nhân 1 bằng 6" }],
+      isAiSupplemented: false
+    }],
+    homework: "BTVN"
+  });
+
+  // First run: generates plan
+  const run1 = await generateLessonPlansForSchedule(db, "sch-1", { mockAiResponse: validMock });
+  assert.strictEqual(run1.generatedCount, 1);
+  assert.strictEqual(run1.skippedFresh, 0);
+
+  // Second run without regenerate: skips because plan is already fresh
+  const run2 = await generateLessonPlansForSchedule(db, "sch-1", { mockAiResponse: validMock, regenerate: false });
+  assert.strictEqual(run2.generatedCount, 0);
+  assert.strictEqual(run2.skippedFresh, 1, "Must skip already fresh plan");
+
+  // Third run with regenerate=true: regenerates
+  const run3 = await generateLessonPlansForSchedule(db, "sch-1", { mockAiResponse: validMock, regenerate: true });
+  assert.strictEqual(run3.generatedCount, 1, "Must regenerate when regenerate=true");
+});
+

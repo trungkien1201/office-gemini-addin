@@ -90,22 +90,17 @@ function validateSourceReferences(activities = [], sourcePagesMap = {}, { startP
       }
 
       const normEvidence = normalizeForMatching(evidence);
-      // Check substring match
+      // Require exact normalized substring match
       if (!pageText.includes(normEvidence)) {
-        // Fallback: Check if first 30 chars or last 30 chars match in case of minor AI truncation
-        const headMatch = normEvidence.length > 30 && pageText.includes(normEvidence.slice(0, 30));
-        const tailMatch = normEvidence.length > 30 && pageText.includes(normEvidence.slice(-30));
-        if (!headMatch && !tailMatch) {
-          invalidReferences.push({
-            activityId: actId,
-            refIndex: rIdx,
-            pdfPage: pPage,
-            evidence,
-            reason: "EVIDENCE_NOT_FOUND_IN_PAGE",
-            message: `Nội dung trích dẫn "${evidence.slice(0, 60)}${evidence.length > 60 ? "..." : ""}" không tìm thấy trong văn bản trang ${pPage} của SGK.`
-          });
-          continue;
-        }
+        invalidReferences.push({
+          activityId: actId,
+          refIndex: rIdx,
+          pdfPage: pPage,
+          evidence,
+          reason: "EVIDENCE_NOT_FOUND_IN_PAGE",
+          message: `Nội dung trích dẫn "${evidence.slice(0, 60)}${evidence.length > 60 ? "..." : ""}" không tìm thấy trong văn bản trang ${pPage} của SGK.`
+        });
+        continue;
       }
 
       validReferences++;

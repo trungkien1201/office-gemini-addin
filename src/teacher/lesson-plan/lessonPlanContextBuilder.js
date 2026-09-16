@@ -44,9 +44,10 @@ async function buildGroundedLessonSourceContext(db, scheduleItemId, options = {}
     throw error;
   }
 
-  // Check low parse confidence (< 0.75) unless explicitly confirmed or allowed
+  // Check low parse confidence (< 0.75) unless explicitly confirmed or approved
+  const isApprovedLowConf = Boolean(options.approvedLowConfidence !== undefined ? options.approvedLowConfidence : options.allowLowConfidence);
   const pConf = item.parse_confidence !== undefined ? item.parse_confidence : (item.parseConfidence !== undefined ? item.parseConfidence : 1.0);
-  if (pConf !== null && pConf < 0.75 && !options.allowLowConfidence && item.status !== "confirmed") {
+  if (pConf !== null && pConf < 0.75 && !isApprovedLowConf && item.status !== "confirmed") {
     const error = new Error(`Tiết dạy có độ tin cậy bóc tách thấp (${pConf} < 0.75), cần giáo viên kiểm tra và xác nhận trước khi soạn giáo án.`);
     error.code = "SCHEDULE_ITEM_NEEDS_REVIEW";
     throw error;
@@ -100,8 +101,8 @@ async function buildGroundedLessonSourceContext(db, scheduleItemId, options = {}
     throw error;
   }
 
-  // Guard against context size exceeding limit
-  const maxChars = options.maxSourceChars || MAX_LESSON_SOURCE_CHARS;
+  // Guard against context size exceeding limit (locked to MAX_LESSON_SOURCE_CHARS)
+  const maxChars = Math.min(Number(options.maxSourceChars) || MAX_LESSON_SOURCE_CHARS, MAX_LESSON_SOURCE_CHARS);
   if (totalChars > maxChars) {
     const error = new Error(`Dung lượng văn bản SGK (${totalChars} ký tự) vượt quá giới hạn an toàn (${maxChars} ký tự).`);
     error.code = "SOURCE_CONTEXT_TOO_LARGE";

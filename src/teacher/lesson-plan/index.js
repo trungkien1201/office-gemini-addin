@@ -38,6 +38,7 @@ const {
 } = require("./lessonPlanContextBuilder");
 
 const {
+  lockGroundedPlanMetadata,
   checkLessonPlanFreshness,
   buildLessonPlanPrompt,
   parseAiJson,
@@ -78,6 +79,7 @@ module.exports = {
   buildGroundedLessonSourceContext,
 
   // Generator & Bulk
+  lockGroundedPlanMetadata,
   checkLessonPlanFreshness,
   buildLessonPlanPrompt,
   parseAiJson,
