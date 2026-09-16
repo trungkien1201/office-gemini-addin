@@ -17,7 +17,7 @@ const {
   isPathInside
 } = require("./utils");
 
-const DB_SCHEMA_VERSION = 5;
+const DB_SCHEMA_VERSION = 6;
 
 function formatTextbookPageRow(row) {
   if (!row) return row;
@@ -97,6 +97,13 @@ class TeacherDatabase {
         this.migration_4_to_5();
       });
       currentVersion = 5;
+    }
+
+    if (currentVersion < 6) {
+      this.executeAtomicMigration(6, () => {
+        this.migration_5_to_6();
+      });
+      currentVersion = 6;
     }
   }
 
@@ -390,6 +397,10 @@ class TeacherDatabase {
         updated_at TEXT,
         FOREIGN KEY(schedule_item_id) REFERENCES teaching_schedule_items(id) ON DELETE CASCADE
       );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_glp_schedule_item_id
+      ON generated_lesson_plans(schedule_item_id)
+      WHERE schedule_item_id IS NOT NULL;
     `);
 
     // Seed 3 bộ sách mặc định
@@ -659,6 +670,33 @@ class TeacherDatabase {
     if (!itCols.includes("match_candidates_json")) {
       this.db.exec("ALTER TABLE teaching_schedule_items ADD COLUMN match_candidates_json TEXT;");
     }
+  }
+
+  migration_5_to_6() {
+    // 1. Audit and delete existing duplicates, keeping deterministic latest row
+    // (prefer updated_at newest, then created_at/id tie-break)
+    this.db.exec(`
+      DELETE FROM generated_lesson_plans
+      WHERE schedule_item_id IS NOT NULL
+        AND id NOT IN (
+          SELECT id FROM (
+            SELECT id,
+                   ROW_NUMBER() OVER (
+                     PARTITION BY schedule_item_id
+                     ORDER BY updated_at DESC, created_at DESC, id DESC
+                   ) as rn
+            FROM generated_lesson_plans
+            WHERE schedule_item_id IS NOT NULL
+          ) WHERE rn = 1
+        );
+    `);
+
+    // 2. Create partial unique index on schedule_item_id
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_glp_schedule_item_id
+      ON generated_lesson_plans(schedule_item_id)
+      WHERE schedule_item_id IS NOT NULL;
+    `);
   }
 
   getTableColumns(tableName) {
@@ -2096,30 +2134,73 @@ class TeacherDatabase {
   // --- Generated Lesson Plans ---
   saveGeneratedLessonPlan(data = {}) {
     const scheduleItemId = data.schedule_item_id || data.scheduleItemId || null;
-    let existing = null;
-    if (scheduleItemId) {
-      existing = this.db.prepare("SELECT id, created_at FROM generated_lesson_plans WHERE schedule_item_id = ?").get(scheduleItemId);
-    }
-    const id = data.id || (existing ? existing.id : crypto.randomUUID());
+    const id = data.id || crypto.randomUUID();
     const now = new Date().toISOString();
-    const createdAt = existing ? existing.created_at : (data.created_at || now);
+    const createdAt = data.created_at || now;
     const planJson = typeof data.plan === "object" ? JSON.stringify(data.plan) : (data.plan_json || "{}");
     const warningsJson = typeof data.qa_warnings === "object" ? JSON.stringify(data.qa_warnings) : (data.qa_warnings_json || "[]");
+    const qaStatus = data.qa_status || data.qaStatus || "passed";
+    const docxPath = data.docx_artifact_path || data.docxArtifactPath || "";
+    const subject = data.subject || "";
+    const grade = Number(data.grade) || 1;
+    const bookSeriesId = data.book_series_id || data.bookSeriesId || "";
+    const lessonTitle = data.lesson_title || data.lessonTitle || "";
+    const lessonPart = data.lesson_part || data.lessonPart || "";
 
-    this.db.prepare(`
-      INSERT OR REPLACE INTO generated_lesson_plans (
-        id, schedule_item_id, subject, grade, book_series_id, lesson_title,
-        lesson_part, plan_json, qa_status, qa_warnings_json, docx_artifact_path, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id, scheduleItemId,
-      data.subject, Number(data.grade) || 1, data.book_series_id || data.bookSeriesId || "",
-      data.lesson_title || data.lessonTitle, data.lesson_part || data.lessonPart || "",
-      planJson, data.qa_status || data.qaStatus || "pass", warningsJson,
-      data.docx_artifact_path || data.docxArtifactPath || "",
-      createdAt, now
-    );
-    return id;
+    if (scheduleItemId) {
+      this.db.prepare(`
+        INSERT INTO generated_lesson_plans (
+          id, schedule_item_id, subject, grade, book_series_id, lesson_title,
+          lesson_part, plan_json, qa_status, qa_warnings_json, docx_artifact_path, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(schedule_item_id) WHERE schedule_item_id IS NOT NULL DO UPDATE SET
+          subject = excluded.subject,
+          grade = excluded.grade,
+          book_series_id = excluded.book_series_id,
+          lesson_title = excluded.lesson_title,
+          lesson_part = excluded.lesson_part,
+          plan_json = excluded.plan_json,
+          qa_status = excluded.qa_status,
+          qa_warnings_json = excluded.qa_warnings_json,
+          docx_artifact_path = CASE WHEN excluded.docx_artifact_path != '' THEN excluded.docx_artifact_path ELSE generated_lesson_plans.docx_artifact_path END,
+          updated_at = excluded.updated_at
+      `).run(
+        id, scheduleItemId,
+        subject, grade, bookSeriesId,
+        lessonTitle, lessonPart,
+        planJson, qaStatus, warningsJson,
+        docxPath,
+        createdAt, now
+      );
+      const row = this.db.prepare("SELECT id FROM generated_lesson_plans WHERE schedule_item_id = ?").get(scheduleItemId);
+      return row ? row.id : id;
+    } else {
+      this.db.prepare(`
+        INSERT INTO generated_lesson_plans (
+          id, schedule_item_id, subject, grade, book_series_id, lesson_title,
+          lesson_part, plan_json, qa_status, qa_warnings_json, docx_artifact_path, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          subject = excluded.subject,
+          grade = excluded.grade,
+          book_series_id = excluded.book_series_id,
+          lesson_title = excluded.lesson_title,
+          lesson_part = excluded.lesson_part,
+          plan_json = excluded.plan_json,
+          qa_status = excluded.qa_status,
+          qa_warnings_json = excluded.qa_warnings_json,
+          docx_artifact_path = CASE WHEN excluded.docx_artifact_path != '' THEN excluded.docx_artifact_path ELSE generated_lesson_plans.docx_artifact_path END,
+          updated_at = excluded.updated_at
+      `).run(
+        id, null,
+        subject, grade, bookSeriesId,
+        lessonTitle, lessonPart,
+        planJson, qaStatus, warningsJson,
+        docxPath,
+        createdAt, now
+      );
+      return id;
+    }
   }
 
   upsertGeneratedLessonPlan(data = {}) {

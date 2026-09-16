@@ -57,12 +57,18 @@ const MaterialsSchema = z.object({
 });
 
 const MetadataSchema = z.object({
+  schemaVersion: z.literal("lesson-plan-v1").default("lesson-plan-v1"),
+  provider: z.string().default("9router"),
+  model: z.string().default("ag/gemini-3.8-flash-high"),
+  scheduleItemId: z.string().optional(),
+  catalogLessonId: z.string().optional(),
+  textbookId: z.string().optional(),
+  textbookIndexRevision: z.number().int().nonnegative().default(0),
   generatedAt: z.string().default(() => new Date().toISOString()),
+  repairAttempted: z.boolean().default(false),
   promptTokens: z.number().optional(),
-  outputTokens: z.number().optional(),
-  model: z.string().optional(),
-  repairAttempted: z.boolean().optional()
-}).passthrough();
+  outputTokens: z.number().optional()
+}).strict();
 
 const LessonPlanV1Schema = z.object({
   schemaVersion: z.literal("lesson-plan-v1").default("lesson-plan-v1"),
@@ -84,5 +90,6 @@ module.exports = {
   MaterialsSchema,
   ActivitySchema,
   SourceReferenceSchema,
-  CompetencySchema
+  CompetencySchema,
+  MetadataSchema
 };

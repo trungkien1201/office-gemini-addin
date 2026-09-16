@@ -7,12 +7,14 @@ const { getTeacherDatabase } = require("./db");
 const { getTeacherStorage } = require("./storage");
 const { getJobQueue } = require("./jobQueue");
 const { processSourceFile } = require("./pdfProcessor");
-const { getTeacherAiService, setSessionKeys, getSessionKeys } = require("./aiService");
+const { getTeacherAiService, resolveAiRuntime, setSessionKeys, getSessionKeys } = require("./aiService");
 const { exportLessonPlanDocx } = require("./docxExporter");
 const { exportSlideDeckPptx } = require("./pptxExporter");
 const { TextbookIndexer, activeIndexingLocks } = require("./textbooks");
 const reservedIndexJobs = new Set();
 const activeCatalogBuildLocks = new Set();
+const reservedBatchScheduleJobs = new Set();
+const activePlanItemLocks = new Set();
 const {
   sanitizeUploadFilename,
   validateFileSignature,
@@ -34,6 +36,7 @@ const { parseTeachingSchedule } = require("./schedule-parser");
 const {
   generateGroundedLessonPlan,
   generateLessonPlansForSchedule,
+  checkGeneratedPlanFreshness,
   checkLessonPlanFreshness
 } = require("./lesson-plan");
 
@@ -58,6 +61,20 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
   const queue = dependencies.queue || getJobQueue();
   const storage = dependencies.storage || getTeacherStorage();
   const aiService = dependencies.aiService || getTeacherAiService(serverConfig);
+
+  if (queue && typeof queue.on === "function" && !queue._reservedBatchCancelHooked) {
+    queue._reservedBatchCancelHooked = true;
+    queue.on("job:cancel", (jobId) => {
+      try {
+        const j = db.getJob(jobId);
+        const tid = j && (j.project_id || j.target_id);
+        if (tid) {
+          reservedIndexJobs.delete(tid);
+          reservedBatchScheduleJobs.delete(tid);
+        }
+      } catch (_) {}
+    });
+  }
 
   const parts = pathname.replace(/^\/api\/teacher\/?/, "").split("/");
   const [resource, id, subResource, subId] = parts;
@@ -205,6 +222,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           const targetId = job && (job.project_id || job.target_id);
           if (targetId) {
             reservedIndexJobs.delete(targetId);
+            reservedBatchScheduleJobs.delete(targetId);
           }
           return sendJson(res, 200, { success: true });
         }
@@ -1139,42 +1157,77 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           if (!sch) return sendJson(res, 404, { error: "Không tìm thấy kế hoạch tuần.", code: "SCHEDULE_NOT_FOUND" });
 
           const body = req.body || {};
-          const totalDurationMinutes = body.totalDurationMinutes !== undefined
-            ? Number(body.totalDurationMinutes)
-            : (body.durationMinutes !== undefined ? Number(body.durationMinutes) : undefined);
-          const approvedLowConfidence = Boolean(body.approvedLowConfidence !== undefined ? body.approvedLowConfidence : body.allowLowConfidence);
-          const regenerate = Boolean(body.regenerate);
-          const model = body.model ? String(body.model).trim() : ((aiService && aiService.config && aiService.config.model) || (serverConfig && serverConfig.model) || undefined);
-          const provider = (aiService && aiService.config && aiService.config.provider) || (serverConfig && serverConfig.provider) || "google";
 
-          const job = db.createJob(id, "batch_generate_plans");
+          // Requirement 10: Strict boolean parsing
+          if (body.regenerate !== undefined && typeof body.regenerate !== "boolean") {
+            return sendJson(res, 400, { error: "Tham số regenerate phải là giá trị boolean.", code: "INVALID_BOOLEAN_OPTION" });
+          }
+          if (body.approvedLowConfidence !== undefined && typeof body.approvedLowConfidence !== "boolean") {
+            return sendJson(res, 400, { error: "Tham số approvedLowConfidence phải là giá trị boolean.", code: "INVALID_BOOLEAN_OPTION" });
+          }
+          const regenerate = body.regenerate === true;
+          const approvedLowConfidence = body.approvedLowConfidence === true;
 
-          const runPromise = queue.runJob(job.id, "batch_generate_plans", async (progress) => {
-            const batchOptions = {
-              totalDurationMinutes,
-              approvedLowConfidence,
-              regenerate,
-              model,
-              provider,
-              aiClient: aiService,
-              progressCallback: (pct, msg) => progress(pct, msg),
-              isCancelled: () => queue.isCancelled(job.id)
-            };
-            if (dependencies.mockAiResponse) batchOptions.mockAiResponse = dependencies.mockAiResponse;
-            if (dependencies.repairAiResponse) batchOptions.repairAiResponse = dependencies.repairAiResponse;
+          // Requirement 11: Duration validation
+          const rawDuration = body.totalDurationMinutes !== undefined ? body.totalDurationMinutes : body.durationMinutes;
+          let totalDurationMinutes;
+          if (rawDuration !== undefined) {
+            if (typeof rawDuration !== "number" || !Number.isInteger(rawDuration) || rawDuration < 10 || rawDuration > 240) {
+              return sendJson(res, 400, { error: "Thời lượng tiết dạy phải là số nguyên từ 10 đến 240 phút.", code: "INVALID_DURATION" });
+            }
+            totalDurationMinutes = rawDuration;
+          }
 
-            return await generateLessonPlansForSchedule(db, id, batchOptions);
-          });
+          // Requirement 19: Batch reservation lock per schedule
+          if (reservedBatchScheduleJobs.has(id)) {
+            return sendJson(res, 409, { error: "Kế hoạch tuần này đang trong tiến trình soạn giáo án hàng loạt.", code: "PLAN_GENERATION_ALREADY_RUNNING" });
+          }
+          reservedBatchScheduleJobs.add(id);
 
-          Promise.resolve(runPromise).catch(() => {});
+          try {
+            // Requirement 1, 2, 3: Unified AI runtime resolver
+            const runtime = (aiService && typeof aiService.resolveRuntime === "function")
+              ? aiService.resolveRuntime({ model: body.model })
+              : resolveAiRuntime({ model: body.model }, serverConfig);
 
-          return sendJson(res, 202, {
-            ok: true,
-            success: true,
-            jobId: job.id,
-            status: "pending",
-            message: "Đã đưa tác vụ soạn giáo án tuần vào hàng đợi."
-          });
+            const job = db.createJob(id, "batch_generate_plans");
+
+            const runPromise = queue.runJob(job.id, "batch_generate_plans", async (progress) => {
+              try {
+                const batchOptions = {
+                  totalDurationMinutes,
+                  approvedLowConfidence,
+                  regenerate,
+                  model: runtime.model,
+                  provider: runtime.provider,
+                  aiClient: aiService,
+                  progressCallback: (pct, msg) => progress(pct, msg),
+                  isCancelled: () => queue.isCancelled(job.id)
+                };
+                if (dependencies.mockAiResponse) batchOptions.mockAiResponse = dependencies.mockAiResponse;
+                if (dependencies.repairAiResponse) batchOptions.repairAiResponse = dependencies.repairAiResponse;
+
+                return await generateLessonPlansForSchedule(db, id, batchOptions);
+              } finally {
+                reservedBatchScheduleJobs.delete(id);
+              }
+            });
+
+            Promise.resolve(runPromise).finally(() => {
+              reservedBatchScheduleJobs.delete(id);
+            });
+
+            return sendJson(res, 202, {
+              ok: true,
+              success: true,
+              jobId: job.id,
+              status: "pending",
+              message: "Đã đưa tác vụ soạn giáo án tuần vào hàng đợi."
+            });
+          } catch (err) {
+            reservedBatchScheduleJobs.delete(id);
+            throw err;
+          }
         }
       }
     }
@@ -1336,29 +1389,78 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
       if (req.method === "POST") {
         try {
           const body = req.body || {};
-          const totalDurationMinutes = body.totalDurationMinutes !== undefined
-            ? Number(body.totalDurationMinutes)
-            : (body.durationMinutes !== undefined ? Number(body.durationMinutes) : undefined);
-          const approvedLowConfidence = Boolean(body.approvedLowConfidence !== undefined ? body.approvedLowConfidence : body.allowLowConfidence);
-          const regenerate = Boolean(body.regenerate);
-          const model = body.model ? String(body.model).trim() : ((aiService && aiService.config && aiService.config.model) || (serverConfig && serverConfig.model) || undefined);
-          const provider = (aiService && aiService.config && aiService.config.provider) || (serverConfig && serverConfig.provider) || "google";
+
+          // Requirement 10: Strict boolean parsing
+          if (body.regenerate !== undefined && typeof body.regenerate !== "boolean") {
+            return sendJson(res, 400, { error: "Tham số regenerate phải là giá trị boolean.", code: "INVALID_BOOLEAN_OPTION" });
+          }
+          if (body.approvedLowConfidence !== undefined && typeof body.approvedLowConfidence !== "boolean") {
+            return sendJson(res, 400, { error: "Tham số approvedLowConfidence phải là giá trị boolean.", code: "INVALID_BOOLEAN_OPTION" });
+          }
+          const regenerate = body.regenerate === true;
+          const approvedLowConfidence = body.approvedLowConfidence === true;
+
+          // Requirement 11: Duration validation
+          const rawDuration = body.totalDurationMinutes !== undefined ? body.totalDurationMinutes : body.durationMinutes;
+          let totalDurationMinutes;
+          if (rawDuration !== undefined) {
+            if (typeof rawDuration !== "number" || !Number.isInteger(rawDuration) || rawDuration < 10 || rawDuration > 240) {
+              return sendJson(res, 400, { error: "Thời lượng tiết dạy phải là số nguyên từ 10 đến 240 phút.", code: "INVALID_DURATION" });
+            }
+            totalDurationMinutes = rawDuration;
+          }
+
+          // Requirement 18: Concurrency item lock
+          if (activePlanItemLocks.has(id)) {
+            return sendJson(res, 409, { error: "Tiết dạy này đang trong tiến trình soạn giáo án.", code: "PLAN_GENERATION_ALREADY_RUNNING" });
+          }
+
+          // Requirement 17: Fresh plan guard (skip AI call if current plan is fresh unless regenerate=true)
+          if (!regenerate) {
+            const existingRecord = db.getGeneratedLessonPlanByScheduleItem(id);
+            if (existingRecord && existingRecord.plan) {
+              const item = db.getScheduleItem(id);
+              const freshness = checkGeneratedPlanFreshness(db, existingRecord.plan, item);
+              if (!freshness.isStale) {
+                return sendJson(res, 200, {
+                  success: true,
+                  skipped: true,
+                  reason: "PLAN_ALREADY_FRESH",
+                  plan: existingRecord.plan,
+                  qaStatus: existingRecord.qa_status,
+                  qaWarnings: existingRecord.qaWarnings,
+                  freshness
+                });
+              }
+            }
+          }
+
+          // Requirement 1, 2, 3: Unified AI runtime resolver
+          const runtime = (aiService && typeof aiService.resolveRuntime === "function")
+            ? aiService.resolveRuntime({ model: body.model })
+            : resolveAiRuntime({ model: body.model }, serverConfig);
 
           const planOptions = {
             totalDurationMinutes,
             approvedLowConfidence,
             regenerate,
-            model,
-            provider,
+            model: runtime.model,
+            provider: runtime.provider,
             aiClient: aiService
           };
           if (dependencies.mockAiResponse) planOptions.mockAiResponse = dependencies.mockAiResponse;
           if (dependencies.repairAiResponse) planOptions.repairAiResponse = dependencies.repairAiResponse;
 
-          const result = await generateGroundedLessonPlan(db, id, planOptions);
-          return sendJson(res, 200, result);
+          activePlanItemLocks.add(id);
+          try {
+            const result = await generateGroundedLessonPlan(db, id, planOptions);
+            return sendJson(res, 200, result);
+          } finally {
+            activePlanItemLocks.delete(id);
+          }
         } catch (err) {
-          const status = (err.code === "SCHEDULE_ITEM_NOT_FOUND") ? 404 : 400;
+          activePlanItemLocks.delete(id);
+          const status = (err.code === "SCHEDULE_ITEM_NOT_FOUND") ? 404 : (err.code === "PLAN_GENERATION_ALREADY_RUNNING" ? 409 : 400);
           return sendJson(res, status, {
             error: err.message,
             code: err.code || "GENERATION_FAILED",
@@ -1377,16 +1479,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         if (!planRecord) {
           return sendJson(res, 404, { error: "Chưa có giáo án được soạn cho tiết dạy này.", code: "PLAN_NOT_FOUND" });
         }
-        let tb = null;
-        if (planRecord.plan && planRecord.plan.source && planRecord.plan.source.textbookId) {
-          tb = db.getTextbook(planRecord.plan.source.textbookId);
-        } else if (item.matched_lesson_id) {
-          const cat = db.getCatalogLesson(item.matched_lesson_id);
-          if (cat && cat.textbook_id) {
-            tb = db.getTextbook(cat.textbook_id);
-          }
-        }
-        const freshness = checkLessonPlanFreshness(planRecord.plan, tb, item);
+        const freshness = checkGeneratedPlanFreshness(db, planRecord.plan, item);
         return sendJson(res, 200, {
           success: true,
           plan: planRecord.plan,
@@ -1422,4 +1515,10 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
   return sendJson(res, 404, { error: "Không tìm thấy API yêu cầu.", code: "NOT_FOUND" });
 }
 
-module.exports = { handleTeacherApi, reservedIndexJobs, activeCatalogBuildLocks };
+module.exports = {
+  handleTeacherApi,
+  reservedIndexJobs,
+  activeCatalogBuildLocks,
+  reservedBatchScheduleJobs,
+  activePlanItemLocks
+};

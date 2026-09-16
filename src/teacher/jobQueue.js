@@ -12,7 +12,9 @@ class JobQueue extends EventEmitter {
     this.activeAiCount = 0;
     this.cancelledJobs = new Set();
     this.sseClients = new Map(); // jobId -> Set(res)
-    this.customDb = options.db || null;
+    this.customDb = (options && options.db)
+      ? options.db
+      : (options && typeof options.updateJob === "function" ? options : null);
   }
 
   getDb() {
@@ -31,6 +33,7 @@ class JobQueue extends EventEmitter {
       message: "Tác vụ đã bị người dùng hủy."
     });
     this.emitProgress(jobId, { status: "cancelled", progress: 0, message: "Tác vụ đã bị người dùng hủy." });
+    this.emit("job:cancel", jobId);
   }
 
   registerSseClient(jobId, res) {

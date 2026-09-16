@@ -45,7 +45,7 @@ async function buildGroundedLessonSourceContext(db, scheduleItemId, options = {}
   }
 
   // Check low parse confidence (< 0.75) unless explicitly confirmed or approved
-  const isApprovedLowConf = Boolean(options.approvedLowConfidence !== undefined ? options.approvedLowConfidence : options.allowLowConfidence);
+  const isApprovedLowConf = options.approvedLowConfidence === true;
   const pConf = item.parse_confidence !== undefined ? item.parse_confidence : (item.parseConfidence !== undefined ? item.parseConfidence : 1.0);
   if (pConf !== null && pConf < 0.75 && !isApprovedLowConf && item.status !== "confirmed") {
     const error = new Error(`Tiết dạy có độ tin cậy bóc tách thấp (${pConf} < 0.75), cần giáo viên kiểm tra và xác nhận trước khi soạn giáo án.`);

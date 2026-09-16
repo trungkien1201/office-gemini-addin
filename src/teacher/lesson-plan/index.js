@@ -8,7 +8,8 @@ const {
   MaterialsSchema,
   ActivitySchema,
   SourceReferenceSchema,
-  CompetencySchema
+  CompetencySchema,
+  MetadataSchema
 } = require("./lessonPlanSchema");
 
 const {
@@ -39,6 +40,7 @@ const {
 
 const {
   lockGroundedPlanMetadata,
+  checkGeneratedPlanFreshness,
   checkLessonPlanFreshness,
   buildLessonPlanPrompt,
   parseAiJson,
@@ -56,6 +58,7 @@ module.exports = {
   ActivitySchema,
   SourceReferenceSchema,
   CompetencySchema,
+  MetadataSchema,
 
   // Subject profiles
   SUBJECT_PROFILES,
@@ -80,6 +83,7 @@ module.exports = {
 
   // Generator & Bulk
   lockGroundedPlanMetadata,
+  checkGeneratedPlanFreshness,
   checkLessonPlanFreshness,
   buildLessonPlanPrompt,
   parseAiJson,

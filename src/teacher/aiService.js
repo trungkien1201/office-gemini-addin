@@ -380,6 +380,74 @@ function sanitizeLessonPlan(raw, project = {}) {
   return plan;
 }
 
+function resolveAiRuntime(options = {}, serverConfig = null) {
+  let shared = {};
+  try {
+    const { readSharedConfig } = require("../sharedConfig");
+    shared = readSharedConfig();
+  } catch (_) {}
+
+  const cfg = serverConfig || {
+    routerBaseUrl: process.env.NINE_ROUTER_BASE_URL || "http://127.0.0.1:20128/v1",
+    routerApiKey: process.env.NINE_ROUTER_API_KEY || "",
+    routerModel: process.env.NINE_ROUTER_MODEL || "ag/gemini-3.8-flash-high",
+    fetchImpl: global.fetch
+  };
+
+  const serverEphemeral = (serverConfig && serverConfig.ephemeralKeys) || (cfg && cfg.ephemeralKeys) || {};
+
+  // Provider precedence:
+  // 1. explicit allowed internal override if intentionally supplied (options.provider)
+  // 2. serverConfig.provider
+  // 3. serverConfig ephemeral selectedProvider
+  // 4. shared.provider
+  // 5. module-level ephemeral selectedProvider (ephemeralKeys.selectedProvider)
+  // 6. "9router"
+  const rawProvider = options.provider
+    || (serverConfig && serverConfig.provider)
+    || serverEphemeral.selectedProvider
+    || shared.provider
+    || ephemeralKeys.selectedProvider
+    || "9router";
+  const provider = (rawProvider === "google" || rawProvider === "9router") ? rawProvider : "9router";
+
+  // Model validation & resolution:
+  let model = "";
+  if (options.model && typeof options.model === "string" && options.model.trim()) {
+    const candidateModel = options.model.trim();
+    if (provider === "google") {
+      if (/^[a-zA-Z0-9_.-]+$/.test(candidateModel)) {
+        model = candidateModel;
+      }
+    } else {
+      if (/^[a-zA-Z0-9_./-]+$/.test(candidateModel)) {
+        model = candidateModel;
+      }
+    }
+  }
+
+  if (!model) {
+    if (provider === "google") {
+      model = (serverConfig && serverConfig.googleModel)
+        || (serverConfig && serverConfig.model)
+        || serverEphemeral.selectedModel
+        || shared.googleModel
+        || (cfg && cfg.googleModel)
+        || "gemini-2.5-flash";
+    } else {
+      model = (serverConfig && serverConfig.routerModel)
+        || (serverConfig && serverConfig.model)
+        || serverEphemeral.selectedModel
+        || shared.routerModel
+        || ephemeralKeys.selectedModel
+        || (cfg && cfg.routerModel)
+        || "ag/gemini-3.8-flash-high";
+    }
+  }
+
+  return { provider, model };
+}
+
 class TeacherAiService {
   constructor(serverConfig) {
     this.serverConfig = serverConfig || {
@@ -390,7 +458,19 @@ class TeacherAiService {
     };
   }
 
+  resolveRuntime(options = {}) {
+    return resolveAiRuntime(options, this.serverConfig);
+  }
+
+  resolveAiRuntime(options = {}) {
+    return resolveAiRuntime(options, this.serverConfig);
+  }
+
   async callAi(prompt, systemInstruction = "", options = {}) {
+    const runtime = this.resolveRuntime(options);
+    const provider = runtime.provider;
+    const model = runtime.model;
+
     let shared = {};
     try {
       const { readSharedConfig } = require("../sharedConfig");
@@ -404,7 +484,6 @@ class TeacherAiService {
       fetchImpl: global.fetch
     };
 
-    const provider = options.provider || shared.provider || ephemeralKeys.selectedProvider || "9router";
     let apiKey = "";
     if (provider === "google") {
       apiKey = (shared.provider === "google" && shared.apiKey && !shared.apiKey.startsWith("sk-test-") ? shared.apiKey : "") || 
@@ -444,7 +523,7 @@ class TeacherAiService {
       prompt,
       systemInstruction,
       temperature: options.temperature !== undefined ? options.temperature : (shared.temperature !== undefined ? shared.temperature : 0.2),
-      model: options.model || (provider === "google" ? (shared.googleModel || "gemini-2.5-flash") : (shared.routerModel || (cfg ? cfg.routerModel : "ag/gemini-3.8-flash-high"))),
+      model,
       files: files.length > 0 ? files : undefined
     };
 
@@ -903,6 +982,7 @@ function getTeacherAiService(serverConfig) {
 module.exports = {
   TeacherAiService,
   getTeacherAiService,
+  resolveAiRuntime,
   setSessionKeys,
   getSessionKeys,
   LessonPlanSchema,

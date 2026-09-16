@@ -11,6 +11,7 @@ const { parseTeachingSchedule } = require("../../src/teacher/schedule-parser");
 const { JobQueue } = require("../../src/teacher/jobQueue");
 const {
   LessonPlanV1Schema,
+  MetadataSchema,
   verifyDurationSum,
   planActivityDurations,
   adjustActivityDurations,
@@ -20,9 +21,15 @@ const {
   lockGroundedPlanMetadata,
   generateGroundedLessonPlan,
   generateLessonPlansForSchedule,
-  checkLessonPlanFreshness
+  checkLessonPlanFreshness,
+  checkGeneratedPlanFreshness
 } = require("../../src/teacher/lesson-plan");
-const { handleTeacherApi } = require("../../src/teacher/apiRouter");
+const {
+  handleTeacherApi,
+  reservedBatchScheduleJobs,
+  activePlanItemLocks
+} = require("../../src/teacher/apiRouter");
+const { resolveAiRuntime } = require("../../src/teacher/aiService");
 
 function createTestDb() {
   const db = new TeacherDatabase(":memory:");
@@ -880,7 +887,11 @@ test("Scenario 19: API parameter whitelist ignores mockAiResponse in HTTP body a
     callAi: async () => {
       aiClientCalled = true;
       return JSON.stringify({
-        requirements: { competencies: [{ id: "OBJ-1", category: "specific", description: "Học bảng nhân 6" }] },
+        requirements: {
+          competencies: [{ id: "OBJ-1", category: "specific", description: "Học bảng nhân 6" }],
+          qualities: ["Chăm chỉ"]
+        },
+        materials: { teacher: ["SGK"], students: ["Vở"] },
         activities: [{
           id: "act-1",
           name: "Khám phá",
@@ -906,7 +917,11 @@ test("Scenario 19: API parameter whitelist ignores mockAiResponse in HTTP body a
 test("Scenario 20: Bulk generation skips fresh plans with PLAN_ALREADY_FRESH unless regenerate=true", async () => {
   const db = createTestDb();
   const validMock = JSON.stringify({
-    requirements: { competencies: [{ id: "OBJ-1", category: "specific", description: "Bảng nhân 6" }] },
+    requirements: {
+      competencies: [{ id: "OBJ-1", category: "specific", description: "Bảng nhân 6" }],
+      qualities: ["Chăm chỉ"]
+    },
+    materials: { teacher: ["SGK"], students: ["Vở"] },
     activities: [{
       id: "act-1",
       name: "Khám phá",
@@ -935,4 +950,519 @@ test("Scenario 20: Bulk generation skips fresh plans with PLAN_ALREADY_FRESH unl
   const run3 = await generateLessonPlansForSchedule(db, "sch-1", { mockAiResponse: validMock, regenerate: true });
   assert.strictEqual(run3.generatedCount, 1, "Must regenerate when regenerate=true");
 });
+
+// =========================================================================
+// =========================================================================
+// 7. PHASE 6.2 RUNTIME & CONCURRENCY HARDENING TESTS
+// =========================================================================
+
+test("Scenario 21: 9router runtime path resolves provider and model in AI call and locked plan metadata", async () => {
+  const db = createTestDb();
+  let capturedOptions = null;
+  const mockAiClient = {
+    resolveRuntime: (opts) => resolveAiRuntime(opts, { ephemeralKeys: { selectedProvider: "9router", selectedModel: "ag/gemini-3.8-flash-high" } }),
+    callAi: async (prompt, systemInstruction, opts) => {
+      capturedOptions = opts;
+      return JSON.stringify({
+        requirements: {
+          competencies: [{ id: "OBJ-1", category: "specific", description: "Học bảng nhân 6" }],
+          qualities: ["Chăm chỉ"]
+        },
+        materials: { teacher: ["SGK"], students: ["Vở"] },
+        activities: [{
+          id: "act-1",
+          name: "Khám phá",
+          phase: "explore",
+          durationMinutes: 35,
+          objectiveIds: ["OBJ-1"],
+          teacherActions: "GV giảng",
+          studentActions: "HS nghe",
+          sourceReferences: [{ pdfPage: 10, evidence: "6 nhân 1 bằng 6" }],
+          isAiSupplemented: false
+        }],
+        homework: "BTVN"
+      });
+    }
+  };
+
+  const res = await generateGroundedLessonPlan(db, "item-1", {
+    aiClient: mockAiClient,
+    serverConfig: { ephemeralKeys: { selectedProvider: "9router", selectedModel: "ag/gemini-3.8-flash-high" } }
+  });
+
+  assert.strictEqual(capturedOptions.provider, "9router");
+  assert.strictEqual(capturedOptions.model, "ag/gemini-3.8-flash-high");
+  assert.strictEqual(res.plan.metadata.provider, "9router");
+  assert.strictEqual(res.plan.metadata.model, "ag/gemini-3.8-flash-high");
+});
+
+test("Scenario 22: Google runtime path resolves google provider and model in call and metadata", async () => {
+  const db = createTestDb();
+  let capturedOptions = null;
+  const mockAiClient = {
+    resolveRuntime: (opts) => resolveAiRuntime(opts, { ephemeralKeys: { selectedProvider: "google", selectedModel: "gemini-2.5-flash" } }),
+    callAi: async (prompt, systemInstruction, opts) => {
+      capturedOptions = opts;
+      return JSON.stringify({
+        requirements: {
+          competencies: [{ id: "OBJ-1", category: "specific", description: "Học bảng nhân 6" }],
+          qualities: ["Chăm chỉ"]
+        },
+        materials: { teacher: ["SGK"], students: ["Vở"] },
+        activities: [{
+          id: "act-1",
+          name: "Khám phá",
+          phase: "explore",
+          durationMinutes: 35,
+          objectiveIds: ["OBJ-1"],
+          teacherActions: "GV giảng",
+          studentActions: "HS nghe",
+          sourceReferences: [{ pdfPage: 10, evidence: "6 nhân 1 bằng 6" }],
+          isAiSupplemented: false
+        }],
+        homework: "BTVN"
+      });
+    }
+  };
+
+  const res = await generateGroundedLessonPlan(db, "item-1", {
+    aiClient: mockAiClient,
+    serverConfig: { ephemeralKeys: { selectedProvider: "google", selectedModel: "gemini-2.5-flash" } }
+  });
+
+  assert.strictEqual(capturedOptions.provider, "google");
+  assert.strictEqual(capturedOptions.model, "gemini-2.5-flash");
+  assert.strictEqual(res.plan.metadata.provider, "google");
+  assert.strictEqual(res.plan.metadata.model, "gemini-2.5-flash");
+});
+
+test("Scenario 23: Metadata injection defense strips client/AI metadata and rejects extra injected keys via strict schema", () => {
+  const context = {
+    canonicalSubject: "Toán",
+    grade: 3,
+    bookSeriesId: "ket-noi-tri-thuc",
+    scheduleItem: { id: "item-1", subject: "Toán", lesson_title: "Bảng nhân 6", lesson_part: "Tiết 1" },
+    catalogLesson: { id: "cat-toan-5", title: "Bảng nhân 6" },
+    textbook: { id: "tb-toan-3" },
+    startPage: 10,
+    endPage: 11,
+    currentRevision: 1
+  };
+
+  const candidateWithInjectedMeta = {
+    requirements: { competencies: [], qualities: [] },
+    materials: { teacher: [], students: [] },
+    activities: [],
+    metadata: {
+      provider: "hacked-provider",
+      model: "hacked-model",
+      apiKey: "sk-secret-key-leaked",
+      generatedAt: "1970-01-01T00:00:00.000Z"
+    }
+  };
+
+  // If candidateWithInjectedMeta is parsed directly by MetadataSchema, it should fail if apiKey is present
+  assert.throws(() => {
+    MetadataSchema.parse(candidateWithInjectedMeta.metadata);
+  });
+
+  const locked = lockGroundedPlanMetadata(candidateWithInjectedMeta, context, {
+    provider: "google",
+    model: "gemini-2.5-flash"
+  });
+
+  // Verify lock stripped apiKey, overridden provider, model, generatedAt
+  assert.strictEqual(locked.metadata.apiKey, undefined);
+  assert.strictEqual(locked.metadata.provider, "google");
+  assert.strictEqual(locked.metadata.model, "gemini-2.5-flash");
+  assert.strictEqual(locked.metadata.catalogLessonId, "cat-toan-5");
+  assert.strictEqual(locked.metadata.textbookId, "tb-toan-3");
+  assert.notStrictEqual(locked.metadata.generatedAt, "1970-01-01T00:00:00.000Z");
+
+  // Must strictly validate against MetadataSchema
+  const parsed = MetadataSchema.parse(locked.metadata);
+  assert.strictEqual(parsed.provider, "google");
+});
+
+test("Scenario 24: allowLowConfidence alias is rejected/ignored and approvedLowConfidence is required", async () => {
+  const db = createTestDb();
+
+  // 1. Calling with allowLowConfidence: true (ignored alias)
+  const req1 = {
+    method: "POST",
+    url: "/api/teacher/schedule-items/item-lowconf/generate-plan",
+    body: { allowLowConfidence: true }
+  };
+  const res1 = mockResponse();
+  await handleTeacherApi(req1, res1, req1.url, {}, { db });
+  assert.strictEqual(res1.statusCode, 400);
+  const data1 = res1.json();
+  assert.strictEqual(data1.code, "SCHEDULE_ITEM_NEEDS_REVIEW");
+
+  // 2. Calling with approvedLowConfidence: true
+  const req2 = {
+    method: "POST",
+    url: "/api/teacher/schedule-items/item-lowconf/generate-plan",
+    body: { approvedLowConfidence: true }
+  };
+  const res2 = mockResponse();
+  const validMock = JSON.stringify({
+    requirements: {
+      competencies: [{ id: "OBJ-1", category: "specific", description: "Bảng nhân 6" }],
+      qualities: ["Chăm chỉ"]
+    },
+    materials: { teacher: ["SGK"], students: ["Vở"] },
+    activities: [{
+      id: "act-1",
+      name: "Khám phá",
+      phase: "explore",
+      durationMinutes: 35,
+      objectiveIds: ["OBJ-1"],
+      teacherActions: "GV",
+      studentActions: "HS",
+      sourceReferences: [{ pdfPage: 10, evidence: "6 nhân 1 bằng 6" }],
+      isAiSupplemented: false
+    }],
+    homework: "BTVN"
+  });
+  await handleTeacherApi(req2, res2, req2.url, {}, { db, mockAiResponse: validMock });
+  assert.strictEqual(res2.statusCode, 200);
+});
+
+test("Scenario 25: Strict boolean validation rejects string representations with INVALID_BOOLEAN_OPTION", async () => {
+  const db = createTestDb();
+
+  const req1 = {
+    method: "POST",
+    url: "/api/teacher/schedule-items/item-1/generate-plan",
+    body: { regenerate: "false" }
+  };
+  const res1 = mockResponse();
+  await handleTeacherApi(req1, res1, req1.url, {}, { db });
+  assert.strictEqual(res1.statusCode, 400);
+  assert.strictEqual(res1.json().code, "INVALID_BOOLEAN_OPTION");
+
+  const req2 = {
+    method: "POST",
+    url: "/api/teacher/schedule-items/item-1/generate-plan",
+    body: { approvedLowConfidence: "true" }
+  };
+  const res2 = mockResponse();
+  await handleTeacherApi(req2, res2, req2.url, {}, { db });
+  assert.strictEqual(res2.statusCode, 400);
+  assert.strictEqual(res2.json().code, "INVALID_BOOLEAN_OPTION");
+});
+
+test("Scenario 26: Duration validation rejects invalid durations with INVALID_DURATION", async () => {
+  const db = createTestDb();
+  const badDurations = [0, -5, 1.5, 999999, "35"];
+
+  for (const bad of badDurations) {
+    const req = {
+      method: "POST",
+      url: "/api/teacher/schedule-items/item-1/generate-plan",
+      body: { totalDurationMinutes: bad }
+    };
+    const res = mockResponse();
+    await handleTeacherApi(req, res, req.url, {}, { db });
+    assert.strictEqual(res.statusCode, 400, `Expected 400 for duration ${bad}`);
+    assert.strictEqual(res.json().code, "INVALID_DURATION");
+  }
+});
+
+test("Scenario 27: No content auto-fill ensures missing materials and qualities are not fabricated", () => {
+  const context = {
+    canonicalSubject: "Toán",
+    grade: 3,
+    bookSeriesId: "ket-noi-tri-thuc",
+    scheduleItem: { id: "item-1", subject: "Toán", lesson_title: "Bảng nhân 6" },
+    catalogLesson: { id: "cat-toan-5", title: "Bảng nhân 6" },
+    textbook: { id: "tb-toan-3" },
+    startPage: 10,
+    endPage: 11,
+    currentRevision: 1
+  };
+
+  const emptyCandidate = {
+    requirements: { competencies: [] },
+    activities: []
+  };
+
+  const locked = lockGroundedPlanMetadata(emptyCandidate, context);
+  // Materials and qualities should NOT be auto-filled with dummy text
+  assert.strictEqual(locked.materials, undefined);
+  assert.strictEqual(locked.requirements.qualities, undefined);
+
+  const qa = validateLessonPlan(locked, context);
+  assert.strictEqual(qa.isValid, false);
+});
+
+test("Scenario 28: checkGeneratedPlanFreshness detects match removed via LESSON_NO_LONGER_MATCHED", () => {
+  const db = createTestDb();
+  const plan = {
+    schemaVersion: "lesson-plan-v1",
+    source: { catalogLessonId: "cat-toan-5", textbookId: "tb-toan-3", revision: 1 }
+  };
+  const unlinkedItem = { id: "item-1", matched_lesson_id: null, subject: "Toán" };
+
+  const freshness = checkGeneratedPlanFreshness(db, plan, unlinkedItem);
+  assert.strictEqual(freshness.isStale, true);
+  assert.strictEqual(freshness.reason, "LESSON_NO_LONGER_MATCHED");
+});
+
+test("Scenario 29: TeachingProfile series change triggers SERIES_MISMATCH in freshness check", () => {
+  const db = createTestDb();
+  const item = db.getScheduleItem("item-1");
+  const plan = {
+    schemaVersion: "lesson-plan-v1",
+    source: { catalogLessonId: "cat-toan-5", textbookId: "tb-toan-3", revision: 1 }
+  };
+
+  // Update profile to 'canh-dieu'
+  db.db.prepare(`UPDATE teaching_profiles SET default_book_series_id = 'canh-dieu'`).run();
+
+  const freshness = checkGeneratedPlanFreshness(db, plan, item);
+  assert.strictEqual(freshness.isStale, true);
+  assert.strictEqual(freshness.reason, "LESSON_BOOK_SERIES_MISMATCH");
+});
+
+test("Scenario 30: Rejected catalog lesson triggers LESSON_REJECTED in freshness check", () => {
+  const db = createTestDb();
+  const item = db.getScheduleItem("item-1");
+  const plan = {
+    schemaVersion: "lesson-plan-v1",
+    source: { catalogLessonId: "cat-toan-5", textbookId: "tb-toan-3", revision: 1 }
+  };
+
+  db.db.prepare(`UPDATE lesson_catalog SET status = 'rejected' WHERE id = 'cat-toan-5'`).run();
+
+  const freshness = checkGeneratedPlanFreshness(db, plan, item);
+  assert.strictEqual(freshness.isStale, true);
+  assert.strictEqual(freshness.reason, "LESSON_REJECTED");
+});
+
+test("Scenario 31: Unindexed textbook triggers TEXTBOOK_NOT_INDEXED in freshness check", () => {
+  const db = createTestDb();
+  const item = db.getScheduleItem("item-1");
+  const plan = {
+    schemaVersion: "lesson-plan-v1",
+    source: { catalogLessonId: "cat-toan-5", textbookId: "tb-toan-3", revision: 1 }
+  };
+
+  db.db.prepare(`UPDATE textbooks SET index_status = 'uploaded' WHERE id = 'tb-toan-3'`).run();
+
+  const freshness = checkGeneratedPlanFreshness(db, plan, item);
+  assert.strictEqual(freshness.isStale, true);
+  assert.strictEqual(freshness.reason, "TEXTBOOK_NOT_INDEXED");
+});
+
+test("Scenario 32: Single plan generation skips fresh plan with PLAN_ALREADY_FRESH and 0 AI calls", async () => {
+  const db = createTestDb();
+  let aiCalls = 0;
+  const mockAiClient = {
+    resolveRuntime: () => ({ provider: "google", model: "gemini-2.5-flash" }),
+    callAi: async () => {
+      aiCalls++;
+      return JSON.stringify({
+        requirements: {
+          competencies: [{ id: "OBJ-1", category: "specific", description: "Bảng nhân 6" }],
+          qualities: ["Chăm chỉ"]
+        },
+        materials: { teacher: ["SGK"], students: ["Vở"] },
+        activities: [{
+          id: "act-1",
+          name: "Khám phá",
+          phase: "explore",
+          durationMinutes: 35,
+          objectiveIds: ["OBJ-1"],
+          teacherActions: "GV",
+          studentActions: "HS",
+          sourceReferences: [{ pdfPage: 10, evidence: "6 nhân 1 bằng 6" }],
+          isAiSupplemented: false
+        }],
+        homework: "BTVN"
+      });
+    }
+  };
+
+  // First generation call -> runs AI
+  const req1 = { method: "POST", url: "/api/teacher/schedule-items/item-1/generate-plan", body: {} };
+  const res1 = mockResponse();
+  await handleTeacherApi(req1, res1, req1.url, {}, { db, aiService: mockAiClient });
+  assert.strictEqual(res1.statusCode, 200);
+  assert.strictEqual(aiCalls, 1);
+
+  // Second generation call without regenerate: true -> skips AI
+  const req2 = { method: "POST", url: "/api/teacher/schedule-items/item-1/generate-plan", body: {} };
+  const res2 = mockResponse();
+  await handleTeacherApi(req2, res2, req2.url, {}, { db, aiService: mockAiClient });
+  assert.strictEqual(res2.statusCode, 200);
+  const data2 = res2.json();
+  assert.strictEqual(data2.skipped, true);
+  assert.strictEqual(data2.reason, "PLAN_ALREADY_FRESH");
+  assert.strictEqual(aiCalls, 1, "AI must not be called when plan is already fresh");
+});
+
+test("Scenario 33: Concurrent item generation lock rejects parallel requests with 409", async () => {
+  const db = createTestDb();
+
+  activePlanItemLocks.add("item-1");
+  try {
+    const req = { method: "POST", url: "/api/teacher/schedule-items/item-1/generate-plan", body: {} };
+    const res = mockResponse();
+    await handleTeacherApi(req, res, req.url, {}, { db });
+    assert.strictEqual(res.statusCode, 409);
+    assert.strictEqual(res.json().code, "PLAN_GENERATION_ALREADY_RUNNING");
+  } finally {
+    activePlanItemLocks.delete("item-1");
+  }
+});
+
+test("Scenario 34: Double bulk POST schedule reservation returns 202 then 409", async () => {
+  const db = createTestDb();
+  const queue = new JobQueue({ db });
+  const validMock = async () => {
+    await new Promise(r => setTimeout(r, 60));
+    return JSON.stringify({
+      requirements: { competencies: [{ id: "OBJ-1", category: "specific", description: "Bảng nhân 6" }], qualities: ["Chăm chỉ"] },
+      materials: { teacher: ["SGK"], students: ["Vở"] },
+      activities: [{ id: "act-1", name: "Khám phá", phase: "explore", durationMinutes: 35, objectiveIds: ["OBJ-1"], teacherActions: "GV", studentActions: "HS", sourceReferences: [{ pdfPage: 10, evidence: "6 nhân 1 bằng 6" }], isAiSupplemented: false }],
+      homework: "BTVN"
+    });
+  };
+
+  const req1 = { method: "POST", url: "/api/teacher/schedules/sch-1/generate-plans", body: {} };
+  const res1 = mockResponse();
+  await handleTeacherApi(req1, res1, req1.url, {}, { db, queue, mockAiResponse: validMock });
+  assert.strictEqual(res1.statusCode, 202);
+
+  // Second call immediately while batch is running/reserved
+  const req2 = { method: "POST", url: "/api/teacher/schedules/sch-1/generate-plans", body: {} };
+  const res2 = mockResponse();
+  await handleTeacherApi(req2, res2, req2.url, {}, { db, queue, mockAiResponse: validMock });
+  assert.strictEqual(res2.statusCode, 409);
+  assert.strictEqual(res2.json().code, "PLAN_GENERATION_ALREADY_RUNNING");
+
+  // Cleanup in-flight batch job before next test
+  const { jobId } = res1.json();
+  queue.cancelJob(jobId);
+  reservedBatchScheduleJobs.delete("sch-1");
+});
+
+test("Scenario 35: Batch cancel releases reservation lock and allows re-queuing", async () => {
+  reservedBatchScheduleJobs.delete("sch-1");
+  const db = createTestDb();
+  const queue = new JobQueue({ db });
+  const slowMock = async () => {
+    await new Promise(r => setTimeout(r, 150));
+    return JSON.stringify({
+      requirements: { competencies: [{ id: "OBJ-1", category: "specific", description: "Bảng nhân 6" }], qualities: ["Chăm chỉ"] },
+      materials: { teacher: ["SGK"], students: ["Vở"] },
+      activities: [{ id: "act-1", name: "Khám phá", phase: "explore", durationMinutes: 35, objectiveIds: ["OBJ-1"], teacherActions: "GV", studentActions: "HS", sourceReferences: [{ pdfPage: 10, evidence: "6 nhân 1 bằng 6" }], isAiSupplemented: false }],
+      homework: "BTVN"
+    });
+  };
+
+  const req1 = { method: "POST", url: "/api/teacher/schedules/sch-1/generate-plans", body: {} };
+  const res1 = mockResponse();
+  await handleTeacherApi(req1, res1, req1.url, {}, { db, queue, mockAiResponse: slowMock });
+  assert.strictEqual(res1.statusCode, 202);
+  const { jobId } = res1.json();
+
+  // Cancel job via API
+  const cancelReq = { method: "POST", url: `/api/teacher/jobs/${jobId}/cancel` };
+  const cancelRes = mockResponse();
+  await handleTeacherApi(cancelReq, cancelRes, cancelReq.url, {}, { db, queue });
+  assert.strictEqual(cancelRes.statusCode, 200);
+
+  // Verify reservation lock is released
+  assert.strictEqual(reservedBatchScheduleJobs.has("sch-1"), false);
+
+  // Now a new bulk request is accepted
+  const req2 = { method: "POST", url: "/api/teacher/schedules/sch-1/generate-plans", body: {} };
+  const res2 = mockResponse();
+  await handleTeacherApi(req2, res2, req2.url, {}, { db, queue, mockAiResponse: slowMock });
+  assert.strictEqual(res2.statusCode, 202);
+
+  // Cleanup
+  const res2Data = res2.json();
+  if (res2Data && res2Data.jobId) {
+    queue.cancelJob(res2Data.jobId);
+  }
+  reservedBatchScheduleJobs.delete("sch-1");
+});
+
+test("Scenario 36: DB uniqueness migration v6 enforces unique schedule_item_id and dedupes duplicates", () => {
+  const db = createTestDb();
+
+  // Attempt direct duplicate insertion via raw SQL with existing schedule_item_id ('item-1')
+  db.db.prepare(`
+    INSERT INTO generated_lesson_plans (id, schedule_item_id, subject, grade, book_series_id, lesson_title, lesson_part, plan_json, qa_status, qa_warnings_json, created_at, updated_at)
+    VALUES ('p-1', 'item-1', 'Toán', 3, 'kntt', 'Bài 1', 'Tiết 1', '{}', 'passed', '[]', '2026-01-01', '2026-01-01')
+  `).run();
+
+  assert.throws(() => {
+    db.db.prepare(`
+      INSERT INTO generated_lesson_plans (id, schedule_item_id, subject, grade, book_series_id, lesson_title, lesson_part, plan_json, qa_status, qa_warnings_json, created_at, updated_at)
+      VALUES ('p-2', 'item-1', 'Toán', 3, 'kntt', 'Bài 1', 'Tiết 1', '{}', 'passed', '[]', '2026-01-02', '2026-01-02')
+    `).run();
+  }, /UNIQUE constraint failed/);
+
+  // Multiple rows with NULL schedule_item_id are allowed (partial index)
+  assert.doesNotThrow(() => {
+    db.db.prepare(`
+      INSERT INTO generated_lesson_plans (id, schedule_item_id, subject, grade, book_series_id, lesson_title, lesson_part, plan_json, qa_status, qa_warnings_json, created_at, updated_at)
+      VALUES ('p-null-1', NULL, 'Toán', 3, 'kntt', 'Bài', 'Tiết 1', '{}', 'passed', '[]', '2026-01-01', '2026-01-01')
+    `).run();
+    db.db.prepare(`
+      INSERT INTO generated_lesson_plans (id, schedule_item_id, subject, grade, book_series_id, lesson_title, lesson_part, plan_json, qa_status, qa_warnings_json, created_at, updated_at)
+      VALUES ('p-null-2', NULL, 'Toán', 3, 'kntt', 'Bài', 'Tiết 1', '{}', 'passed', '[]', '2026-01-01', '2026-01-01')
+    `).run();
+  });
+});
+
+test("Scenario 37: Atomic schedule_item UPSERT preserves created_at and row id while updating plan content", async () => {
+  const db = createTestDb();
+
+  const plan1 = { title: "Version 1" };
+  const savedId1 = db.saveGeneratedLessonPlan({
+    schedule_item_id: "item-1",
+    subject: "Toán",
+    grade: 3,
+    book_series_id: "ket-noi-tri-thuc",
+    lesson_title: "Bảng nhân 6",
+    plan: plan1,
+    qa_status: "passed"
+  });
+
+  const rec1 = db.getGeneratedLessonPlanByScheduleItem("item-1");
+  assert.ok(rec1);
+  const originalCreatedAt = rec1.created_at;
+  const originalId = rec1.id;
+
+  // Small delay to ensure timestamp change
+  await new Promise(r => setTimeout(r, 10));
+
+  const plan2 = { title: "Version 2" };
+  const savedId2 = db.saveGeneratedLessonPlan({
+    schedule_item_id: "item-1",
+    subject: "Toán",
+    grade: 3,
+    book_series_id: "ket-noi-tri-thuc",
+    lesson_title: "Bảng nhân 6",
+    plan: plan2,
+    qa_status: "passed"
+  });
+
+  const rec2 = db.getGeneratedLessonPlanByScheduleItem("item-1");
+  assert.strictEqual(rec2.id, originalId, "Row id must be preserved");
+  assert.strictEqual(savedId2, originalId);
+  assert.strictEqual(rec2.created_at, originalCreatedAt, "created_at must be preserved");
+  assert.notStrictEqual(rec2.updated_at, originalCreatedAt, "updated_at must be renewed");
+  assert.strictEqual(rec2.plan.title, "Version 2", "Plan content must be updated");
+
+  const allRows = db.db.prepare("SELECT COUNT(*) as count FROM generated_lesson_plans WHERE schedule_item_id = 'item-1'").get();
+  assert.strictEqual(allRows.count, 1, "Exactly one row must exist for schedule_item_id");
+});
+
 
