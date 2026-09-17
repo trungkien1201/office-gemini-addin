@@ -596,6 +596,69 @@
     </div>
   </div>
 
+  <!-- ==================== MODAL: CẤU HÌNH MAPPING MẪU GIÁO ÁN ==================== -->
+  <div id="modal-template-mapping" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width: 820px; max-height: 85vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <h3 id="modal-mapping-title">📋 Cấu Hình Ánh Xạ Mẫu Word</h3>
+        <button class="btn-close" onclick="closeModal('modal-template-mapping')">&times;</button>
+      </div>
+      <div class="modal-body" style="overflow-y: auto; flex: 1;" id="modal-mapping-body">
+        <div id="mapping-summary-banner" class="info-banner" style="margin-bottom: 16px;"></div>
+
+        <div class="form-section">
+          <h4 style="font-size: 14px; margin-bottom: 8px; color: var(--text-heading); font-weight: 600;">1. Bảng Hoạt Động Dạy Học (Tiến trình GV | HS)</h4>
+          <div style="margin-bottom: 12px;">
+            <label style="font-size: 12px; font-weight: 600;">Chọn bảng hoạt động *</label>
+            <select id="select-mapping-table" class="form-control form-control-sm"></select>
+          </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+            <div>
+              <label style="font-size: 12px; font-weight: 600;">Cột Giáo viên (GV) *</label>
+              <select id="select-mapping-gv-col" class="form-control form-control-sm"></select>
+            </div>
+            <div>
+              <label style="font-size: 12px; font-weight: 600;">Cột Học sinh (HS) *</label>
+              <select id="select-mapping-hs-col" class="form-control form-control-sm"></select>
+            </div>
+          </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+            <div>
+              <label style="font-size: 12px;">Cột Tiến trình / Hoạt động (Tùy chọn)</label>
+              <select id="select-mapping-phase-col" class="form-control form-control-sm"></select>
+            </div>
+            <div>
+              <label style="font-size: 12px;">Cột Sản phẩm dự kiến (Tùy chọn)</label>
+              <select id="select-mapping-product-col" class="form-control form-control-sm"></select>
+            </div>
+          </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+            <div>
+              <label style="font-size: 12px;">Hàng tiêu đề bảng</label>
+              <select id="select-mapping-header-row" class="form-control form-control-sm"></select>
+            </div>
+            <div>
+              <label style="font-size: 12px;">Hàng mẫu nội dung hoạt động (Prototype Row)</label>
+              <select id="select-mapping-proto-row" class="form-control form-control-sm"></select>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-section" style="margin-top: 16px; border-top: 1px solid var(--border-color); padding-top: 12px;">
+          <h4 style="font-size: 14px; margin-bottom: 8px; color: var(--text-heading); font-weight: 600;">2. Vị Trí Tiêu Đề &amp; Các Mục Nhận Diện Được</h4>
+          <div id="mapping-sections-info" style="font-size: 13px; line-height: 1.6;"></div>
+        </div>
+      </div>
+      <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center;">
+        <div id="mapping-save-status" style="font-size: 12px; color: var(--text-muted);"></div>
+        <div style="display: flex; gap: 8px;">
+          <button class="btn btn-outline btn-sm" onclick="closeModal('modal-template-mapping')">Đóng</button>
+          <button id="btn-save-template-mapping" class="btn btn-primary btn-sm">💾 Lưu mapping</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div id="toast-container" class="toast-container"></div>
 

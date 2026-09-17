@@ -43,7 +43,9 @@ const {
   analyzeWordTemplate,
   isTemplateAnalysisStale,
   inventoryDocxPackage,
-  WORD_TEMPLATE_ANALYZER_VERSION
+  WORD_TEMPLATE_ANALYZER_VERSION,
+  MAX_DOCX_BUFFER_SIZE,
+  validateZipMagic
 } = require("./word-template");
 
 function sendJson(res, status, data) {
@@ -65,7 +67,7 @@ function sendText(res, status, text) {
 async function handleTeacherApi(req, res, pathname, serverConfig, dependencies = {}) {
   const db = dependencies.db || getTeacherDatabase();
   const queue = dependencies.queue || getJobQueue();
-  const storage = dependencies.storage || getTeacherStorage();
+  const storage = dependencies.storage || (dependencies.db && dependencies.db.storage) || getTeacherStorage();
   const aiService = dependencies.aiService || getTeacherAiService(serverConfig);
 
   if (queue && typeof queue.on === "function" && !queue._reservedBatchCancelHooked) {
@@ -795,58 +797,112 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         return sendJson(res, 200, { templates: db.listSubjectTemplates() });
       }
       if (req.method === "POST") {
+        let docxPath = "";
         try {
           const body = req.body || {};
           const subject = body.subject ? String(body.subject).trim() : "";
           if (!subject) {
             return sendJson(res, 400, { error: "Môn học cho mẫu giáo án không được để trống.", code: "INVALID_SUBJECT" });
           }
-          let docxPath = body.docxPath || "";
-          let buffer = null;
-          if (body.filename) {
-            if (!body.filename.toLowerCase().endsWith(".docx")) {
-              return sendJson(res, 400, { error: "Định dạng tệp không được hỗ trợ. Chỉ chấp nhận .docx.", code: "INVALID_FILE_TYPE" });
-            }
-          }
-          if (body.base64 && body.filename) {
-            const cleanBase64 = body.base64.replace(/^data:.*?;base64,/, "");
-            buffer = Buffer.from(cleanBase64, "base64");
-            if (!validateFileSignature(buffer, "docx")) {
-              return sendJson(res, 400, { error: "Tệp tải lên không phải là tệp Word .docx hợp lệ.", code: "INVALID_FILE_SIGNATURE" });
-            }
-            const safeName = sanitizeUploadFilename(body.filename, [".docx"]);
-            const safeFilename = `${Date.now()}_${safeName}`;
-            docxPath = storage.getSubjectTemplatePath(subject, safeFilename);
-            fs.writeFileSync(docxPath, buffer);
+
+          // Requirement 1: Require filename & base64. Client MUST NOT choose server path (ignore body.docxPath).
+          if (!body.filename || !body.base64) {
+            return sendJson(res, 400, {
+              error: "Vui lòng cung cấp đầy đủ tên tệp (filename) và nội dung tệp (base64).",
+              code: "INVALID_UPLOAD_PAYLOAD"
+            });
           }
 
-          let analysis = null;
-          if (buffer) {
-            try {
-              analysis = await analyzeWordTemplate(buffer, { filename: body.filename });
-            } catch (err) {
-              analysis = { fatalErrors: [{ code: err.code || "ANALYSIS_FAILED", message: err.message }] };
-            }
+          if (!body.filename.toLowerCase().endsWith(".docx")) {
+            return sendJson(res, 400, { error: "Định dạng tệp không được hỗ trợ. Chỉ chấp nhận .docx.", code: "INVALID_FILE_TYPE" });
           }
 
-          const created = db.saveSubjectTemplate({
-            subject,
-            gradeScope: body.gradeScope || body.grade_scope || "Tiểu học",
-            name: body.name || `Mẫu giáo án ${subject}`,
-            docxPath: docxPath,
-            isDefault: body.isDefault !== undefined ? (body.isDefault ? 1 : 0) : 1,
-            analyzed: analysis || body.analyzed || {}
-          });
+          const cleanBase64 = body.base64.replace(/^data:.*?;base64,/, "");
+          const buffer = Buffer.from(cleanBase64, "base64");
+
+          // Requirement 4: check MAX_DOCX_BUFFER_SIZE before writing
+          if (buffer.length > MAX_DOCX_BUFFER_SIZE) {
+            return sendJson(res, 400, {
+              error: `Dung lượng tệp DOCX (${Math.round(buffer.length / (1024 * 1024))}MB) vượt quá giới hạn cho phép (50MB).`,
+              code: "INVALID_DOCX"
+            });
+          }
+
+          // Requirement 4: validate ZIP/DOCX package signature before writing
+          if (!validateFileSignature(buffer, "docx") || !validateZipMagic(buffer)) {
+            return sendJson(res, 400, { error: "Tệp tải lên không phải là tệp Word .docx hợp lệ.", code: "INVALID_FILE_SIGNATURE" });
+          }
+
+          // Requirement 4: Analyze BEFORE writing physical file
+          let analysis;
+          try {
+            analysis = await analyzeWordTemplate(buffer, { filename: body.filename });
+          } catch (err) {
+            return sendJson(res, 400, {
+              error: `Không thể phân tích cấu trúc tệp Word DOCX: ${err.message}`,
+              code: err.code || "INVALID_DOCX"
+            });
+          }
+
+          if (analysis.fatalErrors && analysis.fatalErrors.length > 0) {
+            return sendJson(res, 400, {
+              error: `Tệp mẫu Word bị lỗi cấu trúc nghiêm trọng: ${analysis.fatalErrors[0].message}`,
+              code: analysis.fatalErrors[0].code || "INVALID_DOCX",
+              analysis
+            });
+          }
+
+          // Only write accepted file to disk
+          const safeName = sanitizeUploadFilename(body.filename, [".docx"]);
+          const safeFilename = `${Date.now()}_${safeName}`;
+          docxPath = storage.getSubjectTemplatePath(subject, safeFilename);
+          fs.writeFileSync(docxPath, buffer);
+
+          // Requirement 5: Atomic file + DB behavior
+          let created;
+          try {
+            created = db.saveSubjectTemplate({
+              subject,
+              gradeScope: body.gradeScope || body.grade_scope || "Tiểu học",
+              name: body.name || `Mẫu giáo án ${subject}`,
+              docxPath: docxPath,
+              isDefault: body.isDefault !== undefined ? (body.isDefault ? 1 : 0) : 1,
+              analyzed: analysis
+            });
+          } catch (dbErr) {
+            // Rollback: unlink physical file if DB save fails
+            if (docxPath && fs.existsSync(docxPath)) {
+              try { fs.unlinkSync(docxPath); } catch (_) {}
+            }
+            throw dbErr;
+          }
+
           return sendJson(res, 201, { success: true, template: created, analysis: created.analyzed });
         } catch (err) {
-          return sendJson(res, 400, { error: err.message, code: "INVALID_SCHEDULE_ITEM" });
+          if (docxPath && fs.existsSync(docxPath)) {
+            try { fs.unlinkSync(docxPath); } catch (_) {}
+          }
+          return sendJson(res, 400, { error: err.message, code: err.code || "INVALID_SCHEDULE_ITEM" });
         }
       }
     } else {
       const tpl = db.getSubjectTemplate(id);
       if (!tpl) return sendJson(res, 404, { error: "Không tìm thấy mẫu giáo án.", code: "TEMPLATE_NOT_FOUND" });
 
+      // Requirements 2 & 3: Robust containment verification before reading/deleting
+      const checkTemplateContainment = () => {
+        if (!tpl.docx_path) return false;
+        const candidate = path.resolve(tpl.docx_path);
+        return isPathInside(storage.paths.templates, candidate);
+      };
+
       if (subResource === "analyze" && req.method === "POST") {
+        if (!checkTemplateContainment()) {
+          return sendJson(res, 400, {
+            error: "Đường dẫn tệp mẫu giáo án không an toàn hoặc nằm ngoài thư mục lưu trữ.",
+            code: "TEMPLATE_FILE_OUTSIDE_STORAGE"
+          });
+        }
         if (!fs.existsSync(tpl.docx_path)) {
           return sendJson(res, 404, { error: "Không tìm thấy tệp DOCX gốc trên máy chủ.", code: "FILE_NOT_FOUND" });
         }
@@ -866,8 +922,14 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
       }
 
       if (subResource === "analysis" && req.method === "GET") {
+        if (tpl.docx_path && !checkTemplateContainment()) {
+          return sendJson(res, 400, {
+            error: "Đường dẫn tệp mẫu giáo án không an toàn hoặc nằm ngoài thư mục lưu trữ.",
+            code: "TEMPLATE_FILE_OUTSIDE_STORAGE"
+          });
+        }
         let freshness = { isStale: false };
-        if (fs.existsSync(tpl.docx_path)) {
+        if (tpl.docx_path && fs.existsSync(tpl.docx_path)) {
           const buffer = fs.readFileSync(tpl.docx_path);
           freshness = isTemplateAnalysisStale(tpl.analyzed, buffer);
         }
@@ -880,6 +942,12 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
       }
 
       if (subResource === "mapping" && req.method === "PATCH") {
+        if (!checkTemplateContainment()) {
+          return sendJson(res, 400, {
+            error: "Đường dẫn tệp mẫu giáo án không an toàn hoặc nằm ngoài thư mục lưu trữ.",
+            code: "TEMPLATE_FILE_OUTSIDE_STORAGE"
+          });
+        }
         if (!fs.existsSync(tpl.docx_path)) {
           return sendJson(res, 404, { error: "Không tìm thấy tệp DOCX gốc trên máy chủ.", code: "FILE_NOT_FOUND" });
         }
@@ -895,7 +963,11 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           const updated = db.updateSubjectTemplate(id, { analyzed: analysis });
           return sendJson(res, 200, { success: true, template: updated, analysis });
         } catch (err) {
-          return sendJson(res, 400, { error: err.message, code: err.code || "MAPPING_UPDATE_FAILED" });
+          return sendJson(res, 400, {
+            error: err.message,
+            code: err.code || "INVALID_TEMPLATE_MAPPING",
+            validationErrors: err.validationErrors
+          });
         }
       }
 
@@ -904,6 +976,17 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           return sendJson(res, 200, { template: tpl });
         }
         if (req.method === "DELETE") {
+          if (tpl.docx_path) {
+            if (!checkTemplateContainment()) {
+              return sendJson(res, 400, {
+                error: "Đường dẫn tệp mẫu giáo án không an toàn hoặc nằm ngoài thư mục lưu trữ.",
+                code: "TEMPLATE_FILE_OUTSIDE_STORAGE"
+              });
+            }
+            if (fs.existsSync(tpl.docx_path)) {
+              try { fs.unlinkSync(tpl.docx_path); } catch (_) {}
+            }
+          }
           db.deleteSubjectTemplate(id);
           return sendJson(res, 200, { success: true });
         }

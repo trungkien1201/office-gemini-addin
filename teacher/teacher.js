@@ -618,8 +618,10 @@ async function loadSubjectTemplates() {
       let isAnalyzed = false;
       if (tpl.analyzed && tpl.analyzed.schemaVersion) {
         isAnalyzed = true;
-        if (tpl.analyzed.needsReview || (tpl.analyzed.warnings && tpl.analyzed.warnings.length > 0)) {
-          structText = '<span class="badge-status badge-warning" title="' + (tpl.analyzed.warnings || []).map(w => escapeAttribute(w.message)).join("; ") + '">⚠ Cần kiểm tra</span>';
+        if (tpl.analyzed.fatalErrors && tpl.analyzed.fatalErrors.length > 0) {
+          structText = '<span class="badge-status badge-danger" title="' + (tpl.analyzed.fatalErrors || []).map(function(e) { return escapeAttribute(e.message); }).join("; ") + '">❌ Phân tích lỗi</span>';
+        } else if (tpl.analyzed.needsReview || (tpl.analyzed.warnings && tpl.analyzed.warnings.length > 0)) {
+          structText = '<span class="badge-status badge-warning" title="' + (tpl.analyzed.warnings || []).map(function(w) { return escapeAttribute(w.message); }).join("; ") + '">⚠ Cần kiểm tra</span>';
         } else {
           structText = '<span class="badge-status badge-success">✅ Sẵn sàng</span>';
         }
@@ -680,28 +682,198 @@ async function analyzeSubjectTemplate(id) {
 
 async function viewSubjectTemplateMapping(id) {
   try {
+    showToast("info", "Đang tải thông tin ánh xạ...");
     const res = await apiCall("/api/teacher/subject-templates/" + id + "/analysis");
     const analysis = res.analysis;
     if (!analysis || !analysis.schemaVersion) {
       return alert("Mẫu này chưa được phân tích. Vui lòng bấm [🔍 Phân tích] trước.");
     }
-    const mappings = analysis.mappings || {};
-    const lines = [
-      `THÔNG TIN PHÂN TÍCH MẪU (${(analysis.template && analysis.template.filename) || "Word DOCX"}):`,
-      `- File Hash: ${((analysis.template && analysis.template.fileHash) || "").slice(0, 12)}...`,
-      `- Trạng thái: ${analysis.needsReview ? "⚠ Cần giáo viên kiểm tra" : "✅ Sẵn sàng"}`,
-      `- Tên bài: ${mappings.lessonTitle ? "✅ " + (mappings.lessonTitle.label || mappings.lessonTitle.tag || "Khớp") : "❌ Chưa tìm thấy"}`,
-      `- Môn học: ${mappings.subject ? "✅ Khớp" : "❌ Chưa tìm thấy"}`,
-      `- Yêu cầu cần đạt: ${mappings.requirementsSection ? "✅ Khớp mục I" : "❌ Chưa tìm thấy"}`,
-      `- Đồ dùng dạy học: ${mappings.materialsSection ? "✅ Khớp mục II" : "❌ Chưa tìm thấy"}`,
-      `- Bảng hoạt động: ${mappings.activityTable ? `✅ Bảng ${mappings.activityTable.tableIndex + 1} (Cột GV: ${mappings.activityTable.teacherColumn + 1}, Cột HS: ${mappings.activityTable.studentColumn + 1})` : "❌ Chưa tìm thấy"}`,
-      `- Điều chỉnh sau bài: ${mappings.adjustmentsSection ? "✅ Khớp mục IV" : "❌ Chưa tìm thấy"}`
-    ];
-    if (analysis.warnings && analysis.warnings.length > 0) {
-      lines.push("\nCẢNH BÁO:");
-      analysis.warnings.forEach(w => lines.push("• " + w.message));
+
+    TeacherState.currentMappingTemplateId = id;
+    TeacherState.currentMappingAnalysis = analysis;
+
+    const modalTitle = document.getElementById("modal-mapping-title");
+    if (modalTitle) {
+      const fileName = (analysis.template && analysis.template.filename) || "Word DOCX";
+      modalTitle.textContent = "📋 Cấu Hình Ánh Xạ Mẫu Word: " + fileName;
     }
-    alert(lines.join("\n"));
+
+    const summaryBanner = document.getElementById("mapping-summary-banner");
+    if (summaryBanner) {
+      const hashStr = (analysis.template && analysis.template.fileHash) ? analysis.template.fileHash.slice(0, 16) + "..." : "N/A";
+      let statusHtml = '<span class="badge-status badge-success">✅ Sẵn sàng</span>';
+      if (analysis.fatalErrors && analysis.fatalErrors.length > 0) {
+        statusHtml = '<span class="badge-status badge-danger">❌ Phân tích lỗi</span>';
+      } else if (analysis.needsReview || (analysis.warnings && analysis.warnings.length > 0)) {
+        statusHtml = '<span class="badge-status badge-warning">⚠ Cần kiểm tra</span>';
+      }
+      summaryBanner.innerHTML = `
+        <div style="display: flex; justify-content: space-between; align-items: center; font-size: 13px;">
+          <div><strong>File Hash:</strong> <code>${escapeHtml(hashStr)}</code></div>
+          <div><strong>Trạng thái:</strong> ${statusHtml}</div>
+        </div>
+      `;
+    }
+
+    const tableSelect = document.getElementById("select-mapping-table");
+    const tables = analysis.tables || [];
+    if (tableSelect) {
+      if (tables.length === 0) {
+        tableSelect.innerHTML = '<option value="">Không tìm thấy bảng nào trong mẫu Word</option>';
+      } else {
+        tableSelect.innerHTML = tables.map(function(t) {
+          const previewText = t.rows && t.rows.length > 0 && t.rows[0].cells
+            ? t.rows[0].cells.map(function(c) { return c.text; }).filter(Boolean).slice(0, 3).join(" | ")
+            : "";
+          const extraInfo = previewText ? ` - "${previewText.slice(0, 40)}..."` : "";
+          return `<option value="${t.tableIndex}">Bảng ${t.tableIndex + 1} (${t.rowCount} hàng, ${t.logicalColumnCount} cột)${escapeHtml(extraInfo)}</option>`;
+        }).join("");
+      }
+    }
+
+    function renderColumnOptions(tblIdx) {
+      const gvSelect = document.getElementById("select-mapping-gv-col");
+      const hsSelect = document.getElementById("select-mapping-hs-col");
+      const phaseSelect = document.getElementById("select-mapping-phase-col");
+      const prodSelect = document.getElementById("select-mapping-product-col");
+      const headerRowSelect = document.getElementById("select-mapping-header-row");
+      const protoRowSelect = document.getElementById("select-mapping-proto-row");
+
+      const tbl = tables.find(function(t) { return t.tableIndex === tblIdx; });
+      if (!tbl) return;
+
+      const colOptions = [];
+      const colCount = tbl.logicalColumnCount || 1;
+      for (let c = 0; c < colCount; c++) {
+        let colLabel = "Cột " + (c + 1);
+        if (tbl.rows && tbl.rows.length > 0) {
+          const headerRow = tbl.rows[0];
+          const matchedCell = headerRow.cells.find(function(cell) {
+            return cell.logicalStartColumn <= c && cell.logicalEndColumn >= c;
+          });
+          if (matchedCell && matchedCell.text) {
+            colLabel += " — " + matchedCell.text.slice(0, 30);
+          }
+        }
+        colOptions.push(`<option value="${c}">${escapeHtml(colLabel)}</option>`);
+      }
+
+      if (gvSelect) gvSelect.innerHTML = colOptions.join("");
+      if (hsSelect) hsSelect.innerHTML = colOptions.join("");
+      if (phaseSelect) phaseSelect.innerHTML = '<option value="">(Không dùng)</option>' + colOptions.join("");
+      if (prodSelect) prodSelect.innerHTML = '<option value="">(Không dùng)</option>' + colOptions.join("");
+
+      const rowOptions = [];
+      for (let r = 0; r < tbl.rowCount; r++) {
+        rowOptions.push(`<option value="${r}">Hàng ${r + 1}</option>`);
+      }
+      if (headerRowSelect) headerRowSelect.innerHTML = rowOptions.join("");
+      if (protoRowSelect) protoRowSelect.innerHTML = '<option value="">(Không có / Bảng chỉ có tiêu đề)</option>' + rowOptions.join("");
+
+      const curMap = (analysis.mappings && analysis.mappings.activityTable) || {};
+      if (gvSelect && curMap.teacherColumn !== null && curMap.teacherColumn !== undefined) {
+        gvSelect.value = String(curMap.teacherColumn);
+      }
+      if (hsSelect && curMap.studentColumn !== null && curMap.studentColumn !== undefined) {
+        hsSelect.value = String(curMap.studentColumn);
+      }
+      if (phaseSelect && curMap.phaseColumn !== null && curMap.phaseColumn !== undefined) {
+        phaseSelect.value = String(curMap.phaseColumn);
+      }
+      if (prodSelect && curMap.expectedProductColumn !== null && curMap.expectedProductColumn !== undefined) {
+        prodSelect.value = String(curMap.expectedProductColumn);
+      }
+      if (headerRowSelect && curMap.headerRowIndex !== null && curMap.headerRowIndex !== undefined) {
+        headerRowSelect.value = String(curMap.headerRowIndex);
+      }
+      if (protoRowSelect && curMap.prototypeRowIndex !== null && curMap.prototypeRowIndex !== undefined) {
+        protoRowSelect.value = String(curMap.prototypeRowIndex);
+      }
+    }
+
+    let initialTableIdx = 0;
+    if (analysis.mappings && analysis.mappings.activityTable && analysis.mappings.activityTable.tableIndex !== null && analysis.mappings.activityTable.tableIndex !== undefined) {
+      initialTableIdx = analysis.mappings.activityTable.tableIndex;
+    }
+    if (tableSelect) {
+      tableSelect.value = String(initialTableIdx);
+      tableSelect.onchange = function() {
+        renderColumnOptions(parseInt(tableSelect.value, 10));
+      };
+    }
+    renderColumnOptions(initialTableIdx);
+
+    const sectionsInfo = document.getElementById("mapping-sections-info");
+    if (sectionsInfo) {
+      const m = analysis.mappings || {};
+      sectionsInfo.innerHTML = `
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+          <div><strong>Tên bài:</strong> ${m.lessonTitle ? "✅ " + escapeHtml(m.lessonTitle.label || m.lessonTitle.tag || "Đã nhận diện") : '<span class="text-danger">❌ Chưa nhận diện</span>'}</div>
+          <div><strong>Môn học:</strong> ${m.subject ? "✅ " + escapeHtml(m.subject.label || m.subject.tag || "Đã nhận diện") : '<span class="text-danger">❌ Chưa nhận diện</span>'}</div>
+          <div><strong>Mục I (Yêu cầu cần đạt):</strong> ${m.requirementsSection ? "✅ " + escapeHtml(m.requirementsSection.headingText || "Đã nhận diện") : '<span class="text-danger">❌ Chưa nhận diện</span>'}</div>
+          <div><strong>Mục II (Đồ dùng dạy học):</strong> ${m.materialsSection ? "✅ " + escapeHtml(m.materialsSection.headingText || "Đã nhận diện") : '<span class="text-danger">❌ Chưa nhận diện</span>'}</div>
+          <div><strong>Mục IV (Điều chỉnh sau bài):</strong> ${m.adjustmentsSection ? "✅ " + escapeHtml(m.adjustmentsSection.headingText || "Đã nhận diện") : '<span class="text-muted">Không bắt buộc</span>'}</div>
+        </div>
+      `;
+    }
+
+    const saveBtn = document.getElementById("btn-save-template-mapping");
+    if (saveBtn) {
+      saveBtn.onclick = async function() {
+        const tVal = tableSelect ? parseInt(tableSelect.value, 10) : 0;
+        const gvSelect = document.getElementById("select-mapping-gv-col");
+        const hsSelect = document.getElementById("select-mapping-hs-col");
+        const phaseSelect = document.getElementById("select-mapping-phase-col");
+        const prodSelect = document.getElementById("select-mapping-product-col");
+        const headerRowSelect = document.getElementById("select-mapping-header-row");
+        const protoRowSelect = document.getElementById("select-mapping-proto-row");
+
+        const gvCol = gvSelect ? parseInt(gvSelect.value, 10) : null;
+        const hsCol = hsSelect ? parseInt(hsSelect.value, 10) : null;
+
+        if (gvCol === null || hsCol === null || isNaN(gvCol) || isNaN(hsCol)) {
+          return alert("Vui lòng chọn đầy đủ Cột Giáo viên và Cột Học sinh.");
+        }
+        if (gvCol === hsCol) {
+          return alert("Cột Giáo viên và Cột Học sinh không được trùng nhau.");
+        }
+
+        const phaseVal = phaseSelect && phaseSelect.value !== "" ? parseInt(phaseSelect.value, 10) : null;
+        const prodVal = prodSelect && prodSelect.value !== "" ? parseInt(prodSelect.value, 10) : null;
+        const hRow = headerRowSelect && headerRowSelect.value !== "" ? parseInt(headerRowSelect.value, 10) : 0;
+        const pRow = protoRowSelect && protoRowSelect.value !== "" ? parseInt(protoRowSelect.value, 10) : null;
+
+        const payload = {
+          activityTable: {
+            tableIndex: tVal,
+            headerRowIndex: hRow,
+            prototypeRowIndex: pRow,
+            teacherColumn: gvCol,
+            studentColumn: hsCol,
+            phaseColumn: phaseVal,
+            expectedProductColumn: prodVal
+          }
+        };
+
+        try {
+          saveBtn.disabled = true;
+          saveBtn.textContent = "Đang lưu...";
+          const updateRes = await apiCall("/api/teacher/subject-templates/" + id + "/mapping", "PATCH", payload);
+          if (updateRes.success) {
+            showToast("success", "Đã lưu cấu hình ánh xạ mẫu thành công!");
+            closeModal("modal-template-mapping");
+            await loadSubjectTemplates();
+          }
+        } catch (saveErr) {
+          showToast("error", "Lỗi lưu cấu hình mapping: " + saveErr.message);
+        } finally {
+          saveBtn.disabled = false;
+          saveBtn.textContent = "💾 Lưu mapping";
+        }
+      };
+    }
+
+    openModal("modal-template-mapping");
   } catch (err) {
     showToast("error", "Lỗi xem mapping: " + err.message);
   }

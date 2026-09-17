@@ -76,8 +76,12 @@ function matchKeywordList(text, keywords) {
   return null;
 }
 
+const MAX_ACTIVITY_HEADER_SCAN_ROWS = 8;
+
 /**
  * Evaluates each table in structure and scores candidate activity tables.
+ * Header evidence dominates: signature rows appended inside large activity tables
+ * do not disqualify the table if strong GV/HS headers exist.
  */
 function scoreTables(tables) {
   const scored = [];
@@ -92,29 +96,8 @@ function scoreTables(tables) {
     let phaseCol = -1;
     let productCol = -1;
 
-    // Scan all table text for signature or school info markers
-    const fullTableText = normalizeText(
-      table.rows.map(r => r.cells.map(c => c.text).join(" ")).join(" ")
-    );
-
-    for (const sigKw of SIGNATURE_KEYWORDS) {
-      if (fullTableText.includes(sigKw)) {
-        isSignature = true;
-        score -= 100;
-        break;
-      }
-    }
-
-    for (const metaKw of SCHOOL_INFO_KEYWORDS) {
-      if (fullTableText.includes(metaKw)) {
-        isMetadata = true;
-        score -= 60;
-        break;
-      }
-    }
-
-    // Scan rows for activity header
-    for (let rIdx = 0; rIdx < Math.min(table.rows.length, 3); rIdx++) {
+    // Scan up to MAX_ACTIVITY_HEADER_SCAN_ROWS rows for activity header
+    for (let rIdx = 0; rIdx < Math.min(table.rows.length, MAX_ACTIVITY_HEADER_SCAN_ROWS); rIdx++) {
       const row = table.rows[rIdx];
       let rowGv = -1;
       let rowHs = -1;
@@ -122,20 +105,24 @@ function scoreTables(tables) {
       let rowProduct = -1;
 
       for (let cIdx = 0; cIdx < row.cells.length; cIdx++) {
-        const cellText = row.cells[cIdx].text;
+        const cell = row.cells[cIdx];
+        const cellText = cell.text;
         if (!cellText) continue;
 
+        // Use logical column coordinates so gridSpan is accurately respected
+        const colLogical = cell.logicalStartColumn !== undefined ? cell.logicalStartColumn : cIdx;
+
         if (rowGv === -1 && matchKeywordList(cellText, TEACHER_KEYWORDS)) {
-          rowGv = cIdx;
+          rowGv = colLogical;
         }
         if (rowHs === -1 && matchKeywordList(cellText, STUDENT_KEYWORDS)) {
-          rowHs = cIdx;
+          rowHs = colLogical;
         }
         if (rowPhase === -1 && matchKeywordList(cellText, PHASE_KEYWORDS)) {
-          rowPhase = cIdx;
+          rowPhase = colLogical;
         }
         if (rowProduct === -1 && matchKeywordList(cellText, PRODUCT_KEYWORDS)) {
-          rowProduct = cIdx;
+          rowProduct = colLogical;
         }
       }
 
@@ -154,6 +141,35 @@ function scoreTables(tables) {
           hsCol = rowHs;
           score += 40;
         }
+      }
+    }
+
+    // Scan all table text for signature or school info markers
+    const fullTableText = normalizeText(
+      table.rows.map(r => r.cells.map(c => c.text).join(" ")).join(" ")
+    );
+
+    // Requirement 24: Header evidence dominates. If table has strong GV+HS header,
+    // do not penalize it or mark isSignature just because later rows have "Tổ trưởng", etc.
+    const hasStrongActivityHeader = (gvCol !== -1 && hsCol !== -1);
+
+    for (const sigKw of SIGNATURE_KEYWORDS) {
+      if (fullTableText.includes(sigKw)) {
+        if (!hasStrongActivityHeader) {
+          isSignature = true;
+          score -= 100;
+        }
+        break;
+      }
+    }
+
+    for (const metaKw of SCHOOL_INFO_KEYWORDS) {
+      if (fullTableText.includes(metaKw)) {
+        if (!hasStrongActivityHeader) {
+          isMetadata = true;
+          score -= 60;
+        }
+        break;
       }
     }
 
@@ -180,6 +196,151 @@ function scoreTables(tables) {
   }
 
   return scored.sort((a, b) => b.score - a.score);
+}
+
+/**
+ * Validates manual mapping overrides against the actual document structure.
+ */
+function validateManualOverrides(structure, manualOverrides) {
+  const errors = [];
+  if (!manualOverrides || typeof manualOverrides !== "object") {
+    return { isValid: true, errors: [] };
+  }
+
+  const tables = structure.tables || [];
+  const paragraphs = structure.paragraphs || [];
+
+  if (manualOverrides.activityTable) {
+    const mo = manualOverrides.activityTable;
+    const tIdx = Number(mo.tableIndex);
+    if (!Number.isInteger(tIdx) || tIdx < 0 || tIdx >= tables.length) {
+      errors.push({
+        code: "MAPPING_TABLE_OUT_OF_RANGE",
+        message: `tableIndex (${mo.tableIndex}) không hợp lệ hoặc nằm ngoài số lượng bảng (${tables.length}).`
+      });
+    } else {
+      const targetTable = tables[tIdx];
+      const maxCol = targetTable.logicalColumnCount || 1;
+      const maxRow = targetTable.rowCount || 0;
+
+      if (mo.headerRowIndex !== undefined && mo.headerRowIndex !== null) {
+        const hRow = Number(mo.headerRowIndex);
+        if (!Number.isInteger(hRow) || hRow < 0 || hRow >= maxRow) {
+          errors.push({
+            code: "MAPPING_ROW_OUT_OF_RANGE",
+            message: `headerRowIndex (${mo.headerRowIndex}) nằm ngoài phạm vi hàng của bảng (0..${maxRow - 1}).`
+          });
+        }
+      }
+
+      if (mo.prototypeRowIndex !== undefined && mo.prototypeRowIndex !== null) {
+        const pRow = Number(mo.prototypeRowIndex);
+        if (!Number.isInteger(pRow) || pRow < 0 || pRow >= maxRow) {
+          errors.push({
+            code: "MAPPING_ROW_OUT_OF_RANGE",
+            message: `prototypeRowIndex (${mo.prototypeRowIndex}) nằm ngoài phạm vi hàng của bảng (0..${maxRow - 1}).`
+          });
+        }
+      }
+
+      if (mo.teacherColumn !== undefined && mo.teacherColumn !== null) {
+        const gvCol = Number(mo.teacherColumn);
+        if (!Number.isInteger(gvCol) || gvCol < 0 || gvCol >= maxCol) {
+          errors.push({
+            code: "MAPPING_COLUMN_OUT_OF_RANGE",
+            message: `teacherColumn (${mo.teacherColumn}) nằm ngoài phạm vi cột logic của bảng (0..${maxCol - 1}).`
+          });
+        }
+      }
+
+      if (mo.studentColumn !== undefined && mo.studentColumn !== null) {
+        const hsCol = Number(mo.studentColumn);
+        if (!Number.isInteger(hsCol) || hsCol < 0 || hsCol >= maxCol) {
+          errors.push({
+            code: "MAPPING_COLUMN_OUT_OF_RANGE",
+            message: `studentColumn (${mo.studentColumn}) nằm ngoài phạm vi cột logic của bảng (0..${maxCol - 1}).`
+          });
+        }
+      }
+
+      if (mo.teacherColumn !== undefined && mo.studentColumn !== undefined && Number(mo.teacherColumn) === Number(mo.studentColumn)) {
+        errors.push({
+          code: "INVALID_TEMPLATE_MAPPING",
+          message: "Cột Giáo viên và cột Học sinh không được trùng nhau."
+        });
+      }
+
+      if (mo.phaseColumn !== undefined && mo.phaseColumn !== null) {
+        const phCol = Number(mo.phaseColumn);
+        if (!Number.isInteger(phCol) || phCol < 0 || phCol >= maxCol) {
+          errors.push({
+            code: "MAPPING_COLUMN_OUT_OF_RANGE",
+            message: `phaseColumn (${mo.phaseColumn}) nằm ngoài phạm vi cột logic của bảng (0..${maxCol - 1}).`
+          });
+        }
+      }
+
+      if (mo.expectedProductColumn !== undefined && mo.expectedProductColumn !== null) {
+        const prodCol = Number(mo.expectedProductColumn);
+        if (!Number.isInteger(prodCol) || prodCol < 0 || prodCol >= maxCol) {
+          errors.push({
+            code: "MAPPING_COLUMN_OUT_OF_RANGE",
+            message: `expectedProductColumn (${mo.expectedProductColumn}) nằm ngoài phạm vi cột logic của bảng (0..${maxCol - 1}).`
+          });
+        }
+      }
+    }
+  }
+
+  // Section overrides validation
+  for (const key of ["lessonTitle", "subject", "grade", "duration"]) {
+    if (manualOverrides[key] && manualOverrides[key].paragraphIndex !== undefined && manualOverrides[key].paragraphIndex !== null) {
+      const pIdx = Number(manualOverrides[key].paragraphIndex);
+      if (!Number.isInteger(pIdx) || pIdx < 0 || pIdx >= paragraphs.length) {
+        errors.push({
+          code: "MAPPING_PARAGRAPH_OUT_OF_RANGE",
+          message: `paragraphIndex (${manualOverrides[key].paragraphIndex}) của ${key} nằm ngoài phạm vi đoạn văn (0..${paragraphs.length - 1}).`
+        });
+      }
+    }
+  }
+
+  for (const key of ["requirementsSection", "materialsSection", "adjustmentsSection"]) {
+    if (manualOverrides[key]) {
+      const s = manualOverrides[key];
+      if (s.startParagraphIndex !== undefined && s.startParagraphIndex !== null) {
+        const start = Number(s.startParagraphIndex);
+        if (!Number.isInteger(start) || start < 0 || start >= paragraphs.length) {
+          errors.push({
+            code: "MAPPING_PARAGRAPH_OUT_OF_RANGE",
+            message: `startParagraphIndex (${s.startParagraphIndex}) của ${key} nằm ngoài phạm vi đoạn văn.`
+          });
+        }
+      }
+      if (s.endParagraphIndex !== undefined && s.endParagraphIndex !== null) {
+        const end = Number(s.endParagraphIndex);
+        if (!Number.isInteger(end) || end < 0 || end >= paragraphs.length) {
+          errors.push({
+            code: "MAPPING_PARAGRAPH_OUT_OF_RANGE",
+            message: `endParagraphIndex (${s.endParagraphIndex}) của ${key} nằm ngoài phạm vi đoạn văn.`
+          });
+        }
+      }
+      if (s.startParagraphIndex !== undefined && s.endParagraphIndex !== undefined) {
+        if (Number(s.startParagraphIndex) > Number(s.endParagraphIndex)) {
+          errors.push({
+            code: "INVALID_TEMPLATE_MAPPING",
+            message: `startParagraphIndex không được lớn hơn endParagraphIndex trong ${key}.`
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    isValid: errors.length === 0,
+    errors
+  };
 }
 
 /**
@@ -355,16 +516,20 @@ function mapTemplateComponents(structure, manualOverrides = {}) {
   if (bestTable && bestTable.teacherColumn !== null && bestTable.studentColumn !== null) {
     const tableObj = tables.find(t => t.tableIndex === bestTable.tableIndex);
     const headerRowIdx = bestTable.headerRowIndex >= 0 ? bestTable.headerRowIndex : 0;
-    const protoRowIdx = (tableObj && tableObj.rowCount > headerRowIdx + 1) ? headerRowIdx + 1 : headerRowIdx;
+    const hasBodyRow = tableObj && tableObj.rowCount > headerRowIdx + 1;
+    const protoRowIdx = hasBodyRow ? headerRowIdx + 1 : null;
 
     let prototypeRow = null;
-    if (tableObj && tableObj.rows[protoRowIdx]) {
+    if (protoRowIdx !== null && tableObj && tableObj.rows[protoRowIdx]) {
       const row = tableObj.rows[protoRowIdx];
       prototypeRow = {
         rowIndex: protoRowIdx,
         isHeader: row.isHeader,
+        cantSplit: row.cantSplit,
         cells: row.cells.map(c => ({
           cellIndex: c.cellIndex,
+          logicalStartColumn: c.logicalStartColumn,
+          logicalEndColumn: c.logicalEndColumn,
           gridSpan: c.gridSpan,
           vMerge: c.vMerge,
           widthTwips: c.widthTwips,
@@ -378,8 +543,8 @@ function mapTemplateComponents(structure, manualOverrides = {}) {
       tableIndex: bestTable.tableIndex,
       headerRowIndex: headerRowIdx,
       prototypeRowIndex: protoRowIdx,
-      activityStartRow: headerRowIdx + 1,
-      activityEndRow: tableObj ? tableObj.rowCount - 1 : headerRowIdx + 1,
+      activityStartRow: protoRowIdx !== null ? protoRowIdx : null,
+      activityEndRow: tableObj && protoRowIdx !== null ? tableObj.rowCount - 1 : null,
       teacherColumn: bestTable.teacherColumn,
       studentColumn: bestTable.studentColumn,
       phaseColumn: bestTable.phaseColumn,
@@ -392,28 +557,65 @@ function mapTemplateComponents(structure, manualOverrides = {}) {
     mappings.activityTable = {
       tableIndex: bestTable.tableIndex,
       headerRowIndex: bestTable.headerRowIndex >= 0 ? bestTable.headerRowIndex : 0,
-      prototypeRowIndex: 1,
+      prototypeRowIndex: null,
+      activityStartRow: null,
+      activityEndRow: null,
       teacherColumn: bestTable.teacherColumn,
       studentColumn: bestTable.studentColumn,
       phaseColumn: bestTable.phaseColumn,
       expectedProductColumn: bestTable.expectedProductColumn,
+      prototypeRow: null,
       confidence: 0.60
     };
     confidence.activityTable = 0.60;
   }
 
-  // 5. Apply Manual Overrides if provided
-  if (manualOverrides && typeof manualOverrides === "object") {
+  // 5. Apply Manual Overrides if provided (structurally validated)
+  if (manualOverrides && typeof manualOverrides === "object" && Object.keys(manualOverrides).length > 0) {
+    const validation = validateManualOverrides(structure, manualOverrides);
+    if (!validation.isValid) {
+      const firstErr = validation.errors[0];
+      const err = new Error(firstErr.message);
+      err.code = firstErr.code || "INVALID_TEMPLATE_MAPPING";
+      err.validationErrors = validation.errors;
+      throw err;
+    }
+
     if (manualOverrides.activityTable) {
       const mo = manualOverrides.activityTable;
+      const targetTableIndex = mo.tableIndex !== undefined ? Number(mo.tableIndex) : (mappings.activityTable ? mappings.activityTable.tableIndex : 0);
+      const targetTable = tables.find(t => t.tableIndex === targetTableIndex);
+
+      let customProtoRow = null;
+      const pIdx = mo.prototypeRowIndex !== undefined ? mo.prototypeRowIndex : (mappings.activityTable ? mappings.activityTable.prototypeRowIndex : null);
+      if (pIdx !== null && pIdx !== undefined && targetTable && targetTable.rows[pIdx]) {
+        const row = targetTable.rows[pIdx];
+        customProtoRow = {
+          rowIndex: pIdx,
+          isHeader: row.isHeader,
+          cantSplit: row.cantSplit,
+          cells: row.cells.map(c => ({
+            cellIndex: c.cellIndex,
+            logicalStartColumn: c.logicalStartColumn,
+            logicalEndColumn: c.logicalEndColumn,
+            gridSpan: c.gridSpan,
+            vMerge: c.vMerge,
+            widthTwips: c.widthTwips,
+            shading: c.shading
+          }))
+        };
+      }
+
       mappings.activityTable = {
         ...(mappings.activityTable || {}),
         ...mo,
+        prototypeRow: customProtoRow || (mappings.activityTable ? mappings.activityTable.prototypeRow : null),
         isManualOverride: true,
         confidence: 1.0
       };
       confidence.activityTable = 1.0;
     }
+
     for (const key of ["lessonTitle", "subject", "grade", "duration", "requirementsSection", "materialsSection", "adjustmentsSection"]) {
       if (manualOverrides[key]) {
         mappings[key] = {
@@ -435,11 +637,13 @@ function mapTemplateComponents(structure, manualOverrides = {}) {
 }
 
 module.exports = {
+  MAX_ACTIVITY_HEADER_SCAN_ROWS,
   TEACHER_KEYWORDS,
   STUDENT_KEYWORDS,
   PHASE_KEYWORDS,
   PRODUCT_KEYWORDS,
   SIGNATURE_KEYWORDS,
   scoreTables,
+  validateManualOverrides,
   mapTemplateComponents
 };

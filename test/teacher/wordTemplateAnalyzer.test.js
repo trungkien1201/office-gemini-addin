@@ -11,7 +11,13 @@ const {
   computeBufferHash,
   analyzeWordTemplate,
   isTemplateAnalysisStale,
-  WORD_TEMPLATE_ANALYZER_VERSION
+  WORD_TEMPLATE_ANALYZER_VERSION,
+  MAX_XML_PART_SIZE,
+  MAX_TOTAL_XML_UNCOMPRESSED_BYTES,
+  MAX_DOCX_BUFFER_SIZE,
+  MAX_ACTIVITY_HEADER_SCAN_ROWS,
+  validateManualOverrides,
+  scoreTables
 } = require("../../src/teacher/word-template");
 
 const {
@@ -704,4 +710,660 @@ test("Phase 7 - Scenario 26: API PATCH /api/teacher/subject-templates/:id/mappin
   assert.strictEqual(resData.body.analysis.mappings.activityTable.studentColumn, 0);
   assert.strictEqual(resData.body.analysis.mappings.activityTable.isManualOverride, true);
 });
+
+// ============================================================
+// PHASE 7.1 — HARDENING SCENARIOS (1 - 30)
+// ============================================================
+
+// 1. public docxPath rejected
+test("Phase 7.1 - Scenario 1: public docxPath rejected", async () => {
+  const db = createTestDb();
+  const req = {
+    method: "POST",
+    body: {
+      docxPath: "/tmp/arbitrary/path.docx",
+      filename: "test.docx",
+      subject: "Toán"
+    }
+  };
+  const resData = await new Promise((resolve) => {
+    handleTeacherApi(req, createMockRes(resolve), "/api/teacher/subject-templates", {}, { db });
+  });
+  assert.strictEqual(resData.status, 400);
+  assert.strictEqual(resData.body.code, "INVALID_UPLOAD_PAYLOAD");
+});
+
+// 2. outside-root template record rejected
+test("Phase 7.1 - Scenario 2: outside-root template record rejected", async () => {
+  const db = createTestDb();
+  const evilDir = fs.mkdtempSync(path.join(os.tmpdir(), "outside-root-"));
+  const evilFile = path.join(evilDir, "evil.docx");
+  fs.writeFileSync(evilFile, Buffer.from("dummy"));
+
+  const tpl = db.saveSubjectTemplate({
+    id: "tpl-outside-root",
+    name: "Mẫu ngoài root",
+    subject: "Toán",
+    docx_path: evilFile
+  });
+
+  const req = { method: "GET" };
+  const resData = await new Promise((resolve) => {
+    handleTeacherApi(req, createMockRes(resolve), `/api/teacher/subject-templates/${tpl.id}/analysis`, {}, { db });
+  });
+  assert.strictEqual(resData.status, 400);
+  assert.strictEqual(resData.body.code, "TEMPLATE_FILE_OUTSIDE_STORAGE");
+});
+
+// 3. prefix containment attack rejected
+test("Phase 7.1 - Scenario 3: prefix containment attack rejected", async () => {
+  const db = createTestDb();
+  const attackPath = db.storage.paths.templates + "-evil/file.docx";
+  const tpl = db.saveSubjectTemplate({
+    id: "tpl-prefix-attack",
+    name: "Mẫu prefix attack",
+    subject: "Toán",
+    docx_path: attackPath
+  });
+
+  const req = { method: "POST", body: {} };
+  const resData = await new Promise((resolve) => {
+    handleTeacherApi(req, createMockRes(resolve), `/api/teacher/subject-templates/${tpl.id}/analyze`, {}, { db });
+  });
+  assert.strictEqual(resData.status, 400);
+  assert.strictEqual(resData.body.code, "TEMPLATE_FILE_OUTSIDE_STORAGE");
+});
+
+// 4. oversized upload rejected before physical save
+test("Phase 7.1 - Scenario 4: oversized upload rejected before physical save", async () => {
+  const db = createTestDb();
+  const hugeBuf = Buffer.alloc(MAX_DOCX_BUFFER_SIZE + 1024);
+  const req = {
+    method: "POST",
+    body: {
+      filename: "huge.docx",
+      base64: hugeBuf.toString("base64"),
+      subject: "Toán"
+    }
+  };
+  const resData = await new Promise((resolve) => {
+    handleTeacherApi(req, createMockRes(resolve), "/api/teacher/subject-templates", {}, { db });
+  });
+  assert.strictEqual(resData.status, 400);
+  assert.strictEqual(resData.body.code, "INVALID_DOCX");
+  const files = fs.readdirSync(db.storage.paths.templates);
+  assert.strictEqual(files.length, 0);
+});
+
+// 5. package failure leaves no orphan file
+test("Phase 7.1 - Scenario 5: package failure leaves no orphan file", async () => {
+  const db = createTestDb();
+  const corruptBuf = Buffer.from("this is corrupted not a zip file");
+  const req = {
+    method: "POST",
+    body: {
+      filename: "corrupt.docx",
+      base64: corruptBuf.toString("base64"),
+      subject: "Toán"
+    }
+  };
+  const resData = await new Promise((resolve) => {
+    handleTeacherApi(req, createMockRes(resolve), "/api/teacher/subject-templates", {}, { db });
+  });
+  assert.strictEqual(resData.status, 400);
+  assert.strictEqual(resData.body.code, "INVALID_FILE_SIGNATURE");
+  const files = fs.readdirSync(db.storage.paths.templates);
+  assert.strictEqual(files.length, 0);
+});
+
+// 6. oversized styles.xml rejected
+test("Phase 7.1 - Scenario 6: oversized styles.xml rejected", async () => {
+  const zip = new JSZip();
+  zip.file("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`);
+  zip.file("_rels/.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
+  zip.file("word/_rels/document.xml.rels", `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>`);
+  zip.file("word/document.xml", `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>`);
+  const bigXml = "<w:styles>" + " ".repeat(MAX_XML_PART_SIZE + 1024) + "</w:styles>";
+  zip.file("word/styles.xml", bigXml);
+  const buf = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+
+  await assert.rejects(async () => {
+    await readDocxPackage(buf);
+  }, (err) => {
+    return err.code === "INVALID_DOCX" && (err.message && err.message.includes("vượt quá giới hạn"));
+  });
+});
+
+// 7. oversized header.xml rejected
+test("Phase 7.1 - Scenario 7: oversized header.xml rejected", async () => {
+  const zip = new JSZip();
+  zip.file("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`);
+  zip.file("_rels/.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
+  zip.file("word/_rels/document.xml.rels", `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>`);
+  zip.file("word/document.xml", `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>`);
+  const bigHdr = "<w:hdr>" + " ".repeat(MAX_XML_PART_SIZE + 1024) + "</w:hdr>";
+  zip.file("word/header1.xml", bigHdr);
+  const buf = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+
+  await assert.rejects(async () => {
+    await readDocxPackage(buf);
+  }, (err) => {
+    return err.code === "INVALID_DOCX" && (err.message && err.message.includes("vượt quá giới hạn"));
+  });
+});
+
+// 8. inventory uses same safety limits
+test("Phase 7.1 - Scenario 8: inventory uses same safety limits", async () => {
+  const zip = new JSZip();
+  zip.file("test.xml", "normal content");
+  zip.file("../outside.txt", "slip");
+  const buf = await zip.generateAsync({ type: "nodebuffer" });
+
+  await assert.rejects(async () => {
+    await inventoryDocxPackage(buf);
+  }, (err) => {
+    return err.code === "INVALID_DOCX" && (err.message && err.message.includes("Zip Slip"));
+  });
+});
+
+// 9. cantSplit != header
+test("Phase 7.1 - Scenario 9: cantSplit != header", async () => {
+  const bodyXml = `
+    <w:tbl>
+      <w:tr>
+        <w:trPr><w:cantSplit/></w:trPr>
+        <w:tc><w:p><w:r><w:t>Hoạt động của giáo viên</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Hoạt động của học sinh</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:trPr><w:cantSplit/></w:trPr>
+        <w:tc><w:p><w:r><w:t>Dữ liệu GV</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Dữ liệu HS</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  `;
+  const buf = await createSyntheticDocx({ bodyXml });
+  const analysis = await analyzeWordTemplate(buf);
+  const table = analysis.tables[0];
+  assert.ok(table);
+  assert.strictEqual(table.rows[0].isHeader, false);
+  assert.strictEqual(table.rows[0].cantSplit, true);
+  assert.strictEqual(table.rows[1].isHeader, false);
+  assert.strictEqual(table.rows[1].cantSplit, true);
+});
+
+// 10. header-only activity table has no prototype
+test("Phase 7.1 - Scenario 10: header-only activity table has no prototype", async () => {
+  const bodyXml = `
+    <w:tbl>
+      <w:tr>
+        <w:trPr><w:tblHeader/></w:trPr>
+        <w:tc><w:p><w:r><w:t>Hoạt động của giáo viên</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Hoạt động của học sinh</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  `;
+  const buf = await createSyntheticDocx({ bodyXml });
+  const analysis = await analyzeWordTemplate(buf);
+  assert.strictEqual(analysis.mappings.activityTable.prototypeRowIndex, null);
+  assert.ok(analysis.warnings.some((w) => w.code === "ACTIVITY_PROTOTYPE_ROW_NOT_FOUND"));
+  assert.strictEqual(analysis.needsReview, true);
+});
+
+// 11. invalid manual table index rejected
+test("Phase 7.1 - Scenario 11: invalid manual table index rejected", async () => {
+  const buf = await createSyntheticDocx();
+  const analysis = await analyzeWordTemplate(buf);
+  const validation = validateManualOverrides(analysis, {
+    activityTable: { tableIndex: 99, teacherColumn: 0, studentColumn: 1 }
+  });
+  assert.strictEqual(validation.isValid, false);
+  assert.ok(validation.errors.some((e) => e.code === "MAPPING_TABLE_OUT_OF_RANGE"));
+});
+
+// 12. invalid manual GV/HS columns rejected
+test("Phase 7.1 - Scenario 12: invalid manual GV/HS columns rejected", async () => {
+  const buf = await createSyntheticDocx();
+  const analysis = await analyzeWordTemplate(buf);
+  const validation = validateManualOverrides(analysis, {
+    activityTable: { tableIndex: 0, teacherColumn: -1, studentColumn: 999 }
+  });
+  assert.strictEqual(validation.isValid, false);
+  assert.ok(validation.errors.some((e) => e.code === "MAPPING_COLUMN_OUT_OF_RANGE"));
+});
+
+// 13. same GV and HS column rejected
+test("Phase 7.1 - Scenario 13: same GV and HS column rejected", async () => {
+  const buf = await createSyntheticDocx();
+  const analysis = await analyzeWordTemplate(buf);
+  const validation = validateManualOverrides(analysis, {
+    activityTable: { tableIndex: 0, teacherColumn: 1, studentColumn: 1 }
+  });
+  assert.strictEqual(validation.isValid, false);
+  assert.ok(validation.errors.some((e) => e.code === "INVALID_TEMPLATE_MAPPING"));
+});
+
+// 14. invalid paragraph mapping rejected
+test("Phase 7.1 - Scenario 14: invalid paragraph mapping rejected", async () => {
+  const buf = await createSyntheticDocx();
+  const analysis = await analyzeWordTemplate(buf);
+  const validation = validateManualOverrides(analysis, {
+    requirementsSection: { startParagraphIndex: 10, endParagraphIndex: 5 }
+  });
+  assert.strictEqual(validation.isValid, false);
+  assert.ok(validation.errors.some((e) => e.code === "INVALID_TEMPLATE_MAPPING"));
+});
+
+// 15. real PATCH mapping persists valid override
+test("Phase 7.1 - Scenario 15: real PATCH mapping persists valid override", async () => {
+  const db = createTestDb();
+  const buf = await createSyntheticDocx();
+  const tmpFile = path.join(db.storage.paths.templates, "tpl_patch_test.docx");
+  fs.writeFileSync(tmpFile, buf);
+
+  const tpl = db.saveSubjectTemplate({
+    id: "tpl-patch-valid",
+    name: "Mẫu Valid Patch",
+    subject: "Toán",
+    docx_path: tmpFile
+  });
+
+  const req = {
+    method: "PATCH",
+    body: {
+      activityTable: {
+        tableIndex: 0,
+        teacherColumn: 1,
+        studentColumn: 0
+      }
+    }
+  };
+  const resData = await new Promise((resolve) => {
+    handleTeacherApi(req, createMockRes(resolve), `/api/teacher/subject-templates/${tpl.id}/mapping`, {}, { db });
+  });
+
+  assert.strictEqual(resData.status, 200);
+  assert.strictEqual(resData.body.analysis.mappings.activityTable.teacherColumn, 1);
+  assert.strictEqual(resData.body.analysis.mappings.activityTable.studentColumn, 0);
+  assert.strictEqual(resData.body.analysis.mappings.activityTable.confidence, 1.0);
+  assert.strictEqual(resData.body.analysis.mappings.activityTable.isManualOverride, true);
+});
+
+// 16. fatal analysis shows error status contract
+test("Phase 7.1 - Scenario 16: fatal analysis shows error status contract", async () => {
+  const emptyDocx = await createSyntheticDocx({ bodyXml: " " });
+  const analysis = await analyzeWordTemplate(emptyDocx);
+  assert.ok(analysis.fatalErrors.length > 0);
+  assert.strictEqual(analysis.fatalErrors[0].code, "NO_USABLE_STRUCTURE");
+  assert.strictEqual(analysis.needsReview, true);
+});
+
+// 17. two independent sections parsed
+test("Phase 7.1 - Scenario 17: two independent sections parsed", async () => {
+  const bodyXml = `
+    <w:p>
+      <w:pPr>
+        <w:sectPr>
+          <w:pgSz w:w="11906" w:h="16838" w:orient="portrait"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:pPr>
+      <w:r><w:t>Phần 1</w:t></w:r>
+    </w:p>
+    <w:p><w:r><w:t>Phần 2</w:t></w:r></w:p>
+  `;
+  const sectPrXml = `
+    <w:sectPr>
+      <w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>
+      <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+    </w:sectPr>
+  `;
+  const buf = await createSyntheticDocx({ bodyXml, sectPrXml });
+  const analysis = await analyzeWordTemplate(buf);
+
+  assert.strictEqual(analysis.document.sections.length, 2);
+  assert.strictEqual(analysis.document.sections[0].orientation, "portrait");
+  assert.strictEqual(analysis.document.sections[1].orientation, "landscape");
+});
+
+// 18. header relationship resolved per section
+test("Phase 7.1 - Scenario 18: header relationship resolved per section", async () => {
+  const zip = new JSZip();
+  zip.file("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/><Override PartName="/word/header2.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>`);
+  zip.file("_rels/.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
+  zip.file("word/_rels/document.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rIdH2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/></Relationships>`);
+  zip.file("word/header1.xml", `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Header Sec 1</w:t></w:r></w:p></w:hdr>`);
+  zip.file("word/header2.xml", `<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Header Sec 2</w:t></w:r></w:p></w:hdr>`);
+  zip.file("word/document.xml", `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
+    <w:p>
+      <w:pPr><w:sectPr><w:headerReference r:id="rIdH1" w:type="default"/></w:sectPr></w:pPr>
+      <w:r><w:t>Section 1 Body</w:t></w:r>
+    </w:p>
+    <w:p><w:r><w:t>Section 2 Body</w:t></w:r></w:p>
+    <w:sectPr><w:headerReference r:id="rIdH2" w:type="default"/></w:sectPr>
+  </w:body></w:document>`);
+
+  const buf = await zip.generateAsync({ type: "nodebuffer" });
+  const analysis = await analyzeWordTemplate(buf);
+
+  assert.strictEqual(analysis.document.sections.length, 2);
+  assert.strictEqual(analysis.document.sections[0].headerReferences[0].target, "word/header1.xml");
+  assert.strictEqual(analysis.document.sections[1].headerReferences[0].target, "word/header2.xml");
+});
+
+// 19. footer relationship resolved per section
+test("Phase 7.1 - Scenario 19: footer relationship resolved per section", async () => {
+  const zip = new JSZip();
+  zip.file("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/><Override PartName="/word/footer2.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>`);
+  zip.file("_rels/.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
+  zip.file("word/_rels/document.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdF1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/><Relationship Id="rIdF2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer2.xml"/></Relationships>`);
+  zip.file("word/footer1.xml", `<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Footer Sec 1</w:t></w:r></w:p></w:ftr>`);
+  zip.file("word/footer2.xml", `<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Footer Sec 2</w:t></w:r></w:p></w:ftr>`);
+  zip.file("word/document.xml", `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
+    <w:p>
+      <w:pPr><w:sectPr><w:footerReference r:id="rIdF1" w:type="default"/></w:sectPr></w:pPr>
+      <w:r><w:t>Section 1 Body</w:t></w:r>
+    </w:p>
+    <w:p><w:r><w:t>Section 2 Body</w:t></w:r></w:p>
+    <w:sectPr><w:footerReference r:id="rIdF2" w:type="default"/></w:sectPr>
+  </w:body></w:document>`);
+
+  const buf = await zip.generateAsync({ type: "nodebuffer" });
+  const analysis = await analyzeWordTemplate(buf);
+
+  assert.strictEqual(analysis.document.sections.length, 2);
+  assert.strictEqual(analysis.document.sections[0].footerReferences[0].target, "word/footer1.xml");
+  assert.strictEqual(analysis.document.sections[1].footerReferences[0].target, "word/footer2.xml");
+});
+
+// 20. section-specific margins/orientation
+test("Phase 7.1 - Scenario 20: section-specific margins/orientation", async () => {
+  const bodyXml = `
+    <w:p>
+      <w:pPr>
+        <w:sectPr>
+          <w:pgSz w:w="11906" w:h="16838" w:orient="portrait"/>
+          <w:pgMar w:top="1000" w:right="1100" w:bottom="1200" w:left="1300"/>
+        </w:sectPr>
+      </w:pPr>
+      <w:r><w:t>Sec 1</w:t></w:r>
+    </w:p>
+    <w:p><w:r><w:t>Sec 2</w:t></w:r></w:p>
+  `;
+  const sectPrXml = `
+    <w:sectPr>
+      <w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>
+      <w:pgMar w:top="500" w:right="600" w:bottom="700" w:left="800"/>
+    </w:sectPr>
+  `;
+  const buf = await createSyntheticDocx({ bodyXml, sectPrXml });
+  const analysis = await analyzeWordTemplate(buf);
+
+  assert.strictEqual(analysis.document.sections[0].margins.topTwips, 1000);
+  assert.strictEqual(analysis.document.sections[0].margins.rightTwips, 1100);
+  assert.strictEqual(analysis.document.sections[0].orientation, "portrait");
+
+  assert.strictEqual(analysis.document.sections[1].margins.topTwips, 500);
+  assert.strictEqual(analysis.document.sections[1].margins.rightTwips, 600);
+  assert.strictEqual(analysis.document.sections[1].orientation, "landscape");
+});
+
+// 21. paragraph spacing extracted
+test("Phase 7.1 - Scenario 21: paragraph spacing extracted", async () => {
+  const bodyXml = `
+    <w:p>
+      <w:pPr>
+        <w:spacing w:before="120" w:after="240" w:line="360" w:lineRule="auto"/>
+        <w:jc w:val="center"/>
+        <w:keepNext/>
+        <w:keepLines/>
+      </w:pPr>
+      <w:r><w:t>Đoạn văn định dạng</w:t></w:r>
+    </w:p>
+  `;
+  const buf = await createSyntheticDocx({ bodyXml });
+  const analysis = await analyzeWordTemplate(buf);
+  const p = analysis.paragraphs[0];
+
+  assert.strictEqual(p.spacing.before, 120);
+  assert.strictEqual(p.spacing.after, 240);
+  assert.strictEqual(p.spacing.line, 360);
+  assert.strictEqual(p.spacing.lineRule, "auto");
+  assert.strictEqual(p.keepNext, true);
+  assert.strictEqual(p.keepLines, true);
+  assert.strictEqual(p.alignment, "center");
+});
+
+// 22. row height/cantSplit extracted
+test("Phase 7.1 - Scenario 22: row height/cantSplit extracted", async () => {
+  const bodyXml = `
+    <w:tbl>
+      <w:tr>
+        <w:trPr>
+          <w:trHeight w:val="480" w:hRule="atLeast"/>
+          <w:cantSplit/>
+        </w:trPr>
+        <w:tc><w:p><w:r><w:t>Ô A</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Ô B</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  `;
+  const buf = await createSyntheticDocx({ bodyXml });
+  const analysis = await analyzeWordTemplate(buf);
+  const row = analysis.tables[0].rows[0];
+
+  assert.strictEqual(row.height, 480);
+  assert.strictEqual(row.heightRule, "atLeast");
+  assert.strictEqual(row.cantSplit, true);
+  assert.strictEqual(row.isHeader, false);
+});
+
+// 23. table style/borders captured
+test("Phase 7.1 - Scenario 23: table style/borders captured", async () => {
+  const bodyXml = `
+    <w:tbl>
+      <w:tblPr>
+        <w:tblStyle w:val="TableGrid"/>
+        <w:tblW w:w="5000" w:type="dxa"/>
+        <w:jc w:val="center"/>
+        <w:tblBorders>
+          <w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+        </w:tblBorders>
+      </w:tblPr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  `;
+  const buf = await createSyntheticDocx({ bodyXml });
+  const analysis = await analyzeWordTemplate(buf);
+  const tbl = analysis.tables[0];
+
+  assert.strictEqual(tbl.tblStyle, "TableGrid");
+  assert.strictEqual(tbl.alignment, "center");
+  assert.strictEqual(tbl.tblWidth.widthTwips, 5000);
+  assert.strictEqual(tbl.tblWidth.type, "dxa");
+  assert.strictEqual(tbl.hasBorders, true);
+});
+
+// 24. logical columns with gridSpan
+test("Phase 7.1 - Scenario 24: logical columns with gridSpan", async () => {
+  const bodyXml = `
+    <w:tbl>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:gridSpan w:val="2"/></w:tcPr>
+          <w:p><w:r><w:t>Cell 1 (span 2)</w:t></w:r></w:p>
+        </w:tc>
+        <w:tc>
+          <w:p><w:r><w:t>Cell 2</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Row2 Cell1</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Row2 Cell2</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Row2 Cell3</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  `;
+  const buf = await createSyntheticDocx({ bodyXml });
+  const analysis = await analyzeWordTemplate(buf);
+  const tbl = analysis.tables[0];
+
+  assert.strictEqual(tbl.rows[0].cells[0].logicalStartColumn, 0);
+  assert.strictEqual(tbl.rows[0].cells[0].logicalEndColumn, 1);
+  assert.strictEqual(tbl.rows[0].cells[0].gridSpan, 2);
+
+  assert.strictEqual(tbl.rows[0].cells[1].logicalStartColumn, 2);
+  assert.strictEqual(tbl.rows[0].cells[1].logicalEndColumn, 2);
+  assert.strictEqual(tbl.rows[0].cells[1].gridSpan, 1);
+
+  assert.strictEqual(tbl.rows[1].cells[0].logicalStartColumn, 0);
+  assert.strictEqual(tbl.rows[1].cells[0].logicalEndColumn, 0);
+  assert.strictEqual(tbl.rows[1].cells[1].logicalStartColumn, 1);
+  assert.strictEqual(tbl.rows[1].cells[1].logicalEndColumn, 1);
+  assert.strictEqual(tbl.rows[1].cells[2].logicalStartColumn, 2);
+  assert.strictEqual(tbl.rows[1].cells[2].logicalEndColumn, 2);
+});
+
+// 25. merged-header activity mapping
+test("Phase 7.1 - Scenario 25: merged-header activity mapping", async () => {
+  const bodyXml = `
+    <w:tbl>
+      <w:tr>
+        <w:trPr><w:tblHeader/></w:trPr>
+        <w:tc>
+          <w:tcPr><w:gridSpan w:val="2"/></w:tcPr>
+          <w:p><w:r><w:t>Tiến trình hoạt động</w:t></w:r></w:p>
+        </w:tc>
+        <w:tc>
+          <w:p><w:r><w:t>Hoạt động của giáo viên</w:t></w:r></w:p>
+        </w:tc>
+        <w:tc>
+          <w:p><w:r><w:t>Hoạt động của học sinh</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Khởi động</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>GV hướng dẫn</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>HS làm theo</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  `;
+  const buf = await createSyntheticDocx({ bodyXml });
+  const analysis = await analyzeWordTemplate(buf);
+
+  assert.strictEqual(analysis.mappings.activityTable.teacherColumn, 2);
+  assert.strictEqual(analysis.mappings.activityTable.studentColumn, 3);
+});
+
+// 26. activity table with signature rows still detected
+test("Phase 7.1 - Scenario 26: activity table with signature rows still detected", async () => {
+  const bodyXml = `
+    <w:tbl>
+      <w:tr>
+        <w:trPr><w:tblHeader/></w:trPr>
+        <w:tc><w:p><w:r><w:t>Hoạt động của giáo viên</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Hoạt động của học sinh</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>GV giao bài tập</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>HS làm bài tập</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>GV nhận xét</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>HS lắng nghe</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Tổ trưởng chuyên môn ký duyệt</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Giáo viên soạn bài</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  `;
+  const buf = await createSyntheticDocx({ bodyXml });
+  const analysis = await analyzeWordTemplate(buf);
+
+  assert.strictEqual(analysis.mappings.activityTable.tableIndex, 0);
+  assert.strictEqual(analysis.mappings.activityTable.teacherColumn, 0);
+  assert.strictEqual(analysis.mappings.activityTable.studentColumn, 1);
+});
+
+// 27. header after row 3 detected
+test("Phase 7.1 - Scenario 27: header after row 3 detected", async () => {
+  const bodyXml = `
+    <w:tbl>
+      <w:tr><w:tc><w:p><w:r><w:t>Mục tiêu bài dạy</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Ghi chú</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Thiết bị đồ dùng</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Chuẩn bị</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Phương pháp dạy học</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Thảo luận</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>Tiến trình thực hiện</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Chi tiết</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr>
+        <w:trPr><w:tblHeader/></w:trPr>
+        <w:tc><w:p><w:r><w:t>Hoạt động của giáo viên</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Hoạt động của học sinh</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>GV hướng dẫn chi tiết</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>HS thực hành</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  `;
+  const buf = await createSyntheticDocx({ bodyXml });
+  const analysis = await analyzeWordTemplate(buf);
+
+  assert.strictEqual(analysis.mappings.activityTable.tableIndex, 0);
+  assert.strictEqual(analysis.mappings.activityTable.headerRowIndex, 4);
+  assert.strictEqual(analysis.mappings.activityTable.prototypeRowIndex, 5);
+  assert.strictEqual(analysis.mappings.activityTable.teacherColumn, 0);
+  assert.strictEqual(analysis.mappings.activityTable.studentColumn, 1);
+});
+
+// 28. split-run tag inside table cell
+test("Phase 7.1 - Scenario 28: split-run tag inside table cell", async () => {
+  const bodyXml = `
+    <w:tbl>
+      <w:tr>
+        <w:tc>
+          <w:p>
+            <w:r><w:t>Tên bài dạy: {ten_</w:t></w:r>
+            <w:r><w:t>bai}</w:t></w:r>
+          </w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+  `;
+  const buf = await createSyntheticDocx({ bodyXml });
+  const analysis = await analyzeWordTemplate(buf);
+
+  assert.ok(analysis.detectedTags.includes("ten_bai"));
+  const cell = analysis.tables[0].rows[0].cells[0];
+  assert.ok(cell.tags.includes("ten_bai"));
+});
+
+// 29. stale manual mapping after file change
+test("Phase 7.1 - Scenario 29: stale manual mapping after file change", async () => {
+  const buf1 = await createSyntheticDocx();
+  const analysis1 = await analyzeWordTemplate(buf1);
+  const freshCheck = isTemplateAnalysisStale(analysis1, buf1);
+  assert.strictEqual(freshCheck.isStale, false);
+
+  const buf2 = await createSyntheticDocx({
+    bodyXml: "<w:p><w:r><w:t>Modified template content</w:t></w:r></w:p>"
+  });
+  const staleCheck = isTemplateAnalysisStale(analysis1, buf2);
+  assert.strictEqual(staleCheck.isStale, true);
+  assert.strictEqual(staleCheck.reason, "TEMPLATE_ANALYSIS_STALE");
+});
+
+// 30. original buffer/package remains immutable
+test("Phase 7.1 - Scenario 30: original buffer/package remains immutable", async () => {
+  const buf = await createSyntheticDocx();
+  const hashBefore = crypto.createHash("sha256").update(buf).digest("hex");
+  const analysis = await analyzeWordTemplate(buf);
+  const hashAfter = crypto.createHash("sha256").update(buf).digest("hex");
+
+  assert.strictEqual(hashBefore, hashAfter);
+  assert.strictEqual(analysis.template.fileHash, hashBefore);
+});
+
 

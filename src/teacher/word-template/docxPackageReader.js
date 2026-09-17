@@ -5,6 +5,8 @@ const JSZip = require("jszip");
 
 const MAX_DOCX_BUFFER_SIZE = 50 * 1024 * 1024; // 50MB
 const MAX_DOCUMENT_XML_SIZE = 20 * 1024 * 1024; // 20MB
+const MAX_XML_PART_SIZE = 10 * 1024 * 1024; // 10MB per secondary XML part
+const MAX_TOTAL_XML_UNCOMPRESSED_BYTES = 60 * 1024 * 1024; // 60MB total
 const MAX_ZIP_ENTRIES = 500;
 
 function computeBufferHash(buffer) {
@@ -19,6 +21,23 @@ function validateZipMagic(buffer) {
     return false;
   }
   return buffer[0] === 0x50 && buffer[1] === 0x4B && buffer[2] === 0x03 && buffer[3] === 0x04;
+}
+
+async function safeReadXmlPart(zipFile, partName, maxSize, tracker) {
+  if (!zipFile) return "";
+  const text = await zipFile.async("text");
+  if (text.length > maxSize) {
+    const error = new Error(`Phần ${partName} (${Math.round(text.length / (1024 * 1024))}MB) vượt quá giới hạn an toàn cho phép (${Math.round(maxSize / (1024 * 1024))}MB).`);
+    error.code = "INVALID_DOCX";
+    throw error;
+  }
+  tracker.totalBytes += text.length;
+  if (tracker.totalBytes > tracker.maxTotalBytes) {
+    const error = new Error(`Tổng dung lượng XML giải nén (${Math.round(tracker.totalBytes / (1024 * 1024))}MB) vượt quá giới hạn an toàn cho phép.`);
+    error.code = "INVALID_DOCX";
+    throw error;
+  }
+  return text;
 }
 
 /**
@@ -80,31 +99,24 @@ async function readDocxPackage(buffer, options = {}) {
     throw error;
   }
 
-  const documentXml = await docFile.async("text");
+  const tracker = {
+    totalBytes: 0,
+    maxTotalBytes: options.maxTotalXmlBytes || MAX_TOTAL_XML_UNCOMPRESSED_BYTES
+  };
+
   const maxDocXmlSize = options.maxDocumentXmlSize || MAX_DOCUMENT_XML_SIZE;
-  if (documentXml.length > maxDocXmlSize) {
-    const error = new Error("Phần word/document.xml vượt quá giới hạn an toàn cho phép (20MB).");
-    error.code = "INVALID_DOCX";
-    throw error;
-  }
+  const maxPartSize = options.maxXmlPartSize || MAX_XML_PART_SIZE;
 
-  // Optional parts
-  const stylesFile = zip.file("word/styles.xml");
-  const stylesXml = stylesFile ? await stylesFile.async("text") : "";
+  const documentXml = await safeReadXmlPart(docFile, "word/document.xml", maxDocXmlSize, tracker);
 
-  const numberingFile = zip.file("word/numbering.xml");
-  const numberingXml = numberingFile ? await numberingFile.async("text") : "";
+  // Secondary XML parts
+  const stylesXml = await safeReadXmlPart(zip.file("word/styles.xml"), "word/styles.xml", maxPartSize, tracker);
+  const numberingXml = await safeReadXmlPart(zip.file("word/numbering.xml"), "word/numbering.xml", maxPartSize, tracker);
+  const settingsXml = await safeReadXmlPart(zip.file("word/settings.xml"), "word/settings.xml", maxPartSize, tracker);
+  const contentTypesXml = await safeReadXmlPart(zip.file("[Content_Types].xml"), "[Content_Types].xml", maxPartSize, tracker);
+  const documentRelsXml = await safeReadXmlPart(zip.file("word/_rels/document.xml.rels"), "word/_rels/document.xml.rels", maxPartSize, tracker);
 
-  const settingsFile = zip.file("word/settings.xml");
-  const settingsXml = settingsFile ? await settingsFile.async("text") : "";
-
-  const contentTypesFile = zip.file("[Content_Types].xml");
-  const contentTypesXml = contentTypesFile ? await contentTypesFile.async("text") : "";
-
-  const relsFile = zip.file("word/_rels/document.xml.rels");
-  const documentRelsXml = relsFile ? await relsFile.async("text") : "";
-
-  // Headers and footers
+  // Headers, footers, themes, media
   const headers = [];
   const footers = [];
   const themes = [];
@@ -112,13 +124,13 @@ async function readDocxPackage(buffer, options = {}) {
 
   for (const name of fileNames) {
     if (/^word\/header\d*\.xml$/i.test(name)) {
-      const xml = await zip.file(name).async("text");
+      const xml = await safeReadXmlPart(zip.file(name), name, maxPartSize, tracker);
       headers.push({ name, xml });
     } else if (/^word\/footer\d*\.xml$/i.test(name)) {
-      const xml = await zip.file(name).async("text");
+      const xml = await safeReadXmlPart(zip.file(name), name, maxPartSize, tracker);
       footers.push({ name, xml });
     } else if (/^word\/theme\/theme\d*\.xml$/i.test(name)) {
-      const xml = await zip.file(name).async("text");
+      const xml = await safeReadXmlPart(zip.file(name), name, maxPartSize, tracker);
       themes.push({ name, xml });
     } else if (/^word\/media\//i.test(name)) {
       media.push({ name });
@@ -144,19 +156,54 @@ async function readDocxPackage(buffer, options = {}) {
 
 /**
  * Returns read-only package inventory without loading all XML contents.
+ * Enforces the exact same buffer size, entry count, and Zip Slip safety bounds.
  */
-async function inventoryDocxPackage(buffer) {
-  if (!buffer || !Buffer.isBuffer(buffer)) {
-    throw new Error("Invalid buffer provided.");
+async function inventoryDocxPackage(buffer, options = {}) {
+  if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
+    const error = new Error("Tệp Word (.docx) không hợp lệ hoặc dữ liệu trống.");
+    error.code = "INVALID_DOCX";
+    throw error;
   }
+
+  const maxSize = options.maxBufferSize || MAX_DOCX_BUFFER_SIZE;
+  if (buffer.length > maxSize) {
+    const error = new Error(`Dung lượng tệp DOCX (${Math.round(buffer.length / (1024 * 1024))}MB) vượt quá giới hạn cho phép (50MB).`);
+    error.code = "INVALID_DOCX";
+    throw error;
+  }
+
   if (!validateZipMagic(buffer)) {
     const error = new Error("Tệp không có chữ ký ZIP hợp lệ.");
     error.code = "INVALID_DOCX";
     throw error;
   }
+
   const fileHash = computeBufferHash(buffer);
-  const zip = await JSZip.loadAsync(buffer);
+  let zip;
+  try {
+    zip = await JSZip.loadAsync(buffer);
+  } catch (err) {
+    const error = new Error(`Không thể giải nén cấu trúc tệp Word DOCX: ${err.message}`);
+    error.code = "INVALID_DOCX";
+    throw error;
+  }
+
   const entries = Object.keys(zip.files);
+  const maxEntries = options.maxEntries || MAX_ZIP_ENTRIES;
+  if (entries.length > maxEntries) {
+    const error = new Error(`Tệp DOCX chứa quá nhiều tệp con (${entries.length} > ${maxEntries}).`);
+    error.code = "INVALID_DOCX";
+    throw error;
+  }
+
+  for (const filename of entries) {
+    if (filename.includes("..") || filename.startsWith("/") || filename.startsWith("\\")) {
+      const error = new Error("Tệp DOCX chứa đường dẫn nén không an toàn (Zip Slip).");
+      error.code = "INVALID_DOCX";
+      throw error;
+    }
+  }
+
   const hasDocumentXml = Boolean(zip.file("word/document.xml"));
   const hasStyles = Boolean(zip.file("word/styles.xml"));
   const hasNumbering = Boolean(zip.file("word/numbering.xml"));
@@ -181,6 +228,8 @@ async function inventoryDocxPackage(buffer) {
 module.exports = {
   MAX_DOCX_BUFFER_SIZE,
   MAX_DOCUMENT_XML_SIZE,
+  MAX_XML_PART_SIZE,
+  MAX_TOTAL_XML_UNCOMPRESSED_BYTES,
   MAX_ZIP_ENTRIES,
   computeBufferHash,
   validateZipMagic,
