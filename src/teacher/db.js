@@ -17,7 +17,7 @@ const {
   isPathInside
 } = require("./utils");
 
-const DB_SCHEMA_VERSION = 6;
+const DB_SCHEMA_VERSION = 7;
 
 function formatTextbookPageRow(row) {
   if (!row) return row;
@@ -104,6 +104,13 @@ class TeacherDatabase {
         this.migration_5_to_6();
       });
       currentVersion = 6;
+    }
+
+    if (currentVersion < 7) {
+      this.executeAtomicMigration(7, () => {
+        this.migration_6_to_7();
+      });
+      currentVersion = 7;
     }
   }
 
@@ -697,6 +704,13 @@ class TeacherDatabase {
       ON generated_lesson_plans(schedule_item_id)
       WHERE schedule_item_id IS NOT NULL;
     `);
+  }
+
+  migration_6_to_7() {
+    const planCols = this.getTableColumns("generated_lesson_plans");
+    if (!planCols.includes("docx_render_metadata_json")) {
+      this.db.exec("ALTER TABLE generated_lesson_plans ADD COLUMN docx_render_metadata_json TEXT;");
+    }
   }
 
   getTableColumns(tableName) {
@@ -2167,6 +2181,9 @@ class TeacherDatabase {
     const warningsJson = typeof data.qa_warnings === "object" ? JSON.stringify(data.qa_warnings) : (data.qa_warnings_json || "[]");
     const qaStatus = data.qa_status || data.qaStatus || "passed";
     const docxPath = data.docx_artifact_path || data.docxArtifactPath || "";
+    const renderMetadata = data.docx_render_metadata_json !== undefined
+      ? (typeof data.docx_render_metadata_json === "string" ? data.docx_render_metadata_json : JSON.stringify(data.docx_render_metadata_json))
+      : (data.renderMetadata !== undefined ? (typeof data.renderMetadata === "string" ? data.renderMetadata : JSON.stringify(data.renderMetadata)) : null);
     const subject = data.subject || "";
     const grade = Number(data.grade) || 1;
     const bookSeriesId = data.book_series_id || data.bookSeriesId || "";
@@ -2177,8 +2194,8 @@ class TeacherDatabase {
       this.db.prepare(`
         INSERT INTO generated_lesson_plans (
           id, schedule_item_id, subject, grade, book_series_id, lesson_title,
-          lesson_part, plan_json, qa_status, qa_warnings_json, docx_artifact_path, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          lesson_part, plan_json, qa_status, qa_warnings_json, docx_artifact_path, docx_render_metadata_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(schedule_item_id) WHERE schedule_item_id IS NOT NULL DO UPDATE SET
           subject = excluded.subject,
           grade = excluded.grade,
@@ -2189,13 +2206,14 @@ class TeacherDatabase {
           qa_status = excluded.qa_status,
           qa_warnings_json = excluded.qa_warnings_json,
           docx_artifact_path = CASE WHEN excluded.docx_artifact_path != '' THEN excluded.docx_artifact_path ELSE generated_lesson_plans.docx_artifact_path END,
+          docx_render_metadata_json = CASE WHEN excluded.docx_render_metadata_json IS NOT NULL THEN excluded.docx_render_metadata_json ELSE generated_lesson_plans.docx_render_metadata_json END,
           updated_at = excluded.updated_at
       `).run(
         id, scheduleItemId,
         subject, grade, bookSeriesId,
         lessonTitle, lessonPart,
         planJson, qaStatus, warningsJson,
-        docxPath,
+        docxPath, renderMetadata,
         createdAt, now
       );
       const row = this.db.prepare("SELECT id FROM generated_lesson_plans WHERE schedule_item_id = ?").get(scheduleItemId);
@@ -2204,8 +2222,8 @@ class TeacherDatabase {
       this.db.prepare(`
         INSERT INTO generated_lesson_plans (
           id, schedule_item_id, subject, grade, book_series_id, lesson_title,
-          lesson_part, plan_json, qa_status, qa_warnings_json, docx_artifact_path, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          lesson_part, plan_json, qa_status, qa_warnings_json, docx_artifact_path, docx_render_metadata_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           subject = excluded.subject,
           grade = excluded.grade,
@@ -2216,13 +2234,14 @@ class TeacherDatabase {
           qa_status = excluded.qa_status,
           qa_warnings_json = excluded.qa_warnings_json,
           docx_artifact_path = CASE WHEN excluded.docx_artifact_path != '' THEN excluded.docx_artifact_path ELSE generated_lesson_plans.docx_artifact_path END,
+          docx_render_metadata_json = CASE WHEN excluded.docx_render_metadata_json IS NOT NULL THEN excluded.docx_render_metadata_json ELSE generated_lesson_plans.docx_render_metadata_json END,
           updated_at = excluded.updated_at
       `).run(
         id, null,
         subject, grade, bookSeriesId,
         lessonTitle, lessonPart,
         planJson, qaStatus, warningsJson,
-        docxPath,
+        docxPath, renderMetadata,
         createdAt, now
       );
       return id;
@@ -2233,14 +2252,30 @@ class TeacherDatabase {
     return this.saveGeneratedLessonPlan(data);
   }
 
+  updateGeneratedLessonPlanDocx(idOrScheduleItemId, { docxArtifactPath, renderMetadata } = {}) {
+    const metaStr = renderMetadata !== undefined
+      ? (typeof renderMetadata === "string" ? renderMetadata : JSON.stringify(renderMetadata))
+      : null;
+    const now = new Date().toISOString();
+    return this.db.prepare(`
+      UPDATE generated_lesson_plans
+      SET docx_artifact_path = ?,
+          docx_render_metadata_json = ?,
+          updated_at = ?
+      WHERE id = ? OR schedule_item_id = ?
+    `).run(docxArtifactPath || null, metaStr, now, idOrScheduleItemId, idOrScheduleItemId);
+  }
+
   getGeneratedLessonPlan(id) {
     const row = this.db.prepare("SELECT * FROM generated_lesson_plans WHERE id = ?").get(id);
     if (!row) return null;
     let plan = {};
     let qaWarnings = [];
+    let renderMetadata = null;
     try { if (row.plan_json) plan = JSON.parse(row.plan_json); } catch (_) {}
     try { if (row.qa_warnings_json) qaWarnings = JSON.parse(row.qa_warnings_json); } catch (_) {}
-    return { ...row, plan, qaWarnings };
+    try { if (row.docx_render_metadata_json) renderMetadata = JSON.parse(row.docx_render_metadata_json); } catch (_) {}
+    return { ...row, plan, qaWarnings, renderMetadata };
   }
 
   getGeneratedLessonPlanByScheduleItem(scheduleItemId) {
@@ -2248,9 +2283,11 @@ class TeacherDatabase {
     if (!row) return null;
     let plan = {};
     let qaWarnings = [];
+    let renderMetadata = null;
     try { if (row.plan_json) plan = JSON.parse(row.plan_json); } catch (_) {}
     try { if (row.qa_warnings_json) qaWarnings = JSON.parse(row.qa_warnings_json); } catch (_) {}
-    return { ...row, plan, qaWarnings };
+    try { if (row.docx_render_metadata_json) renderMetadata = JSON.parse(row.docx_render_metadata_json); } catch (_) {}
+    return { ...row, plan, qaWarnings, renderMetadata };
   }
 
   getGeneratedLessonPlansBySchedule(scheduleId) {
@@ -2263,9 +2300,11 @@ class TeacherDatabase {
     return rows.map(r => {
       let plan = {};
       let qaWarnings = [];
+      let renderMetadata = null;
       try { if (r.plan_json) plan = JSON.parse(r.plan_json); } catch (_) {}
       try { if (r.qa_warnings_json) qaWarnings = JSON.parse(r.qa_warnings_json); } catch (_) {}
-      return { ...r, plan, qaWarnings };
+      try { if (r.docx_render_metadata_json) renderMetadata = JSON.parse(r.docx_render_metadata_json); } catch (_) {}
+      return { ...r, plan, qaWarnings, renderMetadata };
     });
   }
 }

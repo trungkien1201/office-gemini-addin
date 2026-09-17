@@ -11,6 +11,7 @@ const TeacherState = {
   activeScheduleId: null,
   activeSchedule: null,
   activeLessonPlanId: null,
+  selectedPreviewItemId: null,
   generatedPlans: [],
   isGenerating: false,
   scheduleAvailability: {} // Map itemId -> availability info
@@ -111,6 +112,9 @@ function switchTab(tabId) {
   document.querySelectorAll(".tab-view").forEach(view => {
     view.style.display = view.id === "view-" + tabId ? "block" : "none";
   });
+  if (tabId === "tab-preview") {
+    loadPreviewTab();
+  }
 }
 
 // --- Modals ---
@@ -1031,6 +1035,7 @@ function renderSchedulePreview(sch) {
           <div style="display: flex; gap: 4px;">
             <button class="btn btn-outline btn-sm btn-view-plan" data-item-id="${escapeAttribute(it.id)}" style="font-size: 10px; padding: 2px 6px;">👁 Xem</button>
             <button class="btn btn-outline btn-sm btn-generate-single" data-item-id="${escapeAttribute(it.id)}" style="font-size: 10px; padding: 2px 6px;">🔄 Soạn lại</button>
+            <button class="btn btn-outline btn-sm btn-render-docx" data-item-id="${escapeAttribute(it.id)}" style="font-size: 10px; padding: 2px 6px; color: #38bdf8; border-color: #38bdf8;" title="Tạo hoặc tải file Word">📄 Word</button>
           </div>
         </div>
       `;
@@ -1092,10 +1097,17 @@ function renderSchedulePreview(sch) {
       const itemId = btn.getAttribute("data-item-id");
       try {
         const res = await apiCall(`/api/teacher/schedule-items/${itemId}/generated-plan`);
-        renderLessonPlanModal(res.plan, res.qaWarnings, res.freshness, res.qaStatus);
+        renderLessonPlanModal(res.plan, res.qaWarnings, res.freshness, res.qaStatus, itemId);
       } catch (err) {
         showToast("error", "Lỗi tải giáo án: " + err.message);
       }
+    });
+  });
+
+  tbody.querySelectorAll(".btn-render-docx").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const itemId = btn.getAttribute("data-item-id");
+      await handleExportDocx(itemId);
     });
   });
 
@@ -1883,7 +1895,231 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   }
 
-  function renderLessonPlanModal(plan, qaWarnings = [], freshness = {}, qaStatus = "") {
+  let currentModalPlanItemId = null;
+
+  async function handleExportDocx(itemId, options) {
+    if (!itemId) return;
+    const opts = options || {};
+    showToast("info", "Đang kết hợp dữ liệu giáo án vào mẫu Word chuẩn...");
+    try {
+      const res = await apiCall("/api/teacher/schedule-items/" + itemId + "/render-docx", "POST", opts);
+      if (res && res.success) {
+        showToast("success", "Đã tạo file Word DOCX thành công!");
+        const dlUrl = res.downloadUrl || ("/api/teacher/schedule-items/" + itemId + "/rendered-docx/download");
+        const a = document.createElement("a");
+        a.href = dlUrl;
+        a.download = "";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        if (TeacherState.currentTab === "tab-preview") {
+          loadPreviewTab();
+        }
+      }
+    } catch (err) {
+      if (err && err.code === "QA_REVIEW_REQUIRED") {
+        const confirmed = confirm("Giáo án có cảnh báo kiểm định chất lượng (QA failed).\nBạn có muốn xác nhận duyệt thủ công để xuất file Word không?");
+        if (confirmed) {
+          return handleExportDocx(itemId, Object.assign({}, opts, { approvedQaReview: true }));
+        }
+      } else if (err && err.code === "TEMPLATE_NOT_FOUND") {
+        showToast("error", "Chưa có mẫu Word cho môn/khối này. Vui lòng tải lên ở Bước 2.");
+      } else {
+        showToast("error", "Lỗi xuất file Word: " + ((err && (err.error || err.message)) || "Không xác định"));
+      }
+    }
+  }
+
+  const modalBtnExportWord = document.getElementById("modal-btn-export-word");
+  if (modalBtnExportWord) {
+    modalBtnExportWord.addEventListener("click", () => {
+      if (currentModalPlanItemId) {
+        handleExportDocx(currentModalPlanItemId);
+      }
+    });
+  }
+
+  async function loadPreviewTab() {
+    const listEl = document.getElementById("list-generated-lessons");
+    const displayEl = document.getElementById("lesson-preview-display");
+    const btnExport = document.getElementById("btn-export-current-docx");
+    if (!listEl) return;
+
+    if (!TeacherState.activeScheduleId) {
+      listEl.innerHTML = '<li class="text-muted" style="font-size: 12px; padding: 10px;">Chưa chọn kế hoạch dạy học tuần nào.</li>';
+      if (displayEl) {
+        displayEl.innerHTML = '<div class="empty-state-notice"><span>Vui lòng chọn hoặc nạp một kế hoạch tuần ở Bước 3.</span></div>';
+      }
+      if (btnExport) btnExport.disabled = true;
+      return;
+    }
+
+    const items = (TeacherState.activeSchedule && TeacherState.activeSchedule.items) || [];
+    const plannedItems = items.filter(it => it.status === "planned" || it.status === "completed");
+
+    if (plannedItems.length === 0) {
+      listEl.innerHTML = '<li class="text-muted" style="font-size: 12px; padding: 10px;">Chưa có bài nào được soạn xong trong tuần này. Hãy qua Bước 4 để soạn bài.</li>';
+      if (displayEl) {
+        displayEl.innerHTML = '<div class="empty-state-notice"><span>Chưa có bài học nào được soạn trong tuần này.</span></div>';
+      }
+      if (btnExport) btnExport.disabled = true;
+      return;
+    }
+
+    listEl.innerHTML = plannedItems.map(it => {
+      const isSelected = TeacherState.selectedPreviewItemId === it.id;
+      const activeCls = isSelected ? "active" : "";
+      return `
+        <li class="lesson-card-item ${activeCls}" data-item-id="${escapeAttribute(it.id)}" style="padding: 10px; border-bottom: 1px solid var(--border-color); cursor: pointer;">
+          <div style="display: flex; justify-content: space-between; align-items: flex-start;">
+            <strong>${escapeHtml(it.subject)}</strong>
+            <span style="font-size: 11px; color: var(--text-muted);">${escapeHtml(it.day_of_week || "")} - Tiết ${escapeHtml(String(it.period_number || ""))}</span>
+          </div>
+          <div style="font-size: 12px; color: #93c5fd; margin-top: 2px;">${escapeHtml(it.lesson_title || "Bài học")}</div>
+        </li>
+      `;
+    }).join("");
+
+    listEl.querySelectorAll(".lesson-card-item").forEach(itemEl => {
+      itemEl.addEventListener("click", () => {
+        const itemId = itemEl.getAttribute("data-item-id");
+        selectPreviewLessonItem(itemId);
+      });
+    });
+
+    if (!TeacherState.selectedPreviewItemId || !plannedItems.some(it => it.id === TeacherState.selectedPreviewItemId)) {
+      selectPreviewLessonItem(plannedItems[0].id);
+    } else {
+      selectPreviewLessonItem(TeacherState.selectedPreviewItemId);
+    }
+  }
+
+  async function selectPreviewLessonItem(itemId) {
+    TeacherState.selectedPreviewItemId = itemId;
+    const listEl = document.getElementById("list-generated-lessons");
+    if (listEl) {
+      listEl.querySelectorAll(".lesson-card-item").forEach(el => {
+        el.classList.toggle("active", el.getAttribute("data-item-id") === itemId);
+      });
+    }
+
+    const btnExport = document.getElementById("btn-export-current-docx");
+    if (btnExport) {
+      btnExport.disabled = false;
+      btnExport.onclick = () => handleExportDocx(itemId);
+    }
+
+    const displayEl = document.getElementById("lesson-preview-display");
+    if (!displayEl) return;
+    displayEl.innerHTML = '<div style="padding: 20px; text-align: center; color: var(--text-muted);">⏳ Đang tải nội dung giáo án...</div>';
+
+    try {
+      const res = await apiCall("/api/teacher/schedule-items/" + itemId + "/generated-plan");
+      let wordStatus = null;
+      try {
+        wordStatus = await apiCall("/api/teacher/schedule-items/" + itemId + "/rendered-docx");
+      } catch (_) {}
+      renderPreviewDetail(displayEl, res.plan, res.qaWarnings, res.freshness, res.qaStatus, wordStatus, itemId);
+    } catch (err) {
+      displayEl.innerHTML = `<div style="padding: 20px; color: #f87171;">Lỗi tải giáo án: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderPreviewDetail(container, plan, qaWarnings = [], freshness = {}, qaStatus = "", wordStatus = null, itemId = null) {
+    const identity = (plan && plan.identity) || {};
+    const reqs = (plan && plan.requirements) || {};
+    const mats = (plan && plan.materials) || {};
+    const acts = (plan && plan.activities) || [];
+
+    let wordBadgeHtml = "";
+    if (wordStatus && wordStatus.exists) {
+      wordBadgeHtml = `
+        <div style="background: rgba(34, 197, 94, 0.1); border: 1px solid #22c55e; border-radius: 6px; padding: 10px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center;">
+          <div>
+            <strong style="color: #4ade80;">✓ File Word DOCX đã sẵn sàng</strong>
+            <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Tạo lúc: ${escapeHtml((wordStatus.renderMetadata && wordStatus.renderMetadata.renderedAt) || "")}</div>
+          </div>
+          <a href="${escapeAttribute(wordStatus.downloadUrl || '')}" class="btn btn-success btn-sm" download style="text-decoration: none;">⬇ Tải file Word</a>
+        </div>
+      `;
+    } else if (wordStatus && wordStatus.isStale) {
+      wordBadgeHtml = `
+        <div style="background: rgba(245, 158, 11, 0.1); border: 1px solid #f59e0b; border-radius: 6px; padding: 10px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center;">
+          <div>
+            <strong style="color: #fbbf24;">⚠️ File Word cần tạo lại (${escapeHtml(wordStatus.reason || "đã cũ")})</strong>
+          </div>
+          <button class="btn btn-primary btn-sm" onclick="handleExportDocx('${escapeAttribute(itemId)}')">📄 Tạo lại Word</button>
+        </div>
+      `;
+    }
+
+    let qaBadgeHtml = "";
+    if (qaStatus === "passed" || qaStatus === "pass") {
+      qaBadgeHtml = `<div style="margin-bottom: 12px;"><span class="badge" style="background: rgba(34, 197, 94, 0.15); color: #4ade80; border: 1px solid #22c55e; padding: 4px 10px; border-radius: 4px; font-size: 12px;">✓ Đạt chuẩn chất lượng GDPT 2018</span></div>`;
+    } else if (qaStatus === "review") {
+      qaBadgeHtml = `<div style="margin-bottom: 12px;"><span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b; padding: 4px 10px; border-radius: 4px; font-size: 12px;">⚠️ Cần rà soát (${qaWarnings.length} cảnh báo)</span></div>`;
+    }
+
+    const competenciesHtml = (reqs.competencies || []).map(c => `<li><strong>[${escapeHtml(c.id)}]</strong> ${escapeHtml(c.description)}</li>`).join("");
+    const qualitiesHtml = (reqs.qualities || []).map(q => `<span class="badge" style="background: rgba(255,255,255,0.1); margin-right: 4px; padding: 2px 6px;">${escapeHtml(q)}</span>`).join("");
+
+    const activitiesHtml = acts.map((a, i) => {
+      const refs = (a.sourceReferences || []).map(r => `<span style="font-size: 11px; color: #60a5fa;">[Trang ${r.pdfPage}: "${escapeHtml(r.evidence)}"]</span>`).join(" ");
+      return `
+        <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 6px; padding: 12px; margin-bottom: 10px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+            <h4 style="font-size: 14px; margin: 0; color: #38bdf8;">${escapeHtml(a.name || `Hoạt động ${i + 1}`)} (${a.durationMinutes || 0} phút)</h4>
+            <span style="font-size: 11px; color: var(--text-muted);">Mục tiêu: ${(a.objectiveIds || []).join(", ")}</span>
+          </div>
+          <div style="margin-bottom: 6px;">
+            <strong>- Hoạt động của giáo viên:</strong>
+            <p style="margin: 2px 0 6px 0; font-size: 13px; white-space: pre-wrap;">${escapeHtml(a.teacherActions || "")}</p>
+          </div>
+          <div style="margin-bottom: 6px;">
+            <strong>- Hoạt động của học sinh:</strong>
+            <p style="margin: 2px 0 6px 0; font-size: 13px; white-space: pre-wrap;">${escapeHtml(a.studentActions || "")}</p>
+          </div>
+          ${refs ? `<div style="margin-top: 4px;"><strong>Trích dẫn SGK:</strong> ${refs}</div>` : ""}
+        </div>
+      `;
+    }).join("");
+
+    container.innerHTML = `
+      <div style="padding: 16px; overflow-y: auto; height: 100%;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; border-bottom: 1px solid var(--border-color); padding-bottom: 10px;">
+          <h3 style="margin: 0; color: #f8fafc; font-size: 18px;">📄 ${escapeHtml(identity.lessonTitle || "Kế Hoạch Bài Dạy")}</h3>
+          <button class="btn btn-primary btn-sm" onclick="handleExportDocx('${escapeAttribute(itemId)}')">📄 Tạo &amp; Tải Word</button>
+        </div>
+        ${wordBadgeHtml}
+        ${qaBadgeHtml}
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; background: rgba(255,255,255,0.02); padding: 10px; border-radius: 6px;">
+          <div><strong>Môn học:</strong> ${escapeHtml(identity.subject || "-")}</div>
+          <div><strong>Khối lớp:</strong> Lớp ${identity.grade || "-"} (${escapeHtml(identity.bookSeriesId || "-")})</div>
+          <div><strong>Thời lượng:</strong> ${identity.totalDurationMinutes || 35} phút</div>
+          <div><strong>Tiết phân phối:</strong> ${escapeHtml(identity.lessonPart || "Cả bài")}</div>
+        </div>
+        <div style="margin-bottom: 14px;">
+          <h4 style="font-size: 13px; color: #a5b4fc; margin-bottom: 6px;">I. YÊU CẦU CẦN ĐẠT</h4>
+          <ul style="margin: 0 0 6px 18px; font-size: 13px;">${competenciesHtml}</ul>
+          <div><strong>Phẩm chất:</strong> ${qualitiesHtml}</div>
+        </div>
+        <div style="margin-bottom: 14px;">
+          <h4 style="font-size: 13px; color: #a5b4fc; margin-bottom: 6px;">II. ĐỒ DÙNG DẠY HỌC</h4>
+          <div style="font-size: 13px;">
+            <div>- Giáo viên: ${(mats.teacher || []).join(", ") || "SGK, thiết bị dạy học"}</div>
+            <div>- Học sinh: ${(mats.students || []).join(", ") || "SGK, vở ghi"}</div>
+          </div>
+        </div>
+        <div style="margin-bottom: 14px;">
+          <h4 style="font-size: 13px; color: #a5b4fc; margin-bottom: 8px;">III. CÁC HOẠT ĐỘNG DẠY HỌC</h4>
+          ${activitiesHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderLessonPlanModal(plan, qaWarnings = [], freshness = {}, qaStatus = "", scheduleItemId = null) {
+    currentModalPlanItemId = scheduleItemId;
     const modal = document.getElementById("modal-view-lesson-plan");
     const title = document.getElementById("modal-lesson-plan-title");
     const body = document.getElementById("modal-lesson-plan-body");

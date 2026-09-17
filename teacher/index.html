@@ -302,7 +302,7 @@
           <p class="section-subtitle">Kiểm tra kết quả soạn thảo của từng môn và xuất file Word DOCX theo mẫu chuẩn.</p>
         </div>
         <div class="action-buttons">
-          <button id="btn-export-current-docx" class="btn btn-primary btn-sm" disabled title="Sẽ được kích hoạt ở Phase Xuất Word DOCX" style="opacity: 0.6; cursor: not-allowed;">📥 Xuất Word (.docx) bài này <span class="badge" style="background: rgba(255,255,255,0.2); font-size: 10px; margin-left: 4px; padding: 2px 4px; border-radius: 3px;">Sắp có</span></button>
+          <button id="btn-export-current-docx" class="btn btn-primary btn-sm" disabled>📥 Xuất Word (.docx) bài này</button>
           <button id="btn-export-week-zip" class="btn btn-success btn-sm" disabled title="Sẽ được kích hoạt ở Phase Xuất Word DOCX" style="opacity: 0.6; cursor: not-allowed;">📦 Tải toàn bộ tuần (.zip) <span class="badge" style="background: rgba(255,255,255,0.2); font-size: 10px; margin-left: 4px; padding: 2px 4px; border-radius: 3px;">Sắp có</span></button>
         </div>
       </div>
@@ -590,7 +590,8 @@
       <div class="modal-body" style="overflow-y: auto; flex: 1;" id="modal-lesson-plan-body">
         <!-- Nội dung giáo án -->
       </div>
-      <div class="modal-footer">
+      <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center;">
+        <button id="modal-btn-export-word" class="btn btn-primary btn-sm">📄 Xuất Word (.docx)</button>
         <button class="btn btn-outline btn-sm" onclick="closeModal('modal-view-lesson-plan')">Đóng</button>
       </div>
     </div>

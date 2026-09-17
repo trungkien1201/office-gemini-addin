@@ -5,16 +5,19 @@ const { detectTemplateStructure } = require("./templateStructureDetector");
 const { mapTemplateComponents, scoreTables } = require("./templateMappingEngine");
 const { validateTemplateAnalysis } = require("./templateAnalyzerQa");
 
-const WORD_TEMPLATE_ANALYZER_VERSION = "1.0.0";
+const WORD_TEMPLATE_ANALYZER_VERSION = "1.1.0";
 const WORD_TEMPLATE_ANALYSIS_SCHEMA_VERSION = "word-template-analysis-v1";
 
 /**
  * Checks if an existing analysis is stale against a new/current DOCX buffer.
  * Section 17 & 18.
  */
-function isTemplateAnalysisStale(existingAnalysis, currentBuffer) {
+function isTemplateAnalysisStale(existingAnalysis, currentBuffer, options = {}) {
   if (!existingAnalysis || !existingAnalysis.template || !existingAnalysis.template.fileHash) {
     return { isStale: true, reason: "TEMPLATE_ANALYSIS_MISSING" };
+  }
+  if (options.fileMissing || currentBuffer === null) {
+    return { isStale: true, reason: "TEMPLATE_FILE_MISSING" };
   }
   if (!currentBuffer || !Buffer.isBuffer(currentBuffer)) {
     return { isStale: true, reason: "CURRENT_BUFFER_INVALID" };

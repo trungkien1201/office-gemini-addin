@@ -163,6 +163,17 @@ class TeacherStorage {
     const safeFile = sanitizeUploadFilename(filename, [".docx", ".json"]);
     return path.join(this.paths.lessonPlans, safeFile);
   }
+
+  saveRenderedDocx(filename, buffer) {
+    const safeFile = sanitizeUploadFilename(filename, [".docx"]);
+    const target = path.join(this.paths.lessonPlans, safeFile);
+    fs.writeFileSync(target, buffer);
+    return {
+      relativePath: path.relative(this.root, target),
+      absolutePath: target,
+      filename: safeFile
+    };
+  }
 }
 
 let defaultStorage = null;

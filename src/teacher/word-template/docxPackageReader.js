@@ -23,21 +23,71 @@ function validateZipMagic(buffer) {
   return buffer[0] === 0x50 && buffer[1] === 0x4B && buffer[2] === 0x03 && buffer[3] === 0x04;
 }
 
-async function safeReadXmlPart(zipFile, partName, maxSize, tracker) {
-  if (!zipFile) return "";
-  const text = await zipFile.async("text");
-  if (text.length > maxSize) {
-    const error = new Error(`Phần ${partName} (${Math.round(text.length / (1024 * 1024))}MB) vượt quá giới hạn an toàn cho phép (${Math.round(maxSize / (1024 * 1024))}MB).`);
-    error.code = "INVALID_DOCX";
-    throw error;
-  }
-  tracker.totalBytes += text.length;
-  if (tracker.totalBytes > tracker.maxTotalBytes) {
-    const error = new Error(`Tổng dung lượng XML giải nén (${Math.round(tracker.totalBytes / (1024 * 1024))}MB) vượt quá giới hạn an toàn cho phép.`);
-    error.code = "INVALID_DOCX";
-    throw error;
-  }
-  return text;
+function safeReadXmlPart(zipFile, partName, maxSize, tracker) {
+  if (!zipFile) return Promise.resolve("");
+  return new Promise((resolve, reject) => {
+    let partBytes = 0;
+    const chunks = [];
+    let aborted = false;
+
+    let stream = null;
+    try {
+      stream = typeof zipFile.nodeStream === "function" ? zipFile.nodeStream() : null;
+    } catch (_) {
+      stream = null;
+    }
+
+    if (!stream) {
+      zipFile.async("text").then((text) => {
+        if (text.length > maxSize) {
+          const error = new Error(`Phần ${partName} (${Math.round(text.length / (1024 * 1024))}MB) vượt quá giới hạn an toàn cho phép (${Math.round(maxSize / (1024 * 1024))}MB).`);
+          error.code = "INVALID_DOCX";
+          return reject(error);
+        }
+        tracker.totalBytes += text.length;
+        if (tracker.totalBytes > tracker.maxTotalBytes) {
+          const error = new Error(`Tổng dung lượng XML giải nén (${Math.round(tracker.totalBytes / (1024 * 1024))}MB) vượt quá giới hạn an toàn cho phép.`);
+          error.code = "INVALID_DOCX";
+          return reject(error);
+        }
+        resolve(text);
+      }).catch(reject);
+      return;
+    }
+
+    stream.on("data", (chunk) => {
+      if (aborted) return;
+      partBytes += chunk.length;
+      if (partBytes > maxSize) {
+        aborted = true;
+        const error = new Error(`Phần ${partName} (${Math.round(partBytes / (1024 * 1024))}MB) vượt quá giới hạn an toàn cho phép (${Math.round(maxSize / (1024 * 1024))}MB).`);
+        error.code = "INVALID_DOCX";
+        try { stream.destroy(error); } catch (_) {}
+        return reject(error);
+      }
+      tracker.totalBytes += chunk.length;
+      if (tracker.totalBytes > tracker.maxTotalBytes) {
+        aborted = true;
+        const error = new Error(`Tổng dung lượng XML giải nén (${Math.round(tracker.totalBytes / (1024 * 1024))}MB) vượt quá giới hạn an toàn cho phép.`);
+        error.code = "INVALID_DOCX";
+        try { stream.destroy(error); } catch (_) {}
+        return reject(error);
+      }
+      chunks.push(chunk);
+    });
+
+    stream.on("end", () => {
+      if (!aborted) {
+        resolve(Buffer.concat(chunks).toString("utf8"));
+      }
+    });
+
+    stream.on("error", (err) => {
+      if (!aborted) {
+        reject(err);
+      }
+    });
+  });
 }
 
 /**

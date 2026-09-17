@@ -47,6 +47,11 @@ const {
   MAX_DOCX_BUFFER_SIZE,
   validateZipMagic
 } = require("./word-template");
+const {
+  renderGeneratedLessonPlanDocx,
+  checkRenderedDocxFreshness,
+  WORD_RENDERER_VERSION
+} = require("./word-renderer");
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
@@ -833,10 +838,11 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             return sendJson(res, 400, { error: "Tệp tải lên không phải là tệp Word .docx hợp lệ.", code: "INVALID_FILE_SIGNATURE" });
           }
 
-          // Requirement 4: Analyze BEFORE writing physical file
+          // Requirement 4 & Phase 8 0.4: Pre-generate template UUID before analysis
+          const templateId = crypto.randomUUID();
           let analysis;
           try {
-            analysis = await analyzeWordTemplate(buffer, { filename: body.filename });
+            analysis = await analyzeWordTemplate(buffer, { templateId, filename: body.filename });
           } catch (err) {
             return sendJson(res, 400, {
               error: `Không thể phân tích cấu trúc tệp Word DOCX: ${err.message}`,
@@ -858,10 +864,11 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           docxPath = storage.getSubjectTemplatePath(subject, safeFilename);
           fs.writeFileSync(docxPath, buffer);
 
-          // Requirement 5: Atomic file + DB behavior
+          // Requirement 5 & Phase 8 0.4: Atomic file + DB behavior with matching templateId
           let created;
           try {
             created = db.saveSubjectTemplate({
+              id: templateId,
               subject,
               gradeScope: body.gradeScope || body.grade_scope || "Tiểu học",
               name: body.name || `Mẫu giáo án ${subject}`,
@@ -928,8 +935,11 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             code: "TEMPLATE_FILE_OUTSIDE_STORAGE"
           });
         }
+        // Phase 8 0.2: If DB row exists but physical DOCX is missing, it is stale
         let freshness = { isStale: false };
-        if (tpl.docx_path && fs.existsSync(tpl.docx_path)) {
+        if (!tpl.docx_path || !fs.existsSync(tpl.docx_path)) {
+          freshness = { isStale: true, reason: "TEMPLATE_FILE_MISSING" };
+        } else {
           const buffer = fs.readFileSync(tpl.docx_path);
           freshness = isTemplateAnalysisStale(tpl.analyzed, buffer);
         }
@@ -1646,6 +1656,91 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           createdAt: planRecord.created_at,
           updatedAt: planRecord.updated_at
         });
+      }
+    }
+
+    if (id && subResource === "render-docx") {
+      if (req.method === "POST") {
+        try {
+          const body = req.body || {};
+          const approvedQaReview = body.approvedQaReview === true;
+          const includeSourceReferences = body.includeSourceReferences !== false;
+          const regenerate = body.regenerate === true;
+          const semester = body.semester;
+
+          const result = await renderGeneratedLessonPlanDocx(id, {
+            approvedQaReview,
+            includeSourceReferences,
+            regenerate,
+            semester,
+            db,
+            storage
+          });
+
+          return sendJson(res, 200, {
+            success: true,
+            cached: Boolean(result.cached),
+            docxArtifactPath: result.docxArtifactPath,
+            renderMetadata: result.renderMetadata,
+            qa: result.qa,
+            downloadUrl: `/api/teacher/schedule-items/${id}/rendered-docx/download`
+          });
+        } catch (err) {
+          const code = err.code || "RENDER_DOCX_FAILED";
+          let status = 500;
+          if (code === "SCHEDULE_ITEM_NOT_FOUND" || code === "LESSON_PLAN_NOT_FOUND") {
+            status = 404;
+          } else if (code === "QA_REVIEW_REQUIRED" || code === "TEMPLATE_NOT_FOUND" || code === "TEMPLATE_GRADE_MISMATCH" || code === "TEMPLATE_STALE" || code === "TEMPLATE_FILE_MISSING" || code === "INVALID_ARGUMENT") {
+            status = 400;
+          } else if (code === "RENDER_QA_FAILED") {
+            status = 422;
+          }
+          return sendJson(res, status, {
+            error: err.message,
+            code,
+            qaWarnings: err.qaWarnings,
+            qaErrors: err.qaErrors,
+            details: err.details
+          });
+        }
+      }
+    }
+
+    if (id && subResource === "rendered-docx") {
+      if (req.method === "GET") {
+        if (subId === "download") {
+          const glp = db.getGeneratedLessonPlanByScheduleItem(id);
+          if (!glp || !glp.docx_artifact_path || !fs.existsSync(glp.docx_artifact_path)) {
+            return sendJson(res, 404, { error: "Chưa có file Word đã xuất cho tiết dạy này.", code: "RENDERED_FILE_NOT_FOUND" });
+          }
+
+          if (!isPathInside(storage.root, glp.docx_artifact_path)) {
+            return sendJson(res, 403, { error: "Đường dẫn file Word không hợp lệ.", code: "FORBIDDEN" });
+          }
+
+          const filename = (glp.renderMetadata && glp.renderMetadata.filename) || path.basename(glp.docx_artifact_path);
+          res.writeHead(200, {
+            "Content-Type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "Content-Disposition": `attachment; filename="${encodeURIComponent(filename)}"`,
+            "Cache-Control": "no-store"
+          });
+          const stream = fs.createReadStream(glp.docx_artifact_path);
+          return stream.pipe(res);
+        } else {
+          const freshness = await checkRenderedDocxFreshness(id, db, storage);
+          const glp = freshness.glp || db.getGeneratedLessonPlanByScheduleItem(id);
+          return sendJson(res, 200, {
+            success: true,
+            exists: !freshness.isStale && Boolean(freshness.docxArtifactPath),
+            isStale: freshness.isStale,
+            reason: freshness.reason || null,
+            renderMetadata: freshness.renderMetadata || (glp ? glp.renderMetadata : null),
+            docxArtifactPath: (glp && glp.docx_artifact_path) || null,
+            downloadUrl: (glp && glp.docx_artifact_path && fs.existsSync(glp.docx_artifact_path))
+              ? `/api/teacher/schedule-items/${id}/rendered-docx/download`
+              : null
+          });
+        }
       }
     }
   }
