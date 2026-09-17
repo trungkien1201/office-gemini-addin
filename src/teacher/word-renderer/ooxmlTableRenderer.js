@@ -149,14 +149,23 @@ function generateActivityRowXml(prototypeRowXml, activity, mapping, options = {}
   const cells = parseRowCells(prototypeRowXml);
   if (cells.length === 0) return prototypeRowXml;
 
-  const teacherCol = mapping.teacherColumn !== undefined ? mapping.teacherColumn : 0;
-  const studentCol = mapping.studentColumn !== undefined ? mapping.studentColumn : 1;
-  const phaseCol = mapping.phaseColumn !== undefined ? mapping.phaseColumn : null;
-  const productCol = mapping.expectedProductColumn !== undefined ? mapping.expectedProductColumn : null;
+  const colMap = mapping.columnMapping || mapping;
+  const teacherCol = mapping.teacherColumn !== undefined
+    ? mapping.teacherColumn
+    : (colMap.teacherActions !== undefined ? colMap.teacherActions : (colMap.teacherActivity !== undefined ? colMap.teacherActivity : 0));
+  const studentCol = mapping.studentColumn !== undefined
+    ? mapping.studentColumn
+    : (colMap.studentActions !== undefined ? colMap.studentActions : (colMap.studentActivity !== undefined ? colMap.studentActivity : 1));
+  const phaseCol = mapping.phaseColumn !== undefined
+    ? mapping.phaseColumn
+    : (colMap.phase !== undefined ? colMap.phase : (colMap.name !== undefined ? colMap.name : null));
+  const productCol = mapping.expectedProductColumn !== undefined
+    ? mapping.expectedProductColumn
+    : (colMap.expectedProducts !== undefined ? colMap.expectedProducts : (colMap.product !== undefined ? colMap.product : null));
 
   // Format activity texts
   const actNumber = activity.activityNumber || 1;
-  const actTitle = activity.title || `Hoạt động ${actNumber}`;
+  const actTitle = activity.name || activity.title || `Hoạt động ${actNumber}`;
   const phase = activity.phase ? `[${activity.phase}] ` : "";
   const duration = activity.durationMinutes ? ` (${activity.durationMinutes} phút)` : "";
   const headerText = `${phase}${actTitle}${duration}`.trim();
@@ -170,8 +179,16 @@ function generateActivityRowXml(prototypeRowXml, activity, mapping, options = {}
   if (activity.objectives) {
     teacherBlocks.push({ text: `- Mục tiêu: ${activity.objectives}`, italic: true });
   }
-  if (activity.teacherActivity) {
-    teacherBlocks.push({ text: `- Cách tiến hành:\n${activity.teacherActivity}` });
+  const teacherAct = activity.teacherActivity || activity.teacherActions || "";
+  if (teacherAct) {
+    teacherBlocks.push({ text: `- Cách tiến hành:\n${teacherAct}` });
+  }
+  if (activity.questions && Array.isArray(activity.questions) && activity.questions.length > 0) {
+    const qText = activity.questions.map(q => `+ ${q}`).join("\n");
+    teacherBlocks.push({ text: `- Câu hỏi / Gợi ý:\n${qText}` });
+  }
+  if (activity.assessment) {
+    teacherBlocks.push({ text: `- Đánh giá:\n${activity.assessment}`, italic: true });
   }
   if (options.includeSourceReferences && activity.sourceReferences && activity.sourceReferences.length > 0) {
     const refs = activity.sourceReferences.map(r => {
@@ -189,13 +206,19 @@ function generateActivityRowXml(prototypeRowXml, activity, mapping, options = {}
   if (activity.expectedProduct && productCol === null) {
     studentBlocks.push({ text: `- Sản phẩm dự kiến:\n${activity.expectedProduct}`, italic: true });
   }
-  if (activity.studentActivity) {
-    studentBlocks.push({ text: `- Hoạt động học tập:\n${activity.studentActivity}` });
+  const studentAct = activity.studentActivity || activity.studentActions || "";
+  if (studentAct) {
+    studentBlocks.push({ text: `- Hoạt động học tập:\n${studentAct}` });
   }
 
   // Generate row cells
   const renderedCells = cells.map(cell => {
-    const tcPr = cell.templates.tcPr;
+    let tcPr = cell.templates.tcPr;
+    // Normalize vMerge on cloned cells so they do not produce open/broken vertical merge chains
+    if (tcPr) {
+      tcPr = tcPr.replace(/<w:vMerge(?:\s+[^>]*)?\/>/gi, "")
+                 .replace(/<w:vMerge(?:\s+[^>]*)?>[\s\S]*?<\/w:vMerge>/gi, "");
+    }
     const pPr = cell.templates.pPr;
     const rPr = cell.templates.rPr;
 
@@ -223,7 +246,7 @@ function generateActivityRowXml(prototypeRowXml, activity, mapping, options = {}
 
 /**
  * Replaces sample activity rows in the detected activity table with actual lesson plan activities.
- * Preserves header rows (before prototype row) and trailing signature/note rows.
+ * Preserves header rows (before activityStartRow) and trailing signature/note rows (after activityEndRow).
  * @param {string} documentXml 
  * @param {object} tableMapping 
  * @param {Array<object>} activities 
@@ -231,14 +254,23 @@ function generateActivityRowXml(prototypeRowXml, activity, mapping, options = {}
  * @returns {string}
  */
 function renderActivityTableInDocumentXml(documentXml, tableMapping, activities, options = {}) {
-  if (!tableMapping || tableMapping.tableIndex === undefined || tableMapping.tableIndex === null) {
-    return documentXml;
+  let mapping = tableMapping;
+  let acts = activities;
+
+  if (Array.isArray(tableMapping) && activities && typeof activities === "object" && !Array.isArray(activities)) {
+    acts = tableMapping;
+    mapping = activities;
   }
-  if (!activities || activities.length === 0) {
+
+  if (!mapping) {
     return documentXml;
   }
 
-  const tableIndex = tableMapping.tableIndex;
+  const tableIndex = mapping.tableIndex !== undefined ? mapping.tableIndex : 0;
+  if (!acts || acts.length === 0) {
+    return documentXml;
+  }
+
   const tblRegex = /<w:tbl(?:\s[^>]*)?>([\s\S]*?)<\/w:tbl>/g;
   let match;
   let curIndex = 0;
@@ -277,38 +309,84 @@ function renderActivityTableInDocumentXml(documentXml, tableMapping, activities,
     return documentXml;
   }
 
-  const headerRowIdx = tableMapping.headerRowIndex !== undefined && tableMapping.headerRowIndex >= 0
-    ? tableMapping.headerRowIndex
-    : 0;
+  // 1. Prototype row validation (Requirement 18)
+  if (mapping.prototypeRowIndex === undefined || mapping.prototypeRowIndex === null) {
+    const err = new Error("Mẫu Word thiếu cấu hình hàng mẫu hoạt động (prototypeRowIndex).");
+    err.code = "ACTIVITY_PROTOTYPE_ROW_NOT_FOUND";
+    throw err;
+  }
+  const protoRowIdx = Number(mapping.prototypeRowIndex);
+  if (!Number.isInteger(protoRowIdx) || protoRowIdx < 0 || protoRowIdx >= rows.length) {
+    const err = new Error(`Hàng mẫu prototypeRowIndex (${protoRowIdx}) không tồn tại trong bảng (tổng ${rows.length} hàng).`);
+    err.code = "ACTIVITY_PROTOTYPE_ROW_NOT_FOUND";
+    throw err;
+  }
 
-  const protoRowIdx = tableMapping.prototypeRowIndex !== undefined && tableMapping.prototypeRowIndex !== null && tableMapping.prototypeRowIndex < rows.length
-    ? tableMapping.prototypeRowIndex
-    : (rows.length > headerRowIdx + 1 ? headerRowIdx + 1 : rows.length - 1);
+  // 2. Activity region validation (Requirement 16, 17)
+  const startRowIdx = mapping.activityStartRow !== undefined && mapping.activityStartRow !== null
+    ? Number(mapping.activityStartRow)
+    : protoRowIdx;
+  const endRowIdx = mapping.activityEndRow !== undefined && mapping.activityEndRow !== null
+    ? Number(mapping.activityEndRow)
+    : protoRowIdx;
+
+  if (
+    !Number.isInteger(startRowIdx) || !Number.isInteger(endRowIdx) ||
+    startRowIdx < 0 ||
+    startRowIdx > protoRowIdx ||
+    protoRowIdx > endRowIdx ||
+    endRowIdx >= rows.length
+  ) {
+    const err = new Error(`Phạm vi hàng hoạt động không hợp lệ: start=${startRowIdx}, proto=${protoRowIdx}, end=${endRowIdx}, tổng hàng=${rows.length}.`);
+    err.code = "INVALID_ACTIVITY_REGION";
+    throw err;
+  }
 
   const prototypeRowXml = rows[protoRowIdx].fullXml;
+  const protoCells = parseRowCells(prototypeRowXml);
 
-  // Header rows to preserve
-  const headerRowsXml = rows.slice(0, protoRowIdx).map(r => r.fullXml);
-
-  // Identify trailing rows to preserve (signature rows or rows after last activity row)
-  const trailingRows = [];
-  let firstSignatureIdx = -1;
-  for (let i = protoRowIdx + 1; i < rows.length; i++) {
-    if (rows[i].isSignature) {
-      firstSignatureIdx = i;
-      break;
+  // 3. vMerge safety check (Requirement 21)
+  for (const cell of protoCells) {
+    const tcPr = cell.templates.tcPr || "";
+    const vMergeMatch = tcPr.match(/<w:vMerge(?:\s[^>]*)?\/?>/i);
+    if (vMergeMatch) {
+      const vMergeTag = vMergeMatch[0];
+      const isRestart = /w:val="restart"/i.test(vMergeTag);
+      if (!isRestart) {
+        const err = new Error("Hàng mẫu hoạt động chứa ô gộp dọc tiếp diễn (vMerge continuation), không thể nhân bản an toàn.");
+        err.code = "UNSAFE_PROTOTYPE_MERGE";
+        throw err;
+      }
     }
   }
 
-  if (firstSignatureIdx !== -1) {
-    for (let i = firstSignatureIdx; i < rows.length; i++) {
-      trailingRows.push(rows[i].fullXml);
-    }
+  // 4. Logical GridSpan check (Requirement 22)
+  const colMapping = mapping.columnMapping || mapping;
+  const teacherCol = mapping.teacherColumn !== undefined
+    ? mapping.teacherColumn
+    : (colMapping.teacherActions !== undefined ? colMapping.teacherActions : (colMapping.teacherActivity !== undefined ? colMapping.teacherActivity : 0));
+  const studentCol = mapping.studentColumn !== undefined
+    ? mapping.studentColumn
+    : (colMapping.studentActions !== undefined ? colMapping.studentActions : (colMapping.studentActivity !== undefined ? colMapping.studentActivity : 1));
+
+  const teacherCellIdx = protoCells.findIndex(c => c.logicalStart <= teacherCol && c.logicalEnd >= teacherCol);
+  const studentCellIdx = protoCells.findIndex(c => c.logicalStart <= studentCol && c.logicalEnd >= studentCol);
+
+  if (teacherCellIdx === -1 || studentCellIdx === -1 || teacherCellIdx === studentCellIdx) {
+    const err = new Error(`Cột giáo viên (logical ${teacherCol}) và cột học sinh (logical ${studentCol}) ánh xạ vào cùng một ô hoặc không tồn tại.`);
+    err.code = "AMBIGUOUS_ACTIVITY_COLUMN_MAPPING";
+    throw err;
   }
 
-  // Generate new activity rows
-  const newActivityRowsXml = activities.map(act => {
-    return generateActivityRowXml(prototypeRowXml, act, tableMapping, options);
+  // 5. Header rows before activityStartRow to preserve (Requirement 19)
+  const headerRowsXml = rows.slice(0, startRowIdx).map(r => r.fullXml);
+
+  // 6. Trailing rows after activityEndRow to preserve (Requirement 20)
+  const trailingRowsXml = rows.slice(endRowIdx + 1).map(r => r.fullXml);
+
+  // 7. Generate new activity rows
+  const newActivityRowsXml = acts.map(act => {
+    return generateActivityRowXml(prototypeRowXml, act, mapping, options);
   });
 
   // Extract table properties (<w:tblPr>...</w:tblPr> and <w:tblGrid>...</w:tblGrid>)
@@ -318,7 +396,7 @@ function renderActivityTableInDocumentXml(documentXml, tableMapping, activities,
     tblPrAndGrid = targetMatch.innerXml.substring(0, firstTrIdx);
   }
 
-  const updatedTableInnerXml = `${tblPrAndGrid}${headerRowsXml.join("")}${newActivityRowsXml.join("")}${trailingRows.join("")}`;
+  const updatedTableInnerXml = `${tblPrAndGrid}${headerRowsXml.join("")}${newActivityRowsXml.join("")}${trailingRowsXml.join("")}`;
   const updatedTableXml = `<w:tbl>${updatedTableInnerXml}</w:tbl>`;
 
   return documentXml.substring(0, targetMatch.startIndex) + updatedTableXml + documentXml.substring(targetMatch.endIndex);

@@ -267,11 +267,57 @@ function replaceSemanticLabelsInParagraph(pXml, labelReplacements) {
   return modifiedXml;
 }
 
+/**
+ * Parses all <w:p> elements across document.xml using the exact same counting model as TemplateStructureDetector.
+ * @param {string} documentXml 
+ * @returns {Array<{index: number, startIndex: number, endIndex: number, rawXml: string, innerXml: string, text: string}>}
+ */
+function parseDocumentParagraphs(documentXml) {
+  if (!documentXml) return [];
+  const paragraphs = [];
+  const pRegex = /<w:p(?:\s[^>]*)?>([\s\S]*?)<\/w:p>/g;
+  let match;
+  let index = 0;
+  while ((match = pRegex.exec(documentXml)) !== null) {
+    const rawXml = match[0];
+    const innerXml = match[1];
+    let text = "";
+    const tRegex = /<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g;
+    let tMatch;
+    while ((tMatch = tRegex.exec(innerXml)) !== null) {
+      text += unescapeXml(tMatch[1]);
+    }
+    paragraphs.push({
+      index: index++,
+      startIndex: match.index,
+      endIndex: match.index + rawXml.length,
+      rawXml,
+      innerXml,
+      text: text.trim()
+    });
+  }
+  return paragraphs;
+}
+
+/**
+ * Locates a paragraph in document.xml by its 0-indexed position as counted by TemplateStructureDetector.
+ * @param {string} documentXml 
+ * @param {number} targetIndex 
+ * @returns {{index: number, startIndex: number, endIndex: number, rawXml: string, innerXml: string, text: string}|null}
+ */
+function locateDocumentParagraphByAnalysisIndex(documentXml, targetIndex) {
+  if (targetIndex === undefined || targetIndex === null || targetIndex < 0) return null;
+  const paras = parseDocumentParagraphs(documentXml);
+  return paras[targetIndex] || null;
+}
+
 module.exports = {
   escapeXml,
   unescapeXml,
   formatTextForOoxmlRun,
   extractRunsFromParagraph,
   replacePlaceholdersInParagraph,
-  replaceSemanticLabelsInParagraph
+  replaceSemanticLabelsInParagraph,
+  parseDocumentParagraphs,
+  locateDocumentParagraphByAnalysisIndex
 };

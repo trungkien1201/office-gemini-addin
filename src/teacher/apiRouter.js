@@ -970,6 +970,13 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             filename: tpl.name,
             manualOverrides
           });
+          const fileHash = crypto.createHash("sha256").update(buffer).digest("hex");
+          analysis.mappingConfirmation = {
+            confirmed: true,
+            confirmedAt: new Date().toISOString(),
+            templateFileHash: fileHash,
+            analyzerVersion: analysis.analyzerVersion || WORD_TEMPLATE_ANALYZER_VERSION
+          };
           const updated = db.updateSubjectTemplate(id, { analyzed: analysis });
           return sendJson(res, 200, { success: true, template: updated, analysis });
         } catch (err) {
@@ -1652,7 +1659,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           qaStatus: planRecord.qa_status,
           qaWarnings: planRecord.qaWarnings,
           freshness,
-          docxArtifactPath: planRecord.docx_artifact_path,
+          hasRenderedDocx: Boolean(planRecord.docx_artifact_path && fs.existsSync(planRecord.docx_artifact_path)),
           createdAt: planRecord.created_at,
           updatedAt: planRecord.updated_at
         });
@@ -1664,12 +1671,14 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         try {
           const body = req.body || {};
           const approvedQaReview = body.approvedQaReview === true;
-          const includeSourceReferences = body.includeSourceReferences !== false;
+          const approvedTemplateMapping = body.approvedTemplateMapping === true;
+          const includeSourceReferences = body.includeSourceReferences === true;
           const regenerate = body.regenerate === true;
           const semester = body.semester;
 
           const result = await renderGeneratedLessonPlanDocx(id, {
             approvedQaReview,
+            approvedTemplateMapping,
             includeSourceReferences,
             regenerate,
             semester,
@@ -1680,7 +1689,6 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           return sendJson(res, 200, {
             success: true,
             cached: Boolean(result.cached),
-            docxArtifactPath: result.docxArtifactPath,
             renderMetadata: result.renderMetadata,
             qa: result.qa,
             downloadUrl: `/api/teacher/schedule-items/${id}/rendered-docx/download`
@@ -1690,8 +1698,10 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           let status = 500;
           if (code === "SCHEDULE_ITEM_NOT_FOUND" || code === "LESSON_PLAN_NOT_FOUND") {
             status = 404;
-          } else if (code === "QA_REVIEW_REQUIRED" || code === "TEMPLATE_NOT_FOUND" || code === "TEMPLATE_GRADE_MISMATCH" || code === "TEMPLATE_STALE" || code === "TEMPLATE_FILE_MISSING" || code === "INVALID_ARGUMENT") {
+          } else if (code === "QA_REVIEW_REQUIRED" || code === "TEMPLATE_MAPPING_REVIEW_REQUIRED" || code === "LESSON_PLAN_QA_FAILED" || code === "TEMPLATE_NOT_FOUND" || code === "TEMPLATE_GRADE_MISMATCH" || code === "TEMPLATE_STALE" || code === "TEMPLATE_FILE_MISSING" || code === "TEMPLATE_FILE_OUTSIDE_STORAGE" || code === "INVALID_ARGUMENT") {
             status = 400;
+          } else if (code === "PLAN_STALE") {
+            status = 409;
           } else if (code === "RENDER_QA_FAILED") {
             status = 422;
           }
@@ -1714,8 +1724,17 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             return sendJson(res, 404, { error: "Chưa có file Word đã xuất cho tiết dạy này.", code: "RENDERED_FILE_NOT_FOUND" });
           }
 
-          if (!isPathInside(storage.root, glp.docx_artifact_path)) {
-            return sendJson(res, 403, { error: "Đường dẫn file Word không hợp lệ.", code: "FORBIDDEN" });
+          if (!isPathInside(storage.paths.lessonPlans, glp.docx_artifact_path)) {
+            return sendJson(res, 403, { error: "Đường dẫn file Word không hợp lệ hoặc nằm ngoài thư mục lưu trữ giáo án.", code: "FORBIDDEN" });
+          }
+
+          const freshness = await checkRenderedDocxFreshness(id, db, storage);
+          if (freshness.isStale) {
+            return sendJson(res, 409, {
+              error: `Tệp giáo án đã cũ (${freshness.reason}). Vui lòng tạo lại tệp giáo án trước khi tải xuống.`,
+              code: "RENDERED_DOCX_STALE",
+              reason: freshness.reason
+            });
           }
 
           const filename = (glp.renderMetadata && glp.renderMetadata.filename) || path.basename(glp.docx_artifact_path);
@@ -1729,14 +1748,14 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         } else {
           const freshness = await checkRenderedDocxFreshness(id, db, storage);
           const glp = freshness.glp || db.getGeneratedLessonPlanByScheduleItem(id);
+          const hasArtifact = Boolean(glp && glp.docx_artifact_path && fs.existsSync(glp.docx_artifact_path));
           return sendJson(res, 200, {
             success: true,
-            exists: !freshness.isStale && Boolean(freshness.docxArtifactPath),
+            exists: !freshness.isStale && hasArtifact,
             isStale: freshness.isStale,
             reason: freshness.reason || null,
             renderMetadata: freshness.renderMetadata || (glp ? glp.renderMetadata : null),
-            docxArtifactPath: (glp && glp.docx_artifact_path) || null,
-            downloadUrl: (glp && glp.docx_artifact_path && fs.existsSync(glp.docx_artifact_path))
+            downloadUrl: (!freshness.isStale && hasArtifact)
               ? `/api/teacher/schedule-items/${id}/rendered-docx/download`
               : null
           });

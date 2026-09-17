@@ -2252,18 +2252,27 @@ class TeacherDatabase {
     return this.saveGeneratedLessonPlan(data);
   }
 
-  updateGeneratedLessonPlanDocx(idOrScheduleItemId, { docxArtifactPath, renderMetadata } = {}) {
+  updateGeneratedLessonPlanDocx(idOrScheduleItemId, docxArtifactPathOrOptions = {}, maybeRenderMetadata) {
+    let docxArtifactPath = null;
+    let renderMetadata = null;
+
+    if (typeof docxArtifactPathOrOptions === "string" || docxArtifactPathOrOptions === null) {
+      docxArtifactPath = docxArtifactPathOrOptions;
+      renderMetadata = maybeRenderMetadata;
+    } else if (docxArtifactPathOrOptions && typeof docxArtifactPathOrOptions === "object") {
+      docxArtifactPath = docxArtifactPathOrOptions.docxArtifactPath;
+      renderMetadata = docxArtifactPathOrOptions.renderMetadata;
+    }
+
     const metaStr = renderMetadata !== undefined
       ? (typeof renderMetadata === "string" ? renderMetadata : JSON.stringify(renderMetadata))
       : null;
-    const now = new Date().toISOString();
     return this.db.prepare(`
       UPDATE generated_lesson_plans
       SET docx_artifact_path = ?,
-          docx_render_metadata_json = ?,
-          updated_at = ?
+          docx_render_metadata_json = ?
       WHERE id = ? OR schedule_item_id = ?
-    `).run(docxArtifactPath || null, metaStr, now, idOrScheduleItemId, idOrScheduleItemId);
+    `).run(docxArtifactPath || null, metaStr, idOrScheduleItemId, idOrScheduleItemId);
   }
 
   getGeneratedLessonPlan(id) {

@@ -3,6 +3,9 @@
 const fs = require("fs");
 const crypto = require("crypto");
 const { isTemplateAnalysisStale } = require("../word-template/wordTemplateAnalyzer");
+const { checkGeneratedPlanFreshness } = require("../lesson-plan");
+
+const WORD_RENDERER_VERSION = "1.0.0";
 
 function sha256(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
@@ -37,7 +40,46 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
     return { isStale: true, reason: "NO_RENDER_METADATA", glp };
   }
 
-  // 1. Check plan integrity
+  // 1. Check renderer version (Requirement 31)
+  if (meta.rendererVersion && meta.rendererVersion !== WORD_RENDERER_VERSION) {
+    return {
+      isStale: true,
+      reason: "RENDERER_VERSION_CHANGED",
+      recordedRendererVersion: meta.rendererVersion,
+      currentRendererVersion: WORD_RENDERER_VERSION,
+      glp
+    };
+  }
+
+  // 2. Check generated plan ID / updated_at (Requirement 33)
+  if (meta.generatedPlanId && meta.generatedPlanId !== glp.id) {
+    return {
+      isStale: true,
+      reason: "PLAN_MODIFIED",
+      glp
+    };
+  }
+  if (meta.generatedPlanUpdatedAt && meta.generatedPlanUpdatedAt !== glp.updated_at) {
+    return {
+      isStale: true,
+      reason: "PLAN_MODIFIED",
+      glp
+    };
+  }
+
+  // 3. Check plan grounding freshness using checkGeneratedPlanFreshness (Requirement 2)
+  const scheduleItem = db.getScheduleItem ? db.getScheduleItem(scheduleItemId) : null;
+  const planFreshness = checkGeneratedPlanFreshness(db, glp.plan, scheduleItem);
+  if (planFreshness && planFreshness.isStale) {
+    return {
+      isStale: true,
+      reason: "PLAN_STALE",
+      details: planFreshness,
+      glp
+    };
+  }
+
+  // 4. Check plan hash integrity
   const planRaw = typeof glp.plan === "object" ? JSON.stringify(glp.plan) : (glp.plan_json || "{}");
   const currentPlanHash = sha256(Buffer.from(planRaw, "utf8"));
   if (meta.planHash && meta.planHash !== currentPlanHash) {
@@ -50,7 +92,7 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
     };
   }
 
-  // 2. Check template assignment
+  // 5. Check template assignment
   const template = db.getSubjectTemplateBySubject(glp.subject, glp.grade);
   if (!template) {
     return { isStale: true, reason: "TEMPLATE_MISSING", glp };
