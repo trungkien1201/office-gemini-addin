@@ -12,8 +12,7 @@ const { checkGeneratedPlanFreshness } = require("../lesson-plan");
 const { editDocumentXml } = require("./ooxmlDocumentEditor");
 const { validateRenderedDocx, sha256 } = require("./wordRenderQa");
 const { checkRenderedDocxFreshness } = require("./wordRenderFreshness");
-
-const WORD_RENDERER_VERSION = "1.0.0";
+const { WORD_RENDERER_VERSION } = require("./constants");
 
 /**
  * High-fidelity OOXML Lesson Plan Renderer.
@@ -66,22 +65,24 @@ async function renderGeneratedLessonPlanDocx(scheduleItemId, options = {}) {
     throw err;
   }
 
-  // 2. Check QA status gate (Requirements 3 & 4)
-  const qaStatus = (glp.qa_status || "passed").toLowerCase();
-  if (qaStatus === "failed" || qaStatus === "error") {
-    const err = new Error("Giáo án không đạt chất lượng (QA failed/error) và không thể xuất file Word.");
-    err.code = "LESSON_PLAN_QA_FAILED";
-    err.qaStatus = qaStatus;
-    throw err;
-  }
+  // 2. Strict QA status allowlist (Requirements 5 & 6)
+  const rawQaStatus = glp.qa_status;
+  const qaStatus = typeof rawQaStatus === "string" ? rawQaStatus.toLowerCase() : rawQaStatus;
 
-  if (qaStatus === "review") {
+  if (qaStatus === "passed") {
+    // Allowed to proceed
+  } else if (qaStatus === "review") {
     if (!options.approvedQaReview) {
       const err = new Error("Giáo án có cảnh báo QA cần duyệt trước khi xuất Word.");
       err.code = "QA_REVIEW_REQUIRED";
       err.qaWarnings = glp.qaWarnings;
       throw err;
     }
+  } else {
+    const err = new Error(`LESSON_PLAN_QA_FAILED: Giáo án có trạng thái QA '${rawQaStatus}' không được phép xuất Word. Chỉ chấp nhận 'passed' hoặc 'review'.`);
+    err.code = "LESSON_PLAN_QA_FAILED";
+    err.qaStatus = rawQaStatus;
+    throw err;
   }
 
   // 3. Resolve template
@@ -189,6 +190,7 @@ async function renderGeneratedLessonPlanDocx(scheduleItemId, options = {}) {
 
   // 9. Edit document.xml (Requirements 8, 9, 10, 11, 12, 13, 14, 15, 16, 21, 22, 23)
   const includeSourceReferences = Boolean(options.includeSourceReferences); // Default false (Requirement 24)
+  const editorWarnings = [];
   const updatedDocXml = editDocumentXml(origDocXml, {
     plan,
     scheduleItem,
@@ -198,7 +200,8 @@ async function renderGeneratedLessonPlanDocx(scheduleItemId, options = {}) {
       semester: options.semester,
       weekNumber: scheduleItem.week_number,
       periodNumber: scheduleItem.period_number,
-      date: scheduleItem.date
+      date: scheduleItem.date,
+      warnings: editorWarnings
     }
   });
 
@@ -222,6 +225,13 @@ async function renderGeneratedLessonPlanDocx(scheduleItemId, options = {}) {
 
   // 12. Run QA validation on rendered buffer (Requirements 25, 26, 27, 28, 29, 30)
   const qaResult = await validateRenderedDocx(renderedBuf, origBuf, analysis, plan);
+  if (editorWarnings.length > 0) {
+    for (const w of editorWarnings) {
+      if (!qaResult.warnings.includes(w)) {
+        qaResult.warnings.push(w);
+      }
+    }
+  }
   if (!qaResult.passed) {
     const err = new Error(`Render QA thất bại: ${qaResult.errors.join("; ")}`);
     err.code = "RENDER_QA_FAILED";

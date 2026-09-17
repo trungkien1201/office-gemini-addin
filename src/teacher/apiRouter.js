@@ -1748,14 +1748,26 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         } else {
           const freshness = await checkRenderedDocxFreshness(id, db, storage);
           const glp = freshness.glp || db.getGeneratedLessonPlanByScheduleItem(id);
-          const hasArtifact = Boolean(glp && glp.docx_artifact_path && fs.existsSync(glp.docx_artifact_path));
+          const isInside = Boolean(glp && glp.docx_artifact_path && isPathInside(storage.paths.lessonPlans, glp.docx_artifact_path));
+          const hasArtifact = Boolean(glp && glp.docx_artifact_path && isInside && fs.existsSync(glp.docx_artifact_path));
+          const isStale = freshness.isStale || !isInside;
+          const reason = (!isInside && glp && glp.docx_artifact_path)
+            ? "RENDERED_FILE_OUTSIDE_STORAGE"
+            : (freshness.reason || null);
+
+          let safeMeta = freshness.renderMetadata || (glp ? glp.renderMetadata : null);
+          if (safeMeta && typeof safeMeta === "object") {
+            safeMeta = { ...safeMeta };
+            delete safeMeta.docxArtifactPath;
+          }
+
           return sendJson(res, 200, {
             success: true,
-            exists: !freshness.isStale && hasArtifact,
-            isStale: freshness.isStale,
-            reason: freshness.reason || null,
-            renderMetadata: freshness.renderMetadata || (glp ? glp.renderMetadata : null),
-            downloadUrl: (!freshness.isStale && hasArtifact)
+            exists: !isStale && hasArtifact,
+            isStale,
+            reason,
+            renderMetadata: safeMeta,
+            downloadUrl: (!isStale && hasArtifact)
               ? `/api/teacher/schedule-items/${id}/rendered-docx/download`
               : null
           });

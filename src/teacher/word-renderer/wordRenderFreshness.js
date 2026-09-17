@@ -4,8 +4,8 @@ const fs = require("fs");
 const crypto = require("crypto");
 const { isTemplateAnalysisStale } = require("../word-template/wordTemplateAnalyzer");
 const { checkGeneratedPlanFreshness } = require("../lesson-plan");
-
-const WORD_RENDERER_VERSION = "1.0.0";
+const { WORD_RENDERER_VERSION } = require("./constants");
+const { isPathInside } = require("../utils");
 
 function sha256(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
@@ -31,6 +31,12 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
   }
 
   const docxPath = glp.docx_artifact_path;
+  if (storage && storage.paths && storage.paths.lessonPlans) {
+    if (!docxPath || !isPathInside(storage.paths.lessonPlans, docxPath)) {
+      return { isStale: true, reason: "RENDERED_FILE_OUTSIDE_STORAGE", glp };
+    }
+  }
+
   if (!docxPath || !fs.existsSync(docxPath)) {
     return { isStale: true, reason: "RENDERED_FILE_MISSING", glp };
   }
@@ -40,8 +46,17 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
     return { isStale: true, reason: "NO_RENDER_METADATA", glp };
   }
 
-  // 1. Check renderer version (Requirement 31)
-  if (meta.rendererVersion && meta.rendererVersion !== WORD_RENDERER_VERSION) {
+  // 1. Strict renderer version checks
+  if (!meta.rendererVersion || typeof meta.rendererVersion !== "string" || !meta.rendererVersion.trim()) {
+    return {
+      isStale: true,
+      reason: "RENDER_METADATA_INCOMPLETE",
+      missingField: "rendererVersion",
+      glp
+    };
+  }
+
+  if (meta.rendererVersion !== WORD_RENDERER_VERSION) {
     return {
       isStale: true,
       reason: "RENDERER_VERSION_CHANGED",
@@ -51,15 +66,40 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
     };
   }
 
-  // 2. Check generated plan ID / updated_at (Requirement 33)
-  if (meta.generatedPlanId && meta.generatedPlanId !== glp.id) {
+  // 2. Strict provenance validation
+  const requiredProvenanceFields = [
+    "rendererVersion",
+    "renderedAt",
+    "scheduleItemId",
+    "generatedPlanId",
+    "generatedPlanUpdatedAt",
+    "templateId",
+    "templateFileHash",
+    "analyzerVersion",
+    "planHash"
+  ];
+
+  for (const field of requiredProvenanceFields) {
+    if (meta[field] === undefined || meta[field] === null || meta[field] === "") {
+      return {
+        isStale: true,
+        reason: "RENDER_METADATA_INCOMPLETE",
+        missingField: field,
+        glp
+      };
+    }
+  }
+
+  // 3. Provenance equality checks
+  if (meta.scheduleItemId !== scheduleItemId) {
     return {
       isStale: true,
-      reason: "PLAN_MODIFIED",
+      reason: "SCHEDULE_ITEM_MISMATCH",
       glp
     };
   }
-  if (meta.generatedPlanUpdatedAt && meta.generatedPlanUpdatedAt !== glp.updated_at) {
+
+  if (meta.generatedPlanId !== glp.id) {
     return {
       isStale: true,
       reason: "PLAN_MODIFIED",
@@ -67,7 +107,36 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
     };
   }
 
-  // 3. Check plan grounding freshness using checkGeneratedPlanFreshness (Requirement 2)
+  if (meta.generatedPlanUpdatedAt !== glp.updated_at) {
+    return {
+      isStale: true,
+      reason: "PLAN_MODIFIED",
+      glp
+    };
+  }
+
+  // Grounding metadata consistency if present in plan
+  if (glp.plan && glp.plan.source && glp.plan.source.catalogLessonId) {
+    if (!meta.catalogLessonId || !meta.textbookId || meta.textbookIndexRevision === undefined || meta.textbookIndexRevision === null) {
+      return {
+        isStale: true,
+        reason: "RENDER_METADATA_INCOMPLETE",
+        missingField: !meta.catalogLessonId ? "catalogLessonId" : (!meta.textbookId ? "textbookId" : "textbookIndexRevision"),
+        glp
+      };
+    }
+    if (meta.catalogLessonId !== glp.plan.source.catalogLessonId) {
+      return { isStale: true, reason: "PLAN_MODIFIED", glp };
+    }
+    if (meta.textbookId !== glp.plan.source.textbookId) {
+      return { isStale: true, reason: "PLAN_MODIFIED", glp };
+    }
+    if (meta.textbookIndexRevision !== glp.plan.source.revision) {
+      return { isStale: true, reason: "PLAN_MODIFIED", glp };
+    }
+  }
+
+  // 4. Check plan grounding freshness using checkGeneratedPlanFreshness
   const scheduleItem = db.getScheduleItem ? db.getScheduleItem(scheduleItemId) : null;
   const planFreshness = checkGeneratedPlanFreshness(db, glp.plan, scheduleItem);
   if (planFreshness && planFreshness.isStale) {
@@ -79,10 +148,10 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
     };
   }
 
-  // 4. Check plan hash integrity
+  // 5. Check plan hash integrity
   const planRaw = typeof glp.plan === "object" ? JSON.stringify(glp.plan) : (glp.plan_json || "{}");
   const currentPlanHash = sha256(Buffer.from(planRaw, "utf8"));
-  if (meta.planHash && meta.planHash !== currentPlanHash) {
+  if (meta.planHash !== currentPlanHash) {
     return {
       isStale: true,
       reason: "PLAN_MODIFIED",
@@ -92,13 +161,13 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
     };
   }
 
-  // 5. Check template assignment
+  // 6. Check template assignment
   const template = db.getSubjectTemplateBySubject(glp.subject, glp.grade);
   if (!template) {
     return { isStale: true, reason: "TEMPLATE_MISSING", glp };
   }
 
-  if (meta.templateId && meta.templateId !== template.id) {
+  if (meta.templateId !== template.id) {
     return {
       isStale: true,
       reason: "TEMPLATE_CHANGED",
@@ -108,7 +177,13 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
     };
   }
 
-  // 3. Check physical template file and hash
+  // 7. Check template physical containment and file existence
+  if (storage && storage.paths && storage.paths.templates) {
+    if (!template.docx_path || !isPathInside(storage.paths.templates, template.docx_path)) {
+      return { isStale: true, reason: "TEMPLATE_FILE_OUTSIDE_STORAGE", glp, template };
+    }
+  }
+
   if (!template.docx_path || !fs.existsSync(template.docx_path)) {
     return { isStale: true, reason: "TEMPLATE_FILE_MISSING", glp, template };
   }
@@ -121,7 +196,7 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
   }
 
   const currentTplHash = sha256(tplBuf);
-  if (meta.templateFileHash && meta.templateFileHash !== currentTplHash) {
+  if (meta.templateFileHash !== currentTplHash) {
     return {
       isStale: true,
       reason: "TEMPLATE_FILE_MODIFIED",
@@ -132,7 +207,7 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
     };
   }
 
-  // 4. Check template analysis staleness
+  // 8. Check template analysis and analyzer version
   let analysis = template.analyzed;
   if (!analysis && template.analysis_json) {
     try {
@@ -143,6 +218,18 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
     try {
       analysis = typeof template.analyzed_json === "string" ? JSON.parse(template.analyzed_json) : template.analyzed_json;
     } catch (_) {}
+  }
+
+  const currentAnalyzerVersion = (analysis && (analysis.analyzerVersion || analysis.version)) || "1.1.0";
+  if (meta.analyzerVersion && meta.analyzerVersion !== currentAnalyzerVersion) {
+    return {
+      isStale: true,
+      reason: "TEMPLATE_ANALYZER_VERSION_CHANGED",
+      glp,
+      template,
+      currentAnalyzerVersion,
+      recordedAnalyzerVersion: meta.analyzerVersion
+    };
   }
 
   const analysisStale = isTemplateAnalysisStale(analysis, tplBuf);

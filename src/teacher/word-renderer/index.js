@@ -36,7 +36,10 @@ const {
 } = require("./wordRenderFreshness");
 
 const {
-  WORD_RENDERER_VERSION,
+  WORD_RENDERER_VERSION
+} = require("./constants");
+
+const {
   renderGeneratedLessonPlanDocx
 } = require("./wordTemplateRenderer");
 

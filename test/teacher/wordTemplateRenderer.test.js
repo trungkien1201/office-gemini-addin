@@ -531,8 +531,14 @@ test("Phase 8 - Scenario 18: checkRenderedDocxFreshness returns fresh when files
     templateFileHash: tplHash,
     planHash,
     rendererVersion: WORD_RENDERER_VERSION,
+    renderedAt: new Date().toISOString(),
+    scheduleItemId: itemId,
     generatedPlanId: glp.id,
-    generatedPlanUpdatedAt: glp.updated_at
+    generatedPlanUpdatedAt: glp.updated_at,
+    analyzerVersion: "1.1.0",
+    catalogLessonId: "bai-42",
+    textbookId: "sgk-toan-3-tap-2",
+    textbookIndexRevision: 1
   };
 
   db.updateGeneratedLessonPlanDocx(itemId, rendSaved.absolutePath, renderMetadata);
@@ -558,7 +564,7 @@ test("Phase 8 - Scenario 19: checkRenderedDocxFreshness flags RENDERED_FILE_MISS
     grade: 3,
     lesson_title: "Bài 1",
     plan: createSamplePlan(),
-    docx_artifact_path: path.join(tmpDir, "non_existent.docx"),
+    docx_artifact_path: path.join(storage.paths.lessonPlans, "non_existent.docx"),
     docx_render_metadata_json: { planHash: "abc" }
   });
 
@@ -599,8 +605,14 @@ test("Phase 8 - Scenario 20: checkRenderedDocxFreshness flags PLAN_MODIFIED when
     templateFileHash: tplHash,
     planHash: "old_plan_hash_123",
     rendererVersion: WORD_RENDERER_VERSION,
+    renderedAt: new Date().toISOString(),
+    scheduleItemId: itemId,
     generatedPlanId: glp.id,
-    generatedPlanUpdatedAt: glp.updated_at
+    generatedPlanUpdatedAt: glp.updated_at,
+    analyzerVersion: "1.1.0",
+    catalogLessonId: "bai-42",
+    textbookId: "sgk-toan-3-tap-2",
+    textbookIndexRevision: 1
   };
 
   db.updateGeneratedLessonPlanDocx(itemId, rendSaved.absolutePath, renderMetadata);
@@ -632,13 +644,23 @@ test("Phase 8 - Scenario 21: checkRenderedDocxFreshness flags TEMPLATE_FILE_MODI
   const { itemId, plan } = setupFreshGroundedLessonPlan(db);
   const planHash = sha256(Buffer.from(JSON.stringify(plan), "utf8"));
   const rendSaved = storage.saveRenderedDocx("GiaoAn_Toan_Test.docx", tplBuf);
+  const glp = db.getGeneratedLessonPlanByScheduleItem(itemId);
 
   db.updateGeneratedLessonPlanDocx(itemId, {
     docxArtifactPath: rendSaved.absolutePath,
     renderMetadata: {
       templateId: tplId,
       templateFileHash: "different_template_hash",
-      planHash
+      planHash,
+      rendererVersion: WORD_RENDERER_VERSION,
+      renderedAt: new Date().toISOString(),
+      scheduleItemId: itemId,
+      generatedPlanId: glp.id,
+      generatedPlanUpdatedAt: glp.updated_at,
+      analyzerVersion: "1.1.0",
+      catalogLessonId: "bai-42",
+      textbookId: "sgk-toan-3-tap-2",
+      textbookIndexRevision: 1
     }
   });
 
@@ -1583,5 +1605,551 @@ test("Phase 8.1 - Scenario 54: atomic rerender uses unique temp file and rolls b
 
   // Restore method
   db.updateGeneratedLessonPlanDocx = origUpdate;
+});
+
+// 55. Old 1.0.0 artifact triggers RENDERER_VERSION_CHANGED
+test("Phase 8.2 - Scenario 55: old 1.0.0 artifact triggers RENDERER_VERSION_CHANGED", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "p82-v10-"));
+  const db = new TeacherDatabase(":memory:");
+  const storage = new TeacherStorage(tmpDir);
+
+  const tplBuf = await createSyntheticDocx();
+  const tplSaved = storage.saveSubjectTemplateFile("Toán", "Mau_Toan_3.docx", tplBuf);
+  const analysis = await analyzeWordTemplate(tplBuf);
+
+  db.saveSubjectTemplate({
+    subject: "Toán",
+    grade_scope: "3",
+    name: "Mẫu Toán 3",
+    docx_path: tplSaved.absolutePath,
+    analyzed: analysis
+  });
+
+  const { itemId } = setupFreshGroundedLessonPlan(db);
+  const res = await renderGeneratedLessonPlanDocx(itemId, { db, storage });
+  assert.strictEqual(res.cached, false);
+
+  // Set rendererVersion to 1.0.0
+  const glp = db.getGeneratedLessonPlanByScheduleItem(itemId);
+  db.updateGeneratedLessonPlanDocx(itemId, {
+    docxArtifactPath: glp.docx_artifact_path,
+    renderMetadata: {
+      ...glp.renderMetadata,
+      rendererVersion: "1.0.0"
+    }
+  });
+
+  const freshness = await checkRenderedDocxFreshness(itemId, db, storage);
+  assert.strictEqual(freshness.isStale, true);
+  assert.strictEqual(freshness.reason, "RENDERER_VERSION_CHANGED");
+  assert.strictEqual(freshness.recordedRendererVersion, "1.0.0");
+  assert.strictEqual(freshness.currentRendererVersion, "1.1.0");
+});
+
+// 56. Missing rendererVersion in metadata triggers RENDER_METADATA_INCOMPLETE
+test("Phase 8.2 - Scenario 56: missing rendererVersion in metadata triggers RENDER_METADATA_INCOMPLETE", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "p82-nover-"));
+  const db = new TeacherDatabase(":memory:");
+  const storage = new TeacherStorage(tmpDir);
+
+  const tplBuf = await createSyntheticDocx();
+  const tplSaved = storage.saveSubjectTemplateFile("Toán", "Mau_Toan_3.docx", tplBuf);
+  const analysis = await analyzeWordTemplate(tplBuf);
+
+  db.saveSubjectTemplate({
+    subject: "Toán",
+    grade_scope: "3",
+    name: "Mẫu Toán 3",
+    docx_path: tplSaved.absolutePath,
+    analyzed: analysis
+  });
+
+  const { itemId } = setupFreshGroundedLessonPlan(db);
+  await renderGeneratedLessonPlanDocx(itemId, { db, storage });
+
+  const glp = db.getGeneratedLessonPlanByScheduleItem(itemId);
+  const metaNoVer = { ...glp.renderMetadata };
+  delete metaNoVer.rendererVersion;
+
+  db.updateGeneratedLessonPlanDocx(itemId, {
+    docxArtifactPath: glp.docx_artifact_path,
+    renderMetadata: metaNoVer
+  });
+
+  const freshness = await checkRenderedDocxFreshness(itemId, db, storage);
+  assert.strictEqual(freshness.isStale, true);
+  assert.strictEqual(freshness.reason, "RENDER_METADATA_INCOMPLETE");
+  assert.strictEqual(freshness.missingField, "rendererVersion");
+});
+
+// 57. Incomplete render provenance triggers RENDER_METADATA_INCOMPLETE
+test("Phase 8.2 - Scenario 57: incomplete render provenance triggers RENDER_METADATA_INCOMPLETE", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "p82-prov-"));
+  const db = new TeacherDatabase(":memory:");
+  const storage = new TeacherStorage(tmpDir);
+
+  const tplBuf = await createSyntheticDocx();
+  const tplSaved = storage.saveSubjectTemplateFile("Toán", "Mau_Toan_3.docx", tplBuf);
+  const analysis = await analyzeWordTemplate(tplBuf);
+
+  db.saveSubjectTemplate({
+    subject: "Toán",
+    grade_scope: "3",
+    name: "Mẫu Toán 3",
+    docx_path: tplSaved.absolutePath,
+    analyzed: analysis
+  });
+
+  const { itemId } = setupFreshGroundedLessonPlan(db);
+  await renderGeneratedLessonPlanDocx(itemId, { db, storage });
+
+  const glp = db.getGeneratedLessonPlanByScheduleItem(itemId);
+
+  // Missing planHash
+  const metaNoHash = { ...glp.renderMetadata };
+  delete metaNoHash.planHash;
+  db.updateGeneratedLessonPlanDocx(itemId, {
+    docxArtifactPath: glp.docx_artifact_path,
+    renderMetadata: metaNoHash
+  });
+
+  let freshness = await checkRenderedDocxFreshness(itemId, db, storage);
+  assert.strictEqual(freshness.isStale, true);
+  assert.strictEqual(freshness.reason, "RENDER_METADATA_INCOMPLETE");
+  assert.strictEqual(freshness.missingField, "planHash");
+
+  // Missing analyzerVersion
+  const metaNoAnalyzer = { ...glp.renderMetadata, planHash: "somehash" };
+  delete metaNoAnalyzer.analyzerVersion;
+  db.updateGeneratedLessonPlanDocx(itemId, {
+    docxArtifactPath: glp.docx_artifact_path,
+    renderMetadata: metaNoAnalyzer
+  });
+
+  freshness = await checkRenderedDocxFreshness(itemId, db, storage);
+  assert.strictEqual(freshness.isStale, true);
+  assert.strictEqual(freshness.reason, "RENDER_METADATA_INCOMPLETE");
+  assert.strictEqual(freshness.missingField, "analyzerVersion");
+});
+
+// 58. Strict QA allowlist: qa_status="pending" blocked even with approvedQaReview: true
+test("Phase 8.2 - Scenario 58: strict QA allowlist: qa_status='pending' blocked even with approvedQaReview: true", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "p82-qapend-"));
+  const db = new TeacherDatabase(":memory:");
+  const storage = new TeacherStorage(tmpDir);
+
+  const tplBuf = await createSyntheticDocx();
+  const tplSaved = storage.saveSubjectTemplateFile("Toán", "Mau_Toan_3.docx", tplBuf);
+  const analysis = await analyzeWordTemplate(tplBuf);
+
+  db.saveSubjectTemplate({
+    subject: "Toán",
+    grade_scope: "3",
+    name: "Mẫu Toán 3",
+    docx_path: tplSaved.absolutePath,
+    analyzed: analysis
+  });
+
+  const { itemId } = setupFreshGroundedLessonPlan(db, {
+    qa_status: "pending"
+  });
+
+  await assert.rejects(
+    async () => {
+      await renderGeneratedLessonPlanDocx(itemId, { db, storage, approvedQaReview: true });
+    },
+    (err) => {
+      assert.strictEqual(err.code, "LESSON_PLAN_QA_FAILED");
+      return true;
+    }
+  );
+});
+
+// 59. Strict QA allowlist: qa_status=null or "unknown_status" blocked with LESSON_PLAN_QA_FAILED
+test("Phase 8.2 - Scenario 59: strict QA allowlist: qa_status=null or unknown string blocked with LESSON_PLAN_QA_FAILED", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "p82-qanull-"));
+  const db = new TeacherDatabase(":memory:");
+  const storage = new TeacherStorage(tmpDir);
+
+  const tplBuf = await createSyntheticDocx();
+  const tplSaved = storage.saveSubjectTemplateFile("Toán", "Mau_Toan_3.docx", tplBuf);
+  const analysis = await analyzeWordTemplate(tplBuf);
+
+  db.saveSubjectTemplate({
+    subject: "Toán",
+    grade_scope: "3",
+    name: "Mẫu Toán 3",
+    docx_path: tplSaved.absolutePath,
+    analyzed: analysis
+  });
+
+  // Null QA status
+  const { itemId: idNull } = setupFreshGroundedLessonPlan(db);
+  db.db.prepare("UPDATE generated_lesson_plans SET qa_status = NULL WHERE schedule_item_id = ?").run(idNull);
+
+  await assert.rejects(
+    async () => {
+      await renderGeneratedLessonPlanDocx(idNull, { db, storage, approvedQaReview: true });
+    },
+    (err) => {
+      assert.strictEqual(err.code, "LESSON_PLAN_QA_FAILED");
+      return true;
+    }
+  );
+
+  // Unknown QA status
+  const { itemId: idUnknown } = setupFreshGroundedLessonPlan(db);
+  db.db.prepare("UPDATE generated_lesson_plans SET qa_status = 'something_else' WHERE schedule_item_id = ?").run(idUnknown);
+
+  await assert.rejects(
+    async () => {
+      await renderGeneratedLessonPlanDocx(idUnknown, { db, storage, approvedQaReview: true });
+    },
+    (err) => {
+      assert.strictEqual(err.code, "LESSON_PLAN_QA_FAILED");
+      return true;
+    }
+  );
+});
+
+// 60. Freshness path containment: artifact outside storage.paths.lessonPlans returns RENDERED_FILE_OUTSIDE_STORAGE
+test("Phase 8.2 - Scenario 60: artifact outside storage.paths.lessonPlans returns RENDERED_FILE_OUTSIDE_STORAGE", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "p82-cont-"));
+  const db = new TeacherDatabase(":memory:");
+  const storage = new TeacherStorage(tmpDir);
+
+  const tplBuf = await createSyntheticDocx();
+  const tplSaved = storage.saveSubjectTemplateFile("Toán", "Mau_Toan_3.docx", tplBuf);
+  const analysis = await analyzeWordTemplate(tplBuf);
+
+  db.saveSubjectTemplate({
+    subject: "Toán",
+    grade_scope: "3",
+    name: "Mẫu Toán 3",
+    docx_path: tplSaved.absolutePath,
+    analyzed: analysis
+  });
+
+  const { itemId } = setupFreshGroundedLessonPlan(db);
+  await renderGeneratedLessonPlanDocx(itemId, { db, storage });
+
+  const glp = db.getGeneratedLessonPlanByScheduleItem(itemId);
+
+  // Test prefix attack: e.g. path.join(storage.paths.lessonPlans + "-evil", "a.docx")
+  const evilDir = storage.paths.lessonPlans + "-evil";
+  fs.mkdirSync(evilDir, { recursive: true });
+  const evilFile = path.join(evilDir, "a.docx");
+  fs.writeFileSync(evilFile, "evil");
+
+  db.updateGeneratedLessonPlanDocx(itemId, {
+    docxArtifactPath: evilFile,
+    renderMetadata: glp.renderMetadata
+  });
+
+  const freshness = await checkRenderedDocxFreshness(itemId, db, storage);
+  assert.strictEqual(freshness.isStale, true);
+  assert.strictEqual(freshness.reason, "RENDERED_FILE_OUTSIDE_STORAGE");
+});
+
+// 61. Freshness template path containment: template outside storage.paths.templates returns TEMPLATE_FILE_OUTSIDE_STORAGE
+test("Phase 8.2 - Scenario 61: template outside storage.paths.templates returns TEMPLATE_FILE_OUTSIDE_STORAGE", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "p82-tplcont-"));
+  const db = new TeacherDatabase(":memory:");
+  const storage = new TeacherStorage(tmpDir);
+
+  const tplBuf = await createSyntheticDocx();
+  // Save template in evil prefix dir outside storage.paths.templates
+  const evilDir = storage.paths.templates + "-evil";
+  fs.mkdirSync(evilDir, { recursive: true });
+  const evilTpl = path.join(evilDir, "fake.docx");
+  fs.writeFileSync(evilTpl, tplBuf);
+
+  const analysis = await analyzeWordTemplate(tplBuf);
+
+  const tpl = db.saveSubjectTemplate({
+    subject: "Toán",
+    grade_scope: "3",
+    name: "Mẫu Toán 3",
+    docx_path: evilTpl,
+    analyzed: analysis
+  });
+
+  const { itemId, plan } = setupFreshGroundedLessonPlan(db);
+  const planHash = sha256(Buffer.from(JSON.stringify(plan), "utf8"));
+
+  const rendSaved = storage.saveRenderedDocx("GiaoAn_Toan_Test.docx", tplBuf);
+  const glp = db.getGeneratedLessonPlanByScheduleItem(itemId);
+  db.updateGeneratedLessonPlanDocx(itemId, {
+    docxArtifactPath: rendSaved.absolutePath,
+    renderMetadata: {
+      templateId: tpl.id,
+      templateFileHash: sha256(tplBuf),
+      planHash,
+      rendererVersion: "1.1.0",
+      renderedAt: new Date().toISOString(),
+      scheduleItemId: itemId,
+      generatedPlanId: glp.id,
+      generatedPlanUpdatedAt: glp.updated_at,
+      analyzerVersion: "1.1.0",
+      catalogLessonId: "bai-42",
+      textbookId: "sgk-toan-3-tap-2",
+      textbookIndexRevision: 1
+    }
+  });
+
+  const freshness = await checkRenderedDocxFreshness(itemId, db, storage);
+  assert.strictEqual(freshness.isStale, true);
+  assert.strictEqual(freshness.reason, "TEMPLATE_FILE_OUTSIDE_STORAGE");
+});
+
+// 62. Section IV followed by signature table preserves signature table intact
+test("Phase 8.2 - Scenario 62: normal section replacement does not cross table boundaries; Section IV followed by signature table preserves signature table intact", async () => {
+  const bodyWithSigTable = `
+    <w:p><w:r><w:t>KẾ HOẠCH BÀI DẠY</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Môn: {mon}</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Bài: {ten_bai}</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Lớp: {lop}</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Thời lượng: {thoi_luong}</w:t></w:r></w:p>
+    <w:p><w:r><w:t>I. YÊU CẦU CẦN ĐẠT</w:t></w:r></w:p>
+    <w:p><w:r><w:t>{yeu_cau_can_dat}</w:t></w:r></w:p>
+    <w:p><w:r><w:t>II. ĐỒ DÙNG DẠY HỌC</w:t></w:r></w:p>
+    <w:p><w:r><w:t>{do_dung_day_hoc}</w:t></w:r></w:p>
+    <w:p><w:r><w:t>III. CÁC HOẠT ĐỘNG DẠY HỌC</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:trPr><w:tblHeader/></w:trPr>
+        <w:tc><w:p><w:r><w:t>Hoạt động của giáo viên</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Hoạt động của học sinh</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>GV nêu vấn đề và hướng dẫn</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>HS quan sát và thảo luận</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:p><w:r><w:t>IV. ĐIỀU CHỈNH SAU BÀI DẠY</w:t></w:r></w:p>
+    <w:p><w:r><w:t>{dieu_chinh_sau_bai_day}</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Tổ trưởng chuyên môn ký duyệt</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Giáo viên bộ môn soạn bài</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  `;
+
+  const tplBuf = await createSyntheticDocx({ bodyXml: bodyWithSigTable });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "p82-sig-"));
+  const db = new TeacherDatabase(":memory:");
+  const storage = new TeacherStorage(tmpDir);
+
+  const tplSaved = storage.saveSubjectTemplateFile("Toán", "Mau_Toan_3.docx", tplBuf);
+  const analysis = await analyzeWordTemplate(tplBuf);
+
+  db.saveSubjectTemplate({
+    subject: "Toán",
+    grade_scope: "3",
+    name: "Mẫu Toán 3",
+    docx_path: tplSaved.absolutePath,
+    analyzed: analysis
+  });
+
+  const { itemId } = setupFreshGroundedLessonPlan(db, {
+    plan: {
+      adjustmentsAfterLesson: "Cần cho học sinh làm thêm bài tập 3 trong tiết ôn tập."
+    }
+  });
+
+  const result = await renderGeneratedLessonPlanDocx(itemId, { db, storage, approvedTemplateMapping: true });
+  assert.strictEqual(result.success, true);
+
+  const rendZip = await JSZip.loadAsync(fs.readFileSync(result.docxArtifactPath));
+  const rendDocXml = await rendZip.file("word/document.xml").async("text");
+
+  // Verify IV heading preserved
+  assert.ok(rendDocXml.includes("IV. ĐIỀU CHỈNH SAU BÀI DẠY"));
+  // Verify adjustment body replaced
+  assert.ok(rendDocXml.includes("Cần cho học sinh làm thêm bài tập 3 trong tiết ôn tập."));
+  // Verify table and signature text intact
+  assert.ok(rendDocXml.includes("<w:tbl>"));
+  assert.ok(rendDocXml.includes("Tổ trưởng chuyên môn ký duyệt"));
+  assert.ok(rendDocXml.includes("Giáo viên bộ môn soạn bài"));
+
+  const qa = await validateRenderedDocx(fs.readFileSync(result.docxArtifactPath), tplBuf);
+  assert.strictEqual(qa.passed, true);
+});
+
+// 63. Section I or II with intentional table is preserved
+test("Phase 8.2 - Scenario 63: section I or II with intentional table is preserved", async () => {
+  const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>I. YÊU CẦU CẦN ĐẠT</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Nội dung cũ cần thay thế</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Bảng tiêu chí đánh giá năng lực</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:p><w:r><w:t>II. ĐỒ DÙNG DẠY HỌC</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Đồ dùng cũ</w:t></w:r></w:p>
+  </w:body>
+</w:document>`;
+
+  const mapping = {
+    requirementsSection: { startParagraphIndex: 0, endParagraphIndex: 3 }
+  };
+
+  const plan = createSamplePlan();
+  const updatedXml = editDocumentXml(docXml, { plan, analysis: { mappings: mapping } });
+
+  // Verify requirements content was inserted
+  assert.ok(updatedXml.includes("1. Về năng lực:"));
+  // Verify rubric table was NOT deleted or mangled
+  assert.ok(updatedXml.includes("<w:tbl>"));
+  assert.ok(updatedXml.includes("Bảng tiêu chí đánh giá năng lực"));
+  assert.ok(updatedXml.includes("</w:tbl>"));
+});
+
+// 64. Homework not silently dropped: inserts before Section IV or returns HOMEWORK_NOT_RENDERED warning
+test("Phase 8.2 - Scenario 64: homework not silently dropped: inserts before Section IV or returns HOMEWORK_NOT_RENDERED warning", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "p82-hw-"));
+  const db = new TeacherDatabase(":memory:");
+  const storage = new TeacherStorage(tmpDir);
+
+  const tplBuf = await createSyntheticDocx();
+  const tplSaved = storage.saveSubjectTemplateFile("Toán", "Mau_Toan_3.docx", tplBuf);
+  const analysis = await analyzeWordTemplate(tplBuf);
+
+  db.saveSubjectTemplate({
+    subject: "Toán",
+    grade_scope: "3",
+    name: "Mẫu Toán 3",
+    docx_path: tplSaved.absolutePath,
+    analyzed: analysis
+  });
+
+  const { itemId } = setupFreshGroundedLessonPlan(db, {
+    plan: {
+      homework: "Về nhà làm bài tập 1, 2 trong vở bài tập Toán trang 45."
+    }
+  });
+
+  const result = await renderGeneratedLessonPlanDocx(itemId, { db, storage });
+  assert.strictEqual(result.success, true);
+
+  const rendZip = await JSZip.loadAsync(fs.readFileSync(result.docxArtifactPath));
+  const rendDocXml = await rendZip.file("word/document.xml").async("text");
+
+  // Verify homework is rendered before Section IV
+  assert.ok(rendDocXml.includes("Bài tập về nhà:"));
+  assert.ok(rendDocXml.includes("Về nhà làm bài tập 1, 2 trong vở bài tập Toán trang 45."));
+});
+
+// 65. OPC relationship resolution: ../customXml/item1.xml resolves cleanly and passes when present, fails when missing
+test("Phase 8.2 - Scenario 65: OPC relationship resolution: ../customXml/item1.xml resolves cleanly and passes when present, fails when missing", async () => {
+  const origBuf = await createSyntheticDocx({
+    bodyXml: '<w:p><w:r><w:t>Văn bản mẫu không có thẻ giữ chỗ</w:t></w:r></w:p>'
+  });
+
+  // Create template with customXml and relationships
+  const origWithCustomXml = await JSZip.loadAsync(origBuf);
+  origWithCustomXml.file("customXml/item1.xml", "<customXmlRoot/>");
+  origWithCustomXml.file("word/_rels/document.xml.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdCustom" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>
+  <Relationship Id="rIdExt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://moet.gov.vn" TargetMode="External"/>
+</Relationships>`);
+  const origCustomBuf = await origWithCustomXml.generateAsync({ type: "nodebuffer" });
+
+  // 1. Target exists in rendered package -> QA passes
+  const rendBufPass = origCustomBuf;
+  const qaPass = await validateRenderedDocx(rendBufPass, origCustomBuf);
+  assert.strictEqual(qaPass.passed, true);
+  assert.strictEqual(qaPass.errors.length, 0);
+
+  // 2. Target missing in rendered package -> BROKEN_PACKAGE_RELATIONSHIP
+  const zipMissingCustomXml = await JSZip.loadAsync(origCustomBuf);
+  zipMissingCustomXml.remove("customXml/item1.xml");
+  const rendBufFail = await zipMissingCustomXml.generateAsync({ type: "nodebuffer" });
+  const qaFail = await validateRenderedDocx(rendBufFail, origCustomBuf);
+  assert.strictEqual(qaFail.passed, false);
+  assert.ok(qaFail.errors.some(e => e.includes("BROKEN_PACKAGE_RELATIONSHIP") && e.includes("customXml/item1.xml")));
+});
+
+// 66. API GET rendered-docx returns exists=false, isStale=true, reason=RENDERED_FILE_OUTSIDE_STORAGE when outside storage
+test("Phase 8.2 - Scenario 66: API GET rendered-docx returns exists=false, isStale=true, reason=RENDERED_FILE_OUTSIDE_STORAGE when outside storage", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "p82-apisec-"));
+  const db = new TeacherDatabase(":memory:");
+  const storage = new TeacherStorage(tmpDir);
+
+  const tplBuf = await createSyntheticDocx();
+  const tplSaved = storage.saveSubjectTemplateFile("Toán", "Mau_Toan_3.docx", tplBuf);
+  const analysis = await analyzeWordTemplate(tplBuf);
+
+  db.saveSubjectTemplate({
+    subject: "Toán",
+    grade_scope: "3",
+    name: "Mẫu Toán 3",
+    docx_path: tplSaved.absolutePath,
+    analyzed: analysis
+  });
+
+  const { itemId } = setupFreshGroundedLessonPlan(db);
+  await renderGeneratedLessonPlanDocx(itemId, { db, storage });
+
+  const glp = db.getGeneratedLessonPlanByScheduleItem(itemId);
+  // Point artifact outside storage
+  const outsidePath = path.join(tmpDir, "outside.docx");
+  fs.writeFileSync(outsidePath, "fake content");
+  db.updateGeneratedLessonPlanDocx(itemId, {
+    docxArtifactPath: outsidePath,
+    renderMetadata: glp.renderMetadata
+  });
+
+  let getStatus = 0;
+  let getData = null;
+  await handleTeacherApi(
+    { method: "GET" },
+    { writeHead(s) { getStatus = s; }, end(d) { getData = JSON.parse(d); } },
+    `/api/teacher/schedule-items/${itemId}/rendered-docx`,
+    {},
+    { db, storage }
+  );
+
+  assert.strictEqual(getStatus, 200);
+  assert.strictEqual(getData.exists, false);
+  assert.strictEqual(getData.isStale, true);
+  assert.strictEqual(getData.reason, "RENDERED_FILE_OUTSIDE_STORAGE");
+  assert.strictEqual(getData.downloadUrl, null);
+  assert.strictEqual(getData.docxArtifactPath, undefined);
+});
+
+// 67. generated_lesson_plans.updated_at is NOT mutated during rendering
+test("Phase 8.2 - Scenario 67: generated_lesson_plans.updated_at is NOT mutated during rendering", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "p82-upd-"));
+  const db = new TeacherDatabase(":memory:");
+  const storage = new TeacherStorage(tmpDir);
+
+  const tplBuf = await createSyntheticDocx();
+  const tplSaved = storage.saveSubjectTemplateFile("Toán", "Mau_Toan_3.docx", tplBuf);
+  const analysis = await analyzeWordTemplate(tplBuf);
+
+  db.saveSubjectTemplate({
+    subject: "Toán",
+    grade_scope: "3",
+    name: "Mẫu Toán 3",
+    docx_path: tplSaved.absolutePath,
+    analyzed: analysis
+  });
+
+  const { itemId } = setupFreshGroundedLessonPlan(db);
+  const glpBefore = db.getGeneratedLessonPlanByScheduleItem(itemId);
+  const beforeUpdatedAt = glpBefore.updated_at;
+
+  // Render document
+  await renderGeneratedLessonPlanDocx(itemId, { db, storage });
+
+  const glpAfter = db.getGeneratedLessonPlanByScheduleItem(itemId);
+  assert.strictEqual(glpAfter.updated_at, beforeUpdatedAt);
 });
 

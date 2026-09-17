@@ -1,11 +1,55 @@
 "use strict";
 
 const crypto = require("crypto");
+const path = require("path");
 const JSZip = require("jszip");
 const { escapeXml } = require("./ooxmlTextWriter");
 
 function sha256(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+/**
+ * Resolves an OPC relationship target path relative to the source part's base directory.
+ * Normalizes using POSIX paths and detects escaping package root.
+ * 
+ * @param {string} relFilePath e.g. "_rels/.rels" or "word/_rels/document.xml.rels"
+ * @param {string} rawTarget e.g. "styles.xml" or "../customXml/item1.xml"
+ * @param {boolean} isExternal TargetMode === "External"
+ * @returns {{resolvedTarget: string, isExternal: boolean, isEscaped: boolean}}
+ */
+function resolveOpcRelationshipTarget(relFilePath, rawTarget, isExternal = false) {
+  if (isExternal || /^(?:https?|mailto|ftp):/i.test(rawTarget)) {
+    return { resolvedTarget: rawTarget, isExternal: true, isEscaped: false };
+  }
+
+  let unescapedTarget = rawTarget;
+  try {
+    unescapedTarget = decodeURI(rawTarget);
+  } catch (_) {}
+
+  let baseDir = "";
+  if (relFilePath.startsWith("_rels/")) {
+    baseDir = "";
+  } else {
+    const relsIdx = relFilePath.indexOf("_rels/");
+    if (relsIdx > 0) {
+      baseDir = relFilePath.substring(0, relsIdx).replace(/\/$/, "");
+    }
+  }
+
+  let normalized;
+  if (unescapedTarget.startsWith("/")) {
+    normalized = path.posix.normalize(unescapedTarget.substring(1));
+  } else {
+    normalized = path.posix.normalize(path.posix.join(baseDir, unescapedTarget));
+  }
+
+  if (normalized.startsWith("..") || path.posix.isAbsolute(normalized)) {
+    return { resolvedTarget: normalized, isExternal: false, isEscaped: true };
+  }
+
+  return { resolvedTarget: normalized, isExternal: false, isEscaped: false };
 }
 
 /**
@@ -139,7 +183,7 @@ async function validateRenderedDocx(renderedBuffer, originalBufferOrPlan, analys
     }
   }
 
-  // 3c. Relationship Target QA (Requirement 30)
+  // 3c. Relationship Target QA (Requirements 16, 17, 18, 19)
   const relFiles = ["_rels/.rels", "word/_rels/document.xml.rels"];
   for (const relPath of relFiles) {
     const rFile = rendZip.file(relPath);
@@ -152,18 +196,15 @@ async function validateRenderedDocx(renderedBuffer, originalBufferOrPlan, analys
         const modeM = tag.match(/TargetMode="([^"]+)"/i);
         if (targetM) {
           const rawTarget = targetM[1];
-          const isExternal = modeM && modeM[1].toLowerCase() === "external";
-          if (!isExternal && !rawTarget.startsWith("http://") && !rawTarget.startsWith("https://") && !rawTarget.startsWith("mailto:")) {
-            let resolvedTarget = rawTarget;
-            if (relPath.startsWith("word/")) {
-              if (!resolvedTarget.startsWith("word/") && !resolvedTarget.startsWith("/")) {
-                resolvedTarget = `word/${resolvedTarget}`;
-              } else if (resolvedTarget.startsWith("/")) {
-                resolvedTarget = resolvedTarget.replace(/^\//, "");
-              }
-            }
-            if (!rendZip.file(resolvedTarget)) {
-              errors.push(`BROKEN_PACKAGE_RELATIONSHIP: Mục liên kết ${resolvedTarget} không tồn tại trong gói tệp.`);
+          const isExternal = Boolean(modeM && modeM[1].toLowerCase() === "external");
+          const targetRes = resolveOpcRelationshipTarget(relPath, rawTarget, isExternal);
+
+          if (targetRes.isEscaped) {
+            errors.push(`BROKEN_PACKAGE_RELATIONSHIP: Mục liên kết ${rawTarget} thoát ra ngoài gói tệp.`);
+          } else if (!targetRes.isExternal) {
+            const resolved = targetRes.resolvedTarget;
+            if (!rendZip.file(resolved) && !rendZip.file(rawTarget.replace(/^\//, ""))) {
+              errors.push(`BROKEN_PACKAGE_RELATIONSHIP: Mục liên kết ${resolved} không tồn tại trong gói tệp.`);
             }
           }
         }
@@ -249,6 +290,26 @@ async function validateRenderedDocx(renderedBuffer, originalBufferOrPlan, analys
     }
   }
 
+  // 7. Homework presence check (Requirements 14 & 15)
+  if (plan.homework) {
+    let hwText = "";
+    if (typeof plan.homework === "string") {
+      hwText = plan.homework.trim();
+    } else if (typeof plan.homework === "object") {
+      if (Array.isArray(plan.homework)) {
+        hwText = plan.homework.map(h => (typeof h === "string" ? h : (h.description || h.content || JSON.stringify(h)))).join("; ");
+      } else {
+        hwText = plan.homework.description || plan.homework.content || JSON.stringify(plan.homework);
+      }
+    }
+    if (hwText) {
+      const sample = hwText.slice(0, 25).trim();
+      if (sample && !rendDocXml.includes(sample) && !rendDocXml.includes(escapeXml(sample)) && !rendDocXml.includes("Bài tập về nhà")) {
+        warnings.push("HOMEWORK_NOT_RENDERED: Nội dung bài tập về nhà không xuất hiện trong tài liệu xuất.");
+      }
+    }
+  }
+
   const passed = errors.length === 0;
 
   return {
@@ -261,5 +322,6 @@ async function validateRenderedDocx(renderedBuffer, originalBufferOrPlan, analys
 
 module.exports = {
   validateRenderedDocx,
+  resolveOpcRelationshipTarget,
   sha256
 };

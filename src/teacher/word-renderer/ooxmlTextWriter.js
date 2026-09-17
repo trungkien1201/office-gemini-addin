@@ -268,12 +268,53 @@ function replaceSemanticLabelsInParagraph(pXml, labelReplacements) {
 }
 
 /**
- * Parses all <w:p> elements across document.xml using the exact same counting model as TemplateStructureDetector.
+ * Helper to find byte ranges for enclosing XML blocks (e.g. w:tbl or w:sdt)
+ */
+function findEnclosingRanges(documentXml, openTag, closeTag) {
+  const ranges = [];
+  const openRegex = new RegExp(`<${openTag}(?:\\s[^>]*)?>`, "g");
+  const closeRegex = new RegExp(`</${closeTag}>`, "g");
+
+  const events = [];
+  let m;
+  while ((m = openRegex.exec(documentXml)) !== null) {
+    events.push({ pos: m.index, endPos: m.index + m[0].length, type: "open" });
+  }
+  while ((m = closeRegex.exec(documentXml)) !== null) {
+    events.push({ pos: m.index, endPos: m.index + m[0].length, type: "close" });
+  }
+  events.sort((a, b) => a.pos - b.pos);
+
+  const stack = [];
+  let rootIndex = 0;
+  for (const ev of events) {
+    if (ev.type === "open") {
+      stack.push(ev);
+    } else if (ev.type === "close" && stack.length > 0) {
+      const openEv = stack.pop();
+      if (stack.length === 0) {
+        ranges.push({
+          index: rootIndex++,
+          start: openEv.pos,
+          end: ev.endPos
+        });
+      }
+    }
+  }
+  return ranges;
+}
+
+/**
+ * Parses all <w:p> elements across document.xml using the exact same counting model as TemplateStructureDetector,
+ * enhanced with structural classification (insideTable, tableIndex, insideContentControl, directBodyParagraph).
  * @param {string} documentXml 
- * @returns {Array<{index: number, startIndex: number, endIndex: number, rawXml: string, innerXml: string, text: string}>}
+ * @returns {Array<{index: number, startIndex: number, endIndex: number, rawXml: string, innerXml: string, text: string, insideTable: boolean, tableIndex: number|null, insideContentControl: boolean, directBodyParagraph: boolean}>}
  */
 function parseDocumentParagraphs(documentXml) {
   if (!documentXml) return [];
+  const tblRanges = findEnclosingRanges(documentXml, "w:tbl", "w:tbl");
+  const sdtRanges = findEnclosingRanges(documentXml, "w:sdt", "w:sdt");
+
   const paragraphs = [];
   const pRegex = /<w:p(?:\s[^>]*)?>([\s\S]*?)<\/w:p>/g;
   let match;
@@ -287,13 +328,28 @@ function parseDocumentParagraphs(documentXml) {
     while ((tMatch = tRegex.exec(innerXml)) !== null) {
       text += unescapeXml(tMatch[1]);
     }
+
+    const pStart = match.index;
+    const pEnd = match.index + rawXml.length;
+
+    const matchedTbl = tblRanges.find(r => pStart >= r.start && pEnd <= r.end);
+    const insideTable = Boolean(matchedTbl);
+    const tableIndex = matchedTbl ? matchedTbl.index : null;
+
+    const insideContentControl = Boolean(sdtRanges.find(r => pStart >= r.start && pEnd <= r.end));
+    const directBodyParagraph = (!insideTable && !insideContentControl);
+
     paragraphs.push({
       index: index++,
-      startIndex: match.index,
-      endIndex: match.index + rawXml.length,
+      startIndex: pStart,
+      endIndex: pEnd,
       rawXml,
       innerXml,
-      text: text.trim()
+      text: text.trim(),
+      insideTable,
+      tableIndex,
+      insideContentControl,
+      directBodyParagraph
     });
   }
   return paragraphs;

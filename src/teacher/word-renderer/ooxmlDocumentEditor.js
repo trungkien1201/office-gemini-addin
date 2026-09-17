@@ -183,6 +183,78 @@ function normalizeActivities(rawActivities = []) {
 }
 
 /**
+ * Resolves a safe replacement or insertion region for a semantic section body.
+ * Invariants:
+ * - Heading paragraph remains untouched.
+ * - Direct body paragraphs after heading before any structural boundary (<w:tbl>, <w:sdt>) are replaceable.
+ * - Never deletes or slices across table boundaries.
+ * - If no safe direct body paragraph exists before the boundary, returns an "insert" action right after the heading.
+ * 
+ * @param {string} documentXml 
+ * @param {object} mapping 
+ * @param {Array<object>} [allParas] Pre-parsed paragraphs from parseDocumentParagraphs(documentXml)
+ * @returns {{action: "replace"|"insert", replaceStart?: number, replaceEnd?: number, insertPos?: number, prototypeP: object, headingP: object, safeParas: Array<object>}|null}
+ */
+function resolveSafeSectionBodyRegion(documentXml, mapping, allParas) {
+  if (!documentXml || !mapping || mapping.startParagraphIndex === undefined || mapping.startParagraphIndex === null) {
+    return null;
+  }
+
+  const paras = allParas || parseDocumentParagraphs(documentXml);
+  const headingIdx = mapping.startParagraphIndex;
+  const headingP = paras[headingIdx];
+  if (!headingP) return null;
+
+  const startCandidateIdx = headingIdx + 1;
+  const endCandidateIdx = (mapping.endParagraphIndex !== undefined && mapping.endParagraphIndex !== null)
+    ? mapping.endParagraphIndex
+    : headingIdx;
+
+  const safeParas = [];
+  let prevEnd = headingP.endIndex;
+
+  for (let i = startCandidateIdx; i <= endCandidateIdx; i++) {
+    const p = paras[i];
+    if (!p) break;
+
+    // Check if there is any table or content control opening tag between previous element and this paragraph
+    const xmlBetween = documentXml.substring(prevEnd, p.startIndex);
+    if (/<w:tbl(?:\s[^>]*)?>/i.test(xmlBetween) || /<w:sdt(?:\s[^>]*)?>/i.test(xmlBetween)) {
+      break;
+    }
+
+    // Stop if paragraph itself is inside a table or content control
+    if (!p.directBodyParagraph) {
+      break;
+    }
+
+    safeParas.push(p);
+    prevEnd = p.endIndex;
+  }
+
+  if (safeParas.length > 0) {
+    const firstP = safeParas[0];
+    const lastP = safeParas[safeParas.length - 1];
+    return {
+      action: "replace",
+      replaceStart: firstP.startIndex,
+      replaceEnd: lastP.endIndex,
+      prototypeP: firstP,
+      headingP,
+      safeParas
+    };
+  }
+
+  return {
+    action: "insert",
+    insertPos: headingP.endIndex,
+    prototypeP: headingP,
+    headingP,
+    safeParas: []
+  };
+}
+
+/**
  * Orchestrates all edits on word/document.xml.
  * @param {string} documentXml 
  * @param {object} params
@@ -215,6 +287,18 @@ function editDocumentXml(documentXml, paramsOrPlan = {}, maybeAnalysis = {}, may
   const placeholders = buildPlaceholderDictionary(plan, scheduleItem, options);
   const activities = normalizeActivities(plan.activities || []);
   const mappings = analysis.mappings || {};
+
+  // Reject explicit mapping into section tables if renderer cannot handle it (Requirement 12)
+  const sectionKeys = ["requirementsSection", "materialsSection", "adjustmentsSection", "homeworkSection"];
+  for (const key of sectionKeys) {
+    const m = mappings[key];
+    if (m && (m.targetType === "table" || m.insideTable || m.tableIndex !== undefined)) {
+      const err = new Error(`UNSUPPORTED_SECTION_TABLE_MAPPING: Ánh xạ phần '${key}' nhắm vào bảng, hiện chưa được hỗ trợ.`);
+      err.code = "UNSUPPORTED_SECTION_TABLE_MAPPING";
+      err.sectionKey = key;
+      throw err;
+    }
+  }
 
   let modifiedXml = documentXml;
 
@@ -249,7 +333,7 @@ function editDocumentXml(documentXml, paramsOrPlan = {}, maybeAnalysis = {}, may
     }
   }
 
-  // 3. Semantic section replacements for normal Word templates (Requirements 8, 11, 12, 13)
+  // 3. Semantic section replacements for normal Word templates (Requirements 8, 9, 10, 11, 12, 13)
   // Replace body paragraphs of requirementsSection, materialsSection, adjustmentsSection while preserving headings
   const sectionReplacements = [];
 
@@ -285,8 +369,21 @@ function editDocumentXml(documentXml, paramsOrPlan = {}, maybeAnalysis = {}, may
   }
 
   // Homework mapping (Requirement 14)
+  let hwRendered = false;
+  let hwText = "";
   if (plan.homework) {
-    const hwText = typeof plan.homework === "string" ? plan.homework : JSON.stringify(plan.homework);
+    if (typeof plan.homework === "string") {
+      hwText = plan.homework.trim();
+    } else if (typeof plan.homework === "object") {
+      if (Array.isArray(plan.homework)) {
+        hwText = plan.homework.map(item => (typeof item === "string" ? item : (item.description || item.content || JSON.stringify(item)))).join("; ");
+      } else {
+        hwText = plan.homework.description || plan.homework.content || JSON.stringify(plan.homework);
+      }
+    }
+  }
+
+  if (hwText) {
     if (mappings.homeworkSection && mappings.homeworkSection.startParagraphIndex !== undefined) {
       sectionReplacements.push({
         startParagraphIndex: mappings.homeworkSection.startParagraphIndex,
@@ -294,6 +391,7 @@ function editDocumentXml(documentXml, paramsOrPlan = {}, maybeAnalysis = {}, may
         lines: [hwText],
         name: "homework"
       });
+      hwRendered = true;
     }
   }
 
@@ -302,27 +400,18 @@ function editDocumentXml(documentXml, paramsOrPlan = {}, maybeAnalysis = {}, may
 
   for (const sec of sectionReplacements) {
     const paras = parseDocumentParagraphs(modifiedXml);
-    const headingP = paras[sec.startParagraphIndex];
-    if (!headingP) continue;
-
-    const startBodyIdx = sec.startParagraphIndex + 1;
-    const endBodyIdx = (sec.endParagraphIndex !== undefined && sec.endParagraphIndex !== null)
-      ? sec.endParagraphIndex
-      : sec.startParagraphIndex;
+    const region = resolveSafeSectionBodyRegion(modifiedXml, sec, paras);
+    if (!region) continue;
 
     // Determine prototype pPr and rPr for new body paragraphs
     let protoPPr = "";
     let protoRPr = "";
-    if (startBodyIdx <= endBodyIdx && paras[startBodyIdx]) {
-      const pInner = paras[startBodyIdx].innerXml;
+    if (region.prototypeP) {
+      const pInner = region.prototypeP.innerXml;
       const pPrM = pInner.match(/<w:pPr(?:\s[^>]*)?>[\s\S]*?<\/w:pPr>/i);
       if (pPrM) protoPPr = pPrM[0];
       const rPrM = pInner.match(/<w:rPr(?:\s[^>]*)?>[\s\S]*?<\/w:rPr>/i);
       if (rPrM) protoRPr = rPrM[0];
-    } else {
-      const hInner = headingP.innerXml;
-      const pPrM = hInner.match(/<w:pPr(?:\s[^>]*)?>[\s\S]*?<\/w:pPr>/i);
-      if (pPrM) protoPPr = pPrM[0];
     }
 
     let newXml = "";
@@ -335,13 +424,39 @@ function editDocumentXml(documentXml, paramsOrPlan = {}, maybeAnalysis = {}, may
       newXml = `<w:p>${protoPPr}</w:p>`;
     }
 
-    if (startBodyIdx <= endBodyIdx && paras[startBodyIdx] && paras[endBodyIdx]) {
-      const replaceStart = paras[startBodyIdx].startIndex;
-      const replaceEnd = paras[endBodyIdx].endIndex;
-      modifiedXml = modifiedXml.substring(0, replaceStart) + newXml + modifiedXml.substring(replaceEnd);
-    } else {
-      const insertPos = headingP.endIndex;
-      modifiedXml = modifiedXml.substring(0, insertPos) + newXml + modifiedXml.substring(insertPos);
+    if (region.action === "replace") {
+      modifiedXml = modifiedXml.substring(0, region.replaceStart) + newXml + modifiedXml.substring(region.replaceEnd);
+    } else if (region.action === "insert") {
+      modifiedXml = modifiedXml.substring(0, region.insertPos) + newXml + modifiedXml.substring(region.insertPos);
+    }
+  }
+
+  // Safe fallback for homework if not rendered in a dedicated section (Requirements 14 & 15)
+  if (hwText && !hwRendered) {
+    let inserted = false;
+    if (mappings.adjustmentsSection && mappings.adjustmentsSection.startParagraphIndex !== undefined) {
+      const paras = parseDocumentParagraphs(modifiedXml);
+      const adjHeadingP = paras[mappings.adjustmentsSection.startParagraphIndex];
+      if (adjHeadingP && adjHeadingP.directBodyParagraph) {
+        let protoPPr = "";
+        let protoRPr = "";
+        const pInner = adjHeadingP.innerXml;
+        const pPrM = pInner.match(/<w:pPr(?:\s[^>]*)?>[\s\S]*?<\/w:pPr>/i);
+        if (pPrM) protoPPr = pPrM[0];
+        const rPrM = pInner.match(/<w:rPr(?:\s[^>]*)?>[\s\S]*?<\/w:rPr>/i);
+        if (rPrM) protoRPr = rPrM[0];
+
+        const hwXml = `<w:p>${protoPPr}<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Bài tập về nhà: </w:t></w:r><w:r>${protoRPr}<w:t xml:space="preserve">${escapeXml(hwText)}</w:t></w:r></w:p>`;
+        modifiedXml = modifiedXml.substring(0, adjHeadingP.startIndex) + hwXml + modifiedXml.substring(adjHeadingP.startIndex);
+        inserted = true;
+        hwRendered = true;
+      }
+    }
+
+    if (!inserted) {
+      if (options.warnings && Array.isArray(options.warnings)) {
+        options.warnings.push("HOMEWORK_NOT_RENDERED: Không tìm thấy vị trí an toàn để chèn bài tập về nhà.");
+      }
     }
   }
 
@@ -361,6 +476,7 @@ module.exports = {
   formatMaterialsText,
   buildPlaceholderDictionary,
   normalizeActivities,
+  resolveSafeSectionBodyRegion,
   editDocumentXml
 };
 
