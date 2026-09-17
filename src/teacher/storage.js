@@ -149,6 +149,16 @@ class TeacherStorage {
     return target;
   }
 
+  saveSubjectTemplateFile(subject, filename, buffer) {
+    const target = this.getSubjectTemplatePath(subject, filename);
+    fs.writeFileSync(target, buffer);
+    return {
+      relativePath: path.relative(this.root, target),
+      absolutePath: target,
+      filename: path.basename(target)
+    };
+  }
+
   getGeneratedLessonPlanPath(filename) {
     const safeFile = sanitizeUploadFilename(filename, [".docx", ".json"]);
     return path.join(this.paths.lessonPlans, safeFile);

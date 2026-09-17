@@ -68,9 +68,41 @@ function lockGroundedPlanMetadata(candidate, context, generationInfo = {}) {
 /**
  * Validates whether an existing generated lesson plan is fresh against DB grounding invariants.
  */
-function checkGeneratedPlanFreshness(db, plan, scheduleItem) {
-  if (!plan || !plan.source) {
-    return { isStale: false, reason: null, message: null };
+function checkGeneratedPlanFreshness(db, plan, scheduleItem, options = {}) {
+  if (!plan || !plan.source || !plan.source.catalogLessonId || !plan.source.textbookId || plan.source.revision === undefined || plan.source.revision === null) {
+    return {
+      isStale: true,
+      reason: "PLAN_GROUNDING_METADATA_MISSING",
+      message: "Giáo án thiếu siêu dữ liệu nguồn căn bản (source grounding metadata)."
+    };
+  }
+
+  // Preflight 0.3: lesson_part comparison (when plan.identity is present)
+  if (plan.identity && scheduleItem) {
+    const planLessonPart = plan.identity.lessonPart || "";
+    const currentLessonPart = scheduleItem.lesson_part || "";
+    if (planLessonPart !== currentLessonPart) {
+      return {
+        isStale: true,
+        reason: "LESSON_PART_CHANGED",
+        planLessonPart,
+        currentLessonPart,
+        message: `Phần/tiết bài học đã thay đổi (giáo án: ${planLessonPart || "trống"}, thời khóa biểu: ${currentLessonPart || "trống"}).`
+      };
+    }
+  }
+
+  // Preflight 0.3: duration comparison when requested
+  const requestedDuration = (options && (options.totalDurationMinutes || options.durationMinutes)) ? Number(options.totalDurationMinutes || options.durationMinutes) : null;
+  const planDuration = (plan.identity && plan.identity.totalDurationMinutes !== undefined) ? Number(plan.identity.totalDurationMinutes) : null;
+  if (requestedDuration && planDuration && requestedDuration !== planDuration) {
+    return {
+      isStale: true,
+      reason: "GENERATION_OPTIONS_CHANGED",
+      requestedDuration,
+      planDuration,
+      message: `Thời lượng yêu cầu (${requestedDuration} phút) khác thời lượng giáo án hiện tại (${planDuration} phút).`
+    };
   }
 
   // A. Verify current schedule item still matched
@@ -342,7 +374,7 @@ async function generateGroundedLessonPlan(db, scheduleItemId, options = {}) {
       const existingRecord = db.getGeneratedLessonPlanByScheduleItem(scheduleItemId);
       if (existingRecord && existingRecord.plan) {
         const item = db.getScheduleItem(scheduleItemId);
-        const freshness = checkGeneratedPlanFreshness(db, existingRecord.plan, item);
+        const freshness = checkGeneratedPlanFreshness(db, existingRecord.plan, item, options);
         if (!freshness.isStale) {
           return {
             success: true,
@@ -587,7 +619,7 @@ async function generateLessonPlansForSchedule(db, scheduleId, options = {}) {
     if (!options.regenerate) {
       const existingRecord = db.getGeneratedLessonPlanByScheduleItem(item.id);
       if (existingRecord && existingRecord.plan) {
-        const freshness = checkGeneratedPlanFreshness(db, existingRecord.plan, item);
+        const freshness = checkGeneratedPlanFreshness(db, existingRecord.plan, item, options);
         if (!freshness.isStale) {
           skippedFresh++;
           results.push({

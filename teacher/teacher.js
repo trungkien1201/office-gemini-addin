@@ -614,10 +614,18 @@ async function loadSubjectTemplates() {
     }
 
     tbody.innerHTML = TeacherState.templates.map(tpl => {
-      const hasTable = tpl.analyzed && (tpl.analyzed.hasTwoColumnActivityTable || tpl.analyzed.tableIndex !== undefined);
-      const structText = hasTable
-        ? '<span class="badge-status badge-success">✓ Bảng 2 cột GV | HS</span>'
-        : '<span class="badge-status badge-secondary">Chưa phân tích</span>';
+      let structText = '<span class="badge-status badge-secondary">❌ Chưa phân tích</span>';
+      let isAnalyzed = false;
+      if (tpl.analyzed && tpl.analyzed.schemaVersion) {
+        isAnalyzed = true;
+        if (tpl.analyzed.needsReview || (tpl.analyzed.warnings && tpl.analyzed.warnings.length > 0)) {
+          structText = '<span class="badge-status badge-warning" title="' + (tpl.analyzed.warnings || []).map(w => escapeAttribute(w.message)).join("; ") + '">⚠ Cần kiểm tra</span>';
+        } else {
+          structText = '<span class="badge-status badge-success">✅ Sẵn sàng</span>';
+        }
+      } else if (tpl.analyzed && (tpl.analyzed.hasTwoColumnActivityTable || tpl.analyzed.tableIndex !== undefined)) {
+        structText = '<span class="badge-status badge-success">✅ Sẵn sàng</span>';
+      }
       const defText = tpl.is_default ? '<span class="badge-status badge-success">Mặc định</span>' : "-";
 
       return `
@@ -626,7 +634,9 @@ async function loadSubjectTemplates() {
           <td>${escapeHtml(tpl.name)}</td>
           <td>${structText}</td>
           <td>${defText}</td>
-          <td style="text-align: right;">
+          <td style="text-align: right; white-space: nowrap;">
+            <button class="btn btn-outline btn-sm btn-analyze-tpl" data-id="${escapeAttribute(tpl.id)}" title="${isAnalyzed ? 'Phân tích lại mẫu Word' : 'Phân tích cấu trúc mẫu'}">${isAnalyzed ? '🔄 Phân tích lại' : '🔍 Phân tích'}</button>
+            <button class="btn btn-outline btn-sm btn-mapping-tpl" data-id="${escapeAttribute(tpl.id)}" title="Xem cấu trúc và ánh xạ trường">📋 Mapping</button>
             <button class="btn btn-outline btn-sm btn-del-tpl" data-id="${escapeAttribute(tpl.id)}" title="Xóa mẫu">🗑</button>
           </td>
         </tr>
@@ -638,8 +648,62 @@ async function loadSubjectTemplates() {
         deleteSubjectTemplate(btn.getAttribute("data-id"));
       });
     });
+
+    tbody.querySelectorAll(".btn-analyze-tpl").forEach(btn => {
+      btn.addEventListener("click", () => {
+        analyzeSubjectTemplate(btn.getAttribute("data-id"));
+      });
+    });
+
+    tbody.querySelectorAll(".btn-mapping-tpl").forEach(btn => {
+      btn.addEventListener("click", () => {
+        viewSubjectTemplateMapping(btn.getAttribute("data-id"));
+      });
+    });
   } catch (err) {
     tbody.innerHTML = `<tr><td colspan="5" class="text-center text-danger">Lỗi tải mẫu giáo án: ${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+async function analyzeSubjectTemplate(id) {
+  try {
+    showToast("info", "Đang phân tích cấu trúc OOXML của mẫu Word...");
+    const res = await apiCall("/api/teacher/subject-templates/" + id + "/analyze", "POST", {});
+    if (res.success) {
+      showToast("success", "Đã phân tích mẫu thành công!");
+      await loadSubjectTemplates();
+    }
+  } catch (err) {
+    showToast("error", "Lỗi phân tích mẫu: " + err.message);
+  }
+}
+
+async function viewSubjectTemplateMapping(id) {
+  try {
+    const res = await apiCall("/api/teacher/subject-templates/" + id + "/analysis");
+    const analysis = res.analysis;
+    if (!analysis || !analysis.schemaVersion) {
+      return alert("Mẫu này chưa được phân tích. Vui lòng bấm [🔍 Phân tích] trước.");
+    }
+    const mappings = analysis.mappings || {};
+    const lines = [
+      `THÔNG TIN PHÂN TÍCH MẪU (${(analysis.template && analysis.template.filename) || "Word DOCX"}):`,
+      `- File Hash: ${((analysis.template && analysis.template.fileHash) || "").slice(0, 12)}...`,
+      `- Trạng thái: ${analysis.needsReview ? "⚠ Cần giáo viên kiểm tra" : "✅ Sẵn sàng"}`,
+      `- Tên bài: ${mappings.lessonTitle ? "✅ " + (mappings.lessonTitle.label || mappings.lessonTitle.tag || "Khớp") : "❌ Chưa tìm thấy"}`,
+      `- Môn học: ${mappings.subject ? "✅ Khớp" : "❌ Chưa tìm thấy"}`,
+      `- Yêu cầu cần đạt: ${mappings.requirementsSection ? "✅ Khớp mục I" : "❌ Chưa tìm thấy"}`,
+      `- Đồ dùng dạy học: ${mappings.materialsSection ? "✅ Khớp mục II" : "❌ Chưa tìm thấy"}`,
+      `- Bảng hoạt động: ${mappings.activityTable ? `✅ Bảng ${mappings.activityTable.tableIndex + 1} (Cột GV: ${mappings.activityTable.teacherColumn + 1}, Cột HS: ${mappings.activityTable.studentColumn + 1})` : "❌ Chưa tìm thấy"}`,
+      `- Điều chỉnh sau bài: ${mappings.adjustmentsSection ? "✅ Khớp mục IV" : "❌ Chưa tìm thấy"}`
+    ];
+    if (analysis.warnings && analysis.warnings.length > 0) {
+      lines.push("\nCẢNH BÁO:");
+      analysis.warnings.forEach(w => lines.push("• " + w.message));
+    }
+    alert(lines.join("\n"));
+  } catch (err) {
+    showToast("error", "Lỗi xem mapping: " + err.message);
   }
 }
 

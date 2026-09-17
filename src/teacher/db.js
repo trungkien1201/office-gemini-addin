@@ -1672,6 +1672,32 @@ class TeacherDatabase {
     return { ...row, analyzed };
   }
 
+  updateSubjectTemplate(id, updates = {}) {
+    const existing = this.getSubjectTemplate(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const name = updates.name !== undefined ? updates.name : existing.name;
+    const rawSubject = updates.subject !== undefined ? updates.subject : existing.subject;
+    const subject = normalizeSubjectName(rawSubject) || rawSubject;
+    const grade_scope = updates.grade_scope !== undefined ? updates.grade_scope : (updates.gradeScope !== undefined ? updates.gradeScope : existing.grade_scope);
+    const docx_path = updates.docx_path !== undefined ? updates.docx_path : (updates.docxPath !== undefined ? updates.docxPath : existing.docx_path);
+    const is_default = updates.is_default !== undefined ? (updates.is_default ? 1 : 0) : existing.is_default;
+    let analyzed_json = existing.analyzed_json;
+    if (updates.analyzed !== undefined) {
+      analyzed_json = typeof updates.analyzed === "object" ? JSON.stringify(updates.analyzed) : updates.analyzed;
+    } else if (updates.analyzed_json !== undefined) {
+      analyzed_json = updates.analyzed_json;
+    }
+
+    this.db.prepare(`
+      UPDATE subject_templates
+      SET name = ?, subject = ?, grade_scope = ?, docx_path = ?, is_default = ?, analyzed_json = ?, updated_at = ?
+      WHERE id = ?
+    `).run(name, subject, grade_scope, docx_path, is_default, analyzed_json, now, id);
+
+    return this.getSubjectTemplate(id);
+  }
+
   getSubjectTemplateBySubject(subject, grade) {
     const normSubject = normalizeSubjectName(subject);
     const allRows = this.db.prepare("SELECT * FROM subject_templates").all();

@@ -39,6 +39,12 @@ const {
   checkGeneratedPlanFreshness,
   checkLessonPlanFreshness
 } = require("./lesson-plan");
+const {
+  analyzeWordTemplate,
+  isTemplateAnalysisStale,
+  inventoryDocxPackage,
+  WORD_TEMPLATE_ANALYZER_VERSION
+} = require("./word-template");
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
@@ -782,9 +788,9 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
     }
   }
 
-  // 10. Subject Templates
+  // 10. Subject Templates & Word Template Analyzer
   if (resource === "subject-templates") {
-    if (!id) {
+    if (!id || id === "upload") {
       if (req.method === "GET") {
         return sendJson(res, 200, { templates: db.listSubjectTemplates() });
       }
@@ -796,44 +802,111 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             return sendJson(res, 400, { error: "Môn học cho mẫu giáo án không được để trống.", code: "INVALID_SUBJECT" });
           }
           let docxPath = body.docxPath || "";
+          let buffer = null;
           if (body.filename) {
             if (!body.filename.toLowerCase().endsWith(".docx")) {
               return sendJson(res, 400, { error: "Định dạng tệp không được hỗ trợ. Chỉ chấp nhận .docx.", code: "INVALID_FILE_TYPE" });
             }
           }
           if (body.base64 && body.filename) {
-            const safeName = sanitizeUploadFilename(body.filename, [".docx"]);
             const cleanBase64 = body.base64.replace(/^data:.*?;base64,/, "");
-            const buffer = Buffer.from(cleanBase64, "base64");
+            buffer = Buffer.from(cleanBase64, "base64");
             if (!validateFileSignature(buffer, "docx")) {
               return sendJson(res, 400, { error: "Tệp tải lên không phải là tệp Word .docx hợp lệ.", code: "INVALID_FILE_SIGNATURE" });
             }
+            const safeName = sanitizeUploadFilename(body.filename, [".docx"]);
             const safeFilename = `${Date.now()}_${safeName}`;
             docxPath = storage.getSubjectTemplatePath(subject, safeFilename);
             fs.writeFileSync(docxPath, buffer);
           }
+
+          let analysis = null;
+          if (buffer) {
+            try {
+              analysis = await analyzeWordTemplate(buffer, { filename: body.filename });
+            } catch (err) {
+              analysis = { fatalErrors: [{ code: err.code || "ANALYSIS_FAILED", message: err.message }] };
+            }
+          }
+
           const created = db.saveSubjectTemplate({
             subject,
             gradeScope: body.gradeScope || body.grade_scope || "Tiểu học",
             name: body.name || `Mẫu giáo án ${subject}`,
             docxPath: docxPath,
             isDefault: body.isDefault !== undefined ? (body.isDefault ? 1 : 0) : 1,
-            analyzed: body.analyzed || {}
+            analyzed: analysis || body.analyzed || {}
           });
-          return sendJson(res, 201, { template: created });
+          return sendJson(res, 201, { success: true, template: created, analysis: created.analyzed });
         } catch (err) {
           return sendJson(res, 400, { error: err.message, code: "INVALID_SCHEDULE_ITEM" });
         }
       }
     } else {
-      if (req.method === "GET") {
-        const tpl = db.getSubjectTemplate(id);
-        if (!tpl) return sendJson(res, 404, { error: "Không tìm thấy mẫu môn học.", code: "NOT_FOUND" });
-        return sendJson(res, 200, { template: tpl });
+      const tpl = db.getSubjectTemplate(id);
+      if (!tpl) return sendJson(res, 404, { error: "Không tìm thấy mẫu giáo án.", code: "TEMPLATE_NOT_FOUND" });
+
+      if (subResource === "analyze" && req.method === "POST") {
+        if (!fs.existsSync(tpl.docx_path)) {
+          return sendJson(res, 404, { error: "Không tìm thấy tệp DOCX gốc trên máy chủ.", code: "FILE_NOT_FOUND" });
+        }
+        const buffer = fs.readFileSync(tpl.docx_path);
+        const body = req.body || {};
+        try {
+          const analysis = await analyzeWordTemplate(buffer, {
+            templateId: id,
+            filename: tpl.name,
+            manualOverrides: body.manualOverrides || body.overrides
+          });
+          const updated = db.updateSubjectTemplate(id, { analyzed: analysis });
+          return sendJson(res, 200, { success: true, template: updated, analysis });
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message, code: err.code || "ANALYSIS_FAILED" });
+        }
       }
-      if (req.method === "DELETE") {
-        db.deleteSubjectTemplate(id);
-        return sendJson(res, 200, { success: true });
+
+      if (subResource === "analysis" && req.method === "GET") {
+        let freshness = { isStale: false };
+        if (fs.existsSync(tpl.docx_path)) {
+          const buffer = fs.readFileSync(tpl.docx_path);
+          freshness = isTemplateAnalysisStale(tpl.analyzed, buffer);
+        }
+        return sendJson(res, 200, {
+          success: true,
+          analysis: tpl.analyzed,
+          freshness,
+          isStale: freshness.isStale
+        });
+      }
+
+      if (subResource === "mapping" && req.method === "PATCH") {
+        if (!fs.existsSync(tpl.docx_path)) {
+          return sendJson(res, 404, { error: "Không tìm thấy tệp DOCX gốc trên máy chủ.", code: "FILE_NOT_FOUND" });
+        }
+        const buffer = fs.readFileSync(tpl.docx_path);
+        const body = req.body || {};
+        const manualOverrides = body.mapping || body;
+        try {
+          const analysis = await analyzeWordTemplate(buffer, {
+            templateId: id,
+            filename: tpl.name,
+            manualOverrides
+          });
+          const updated = db.updateSubjectTemplate(id, { analyzed: analysis });
+          return sendJson(res, 200, { success: true, template: updated, analysis });
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message, code: err.code || "MAPPING_UPDATE_FAILED" });
+        }
+      }
+
+      if (!subResource) {
+        if (req.method === "GET") {
+          return sendJson(res, 200, { template: tpl });
+        }
+        if (req.method === "DELETE") {
+          db.deleteSubjectTemplate(id);
+          return sendJson(res, 200, { success: true });
+        }
       }
     }
   }
@@ -1420,7 +1493,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             const existingRecord = db.getGeneratedLessonPlanByScheduleItem(id);
             if (existingRecord && existingRecord.plan) {
               const item = db.getScheduleItem(id);
-              const freshness = checkGeneratedPlanFreshness(db, existingRecord.plan, item);
+              const freshness = checkGeneratedPlanFreshness(db, existingRecord.plan, item, { totalDurationMinutes });
               if (!freshness.isStale) {
                 return sendJson(res, 200, {
                   success: true,

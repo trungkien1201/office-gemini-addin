@@ -428,18 +428,23 @@ function resolveAiRuntime(options = {}, serverConfig = null) {
 
   if (!model) {
     if (provider === "google") {
-      model = (serverConfig && serverConfig.googleModel)
+      const sessionGoogleModel = [serverEphemeral.selectedModel, ephemeralKeys.selectedModel].find(
+        (m) => typeof m === "string" && /^[a-zA-Z0-9_.-]+$/.test(m.trim()) && !m.trim().startsWith("ag/")
+      );
+      model = (sessionGoogleModel ? sessionGoogleModel.trim() : "")
+        || (serverConfig && serverConfig.googleModel)
         || (serverConfig && serverConfig.model)
-        || serverEphemeral.selectedModel
         || shared.googleModel
         || (cfg && cfg.googleModel)
         || "gemini-2.5-flash";
     } else {
-      model = (serverConfig && serverConfig.routerModel)
+      const sessionRouterModel = [serverEphemeral.selectedModel, ephemeralKeys.selectedModel].find(
+        (m) => typeof m === "string" && /^[a-zA-Z0-9_./-]+$/.test(m.trim())
+      );
+      model = (sessionRouterModel ? sessionRouterModel.trim() : "")
+        || (serverConfig && serverConfig.routerModel)
         || (serverConfig && serverConfig.model)
-        || serverEphemeral.selectedModel
         || shared.routerModel
-        || ephemeralKeys.selectedModel
         || (cfg && cfg.routerModel)
         || "ag/gemini-3.8-flash-high";
     }
