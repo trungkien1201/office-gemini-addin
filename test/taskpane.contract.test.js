@@ -236,3 +236,29 @@ test("teacher workspace Soan Giao An AI contract and Office 2019 engine compatib
   assert.match(teacherJs, /btn-open-upload-template/);
   assert.match(teacherJs, /getTextbookStatusPresentation/);
 });
+
+test("teacher.js defines and wires loadSchedule refresh helper contract", () => {
+  const teacherJs = fs.readFileSync(path.join(root, "teacher", "teacher.js"), "utf8");
+
+  // Function definition contract
+  assert.match(teacherJs, /async function loadSchedule\s*\(\s*scheduleId\s*\)\s*\{/);
+  assert.match(teacherJs, /apiCall\(\s*["']\/api\/teacher\/schedules\/["']\s*\+\s*scheduleId\s*\)/);
+  assert.match(teacherJs, /TeacherState\.activeScheduleId\s*=\s*full\.schedule\.id;/);
+  assert.match(teacherJs, /TeacherState\.activeSchedule\s*=\s*full\.schedule;/);
+  assert.match(teacherJs, /showScheduleInfo\s*\(\s*full\.schedule\s*\);/);
+  assert.match(teacherJs, /await refreshScheduleAvailability\s*\(\s*full\.schedule\.id\s*\);/);
+  assert.match(teacherJs, /renderSchedulePreview\s*\(\s*full\.schedule\s*\);/);
+  assert.match(teacherJs, /return full\.schedule;/);
+
+  // loadSchedules reuses loadSchedule
+  assert.match(teacherJs, /await loadSchedule\s*\(\s*latest\.id\s*\);/);
+
+  // Call sites audit - loadSchedule is called across critical flows
+  const awaitCalls = teacherJs.match(/await\s+loadSchedule\s*\(/g) || [];
+  assert.equal(awaitCalls.length, 6, "Expected exactly 6 await loadSchedule call sites");
+
+  // Module exports contract
+  assert.match(teacherJs, /loadSchedule\s*,/);
+  assert.match(teacherJs, /loadSchedules\s*/);
+});
+

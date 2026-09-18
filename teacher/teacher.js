@@ -914,20 +914,31 @@ async function refreshScheduleAvailability(scheduleId) {
   }
 }
 
+async function loadSchedule(scheduleId) {
+  if (!scheduleId) return null;
+
+  const full = await apiCall("/api/teacher/schedules/" + scheduleId);
+  if (!full || !full.schedule) {
+    return null;
+  }
+
+  TeacherState.activeScheduleId = full.schedule.id;
+  TeacherState.activeSchedule = full.schedule;
+
+  showScheduleInfo(full.schedule);
+  await refreshScheduleAvailability(full.schedule.id);
+  renderSchedulePreview(full.schedule);
+
+  return full.schedule;
+}
+
 async function loadSchedules() {
   try {
     const res = await apiCall("/api/teacher/schedules");
     TeacherState.schedules = res.schedules || [];
     if (TeacherState.schedules.length > 0) {
       const latest = TeacherState.schedules[0];
-      TeacherState.activeScheduleId = latest.id;
-      const full = await apiCall("/api/teacher/schedules/" + latest.id);
-      if (full && full.schedule) {
-        TeacherState.activeSchedule = full.schedule;
-        showScheduleInfo(full.schedule);
-        await refreshScheduleAvailability(full.schedule.id);
-        renderSchedulePreview(full.schedule);
-      }
+      await loadSchedule(latest.id);
     }
   } catch (err) {
     console.warn("Lỗi tải lịch dạy:", err.message);
@@ -1268,6 +1279,7 @@ async function bootstrapTeacherApp() {
 }
 
 // --- Event Listeners Setup ---
+if (typeof document !== "undefined" && document.addEventListener) {
 document.addEventListener("DOMContentLoaded", function () {
   // Tabs
   document.querySelectorAll(".step-nav .step-item").forEach(btn => {
@@ -2478,6 +2490,7 @@ document.addEventListener("DOMContentLoaded", function () {
   // Khởi động ứng dụng tuần tự, chống race conditions
   bootstrapTeacherApp();
 });
+}
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
@@ -2485,6 +2498,8 @@ if (typeof module !== "undefined" && module.exports) {
     escapeHtml,
     escapeAttribute,
     formatSafeSearchSnippet,
-    getTextbookStatusPresentation
+    getTextbookStatusPresentation,
+    loadSchedule,
+    loadSchedules
   };
 }

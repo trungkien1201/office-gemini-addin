@@ -482,4 +482,65 @@ test("Docx Template - tạo mẫu tham khảo và bóc tách cấu trúc Word", 
   assert.ok(parsed.fullTextSample.includes("KẾ HOẠCH BÀI DẠY"));
 });
 
+test("Teacher UI - loadSchedule contract and state management", async (t) => {
+  const teacher = require("../../teacher/teacher.js");
+
+  assert.equal(typeof teacher.loadSchedule, "function");
+  assert.equal(typeof teacher.loadSchedules, "function");
+
+  // Empty/falsy scheduleId returns null
+  assert.equal(await teacher.loadSchedule(null), null);
+  assert.equal(await teacher.loadSchedule(""), null);
+  assert.equal(await teacher.loadSchedule(undefined), null);
+
+  // Setup DOM stubs and mock fetch
+  const origDocument = global.document;
+  const origFetch = global.fetch;
+  try {
+    global.document = {
+      getElementById: (id) => ({
+        style: {},
+        classList: { toggle: () => {} },
+        textContent: "",
+        querySelectorAll: () => []
+      }),
+      querySelectorAll: () => []
+    };
+
+    let requestedUrls = [];
+    global.fetch = async (url) => {
+      requestedUrls.push(url);
+      return {
+        ok: true,
+        json: async () => {
+          if (url.includes("/availability")) return { items: [] };
+          if (url.includes("/schedules/sch_mock_123")) {
+            return {
+              schedule: {
+                id: "sch_mock_123",
+                week_number: 19,
+                items: [
+                  { id: "item_1", subject: "Toán", lesson_name: "Bài 19" }
+                ]
+              }
+            };
+          }
+          return {};
+        }
+      };
+    };
+
+    const loaded = await teacher.loadSchedule("sch_mock_123");
+    assert.ok(loaded);
+    assert.equal(loaded.id, "sch_mock_123");
+    assert.equal(teacher.TeacherState.activeScheduleId, "sch_mock_123");
+    assert.equal(teacher.TeacherState.activeSchedule.id, "sch_mock_123");
+    assert.ok(requestedUrls.some(u => u.includes("/api/teacher/schedules/sch_mock_123")));
+  } finally {
+    global.document = origDocument;
+    global.fetch = origFetch;
+  }
+});
+
+
 
