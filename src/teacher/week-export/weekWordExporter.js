@@ -17,10 +17,15 @@ const { computeScheduleSnapshotHash, checkWeekExportFreshness } = require("./wee
 /**
  * Executes async tasks with bounded concurrency.
  */
-async function runWithBoundedConcurrency(items, limit, workerFn) {
+async function runWithBoundedConcurrency(items, limit, workerFn, isCancelled = () => false) {
   const results = [];
   const executing = [];
   for (const item of items) {
+    if (isCancelled()) {
+      const err = new Error("Tác vụ đã bị hủy.");
+      err.code = "JOB_CANCELLED";
+      throw err;
+    }
     const p = Promise.resolve().then(() => workerFn(item));
     results.push(p);
     if (limit <= items.length) {
@@ -43,12 +48,14 @@ async function runWithBoundedConcurrency(items, limit, workerFn) {
  * @param {object} [options.db] 
  * @param {object} [options.storage] 
  * @param {function} [options.progressCb] 
+ * @param {function} [options.isCancelled]
  * @returns {Promise<{totalEligible: number, renderedCount: number, skippedCount: number, errors: Array<object>}>}
  */
 async function renderMissingScheduleDocx(scheduleId, options = {}) {
   const db = options.db;
   const effectiveStorage = options.storage || getTeacherStorage();
   const progressCb = typeof options.progressCb === "function" ? options.progressCb : (() => {});
+  const isCancelled = typeof options.isCancelled === "function" ? options.isCancelled : (() => false);
 
   if (!scheduleId || !db) {
     const err = new Error("Thiếu tham số scheduleId hoặc database.");
@@ -110,6 +117,11 @@ async function renderMissingScheduleDocx(scheduleId, options = {}) {
   const errors = [];
 
   const worker = async (target) => {
+    if (isCancelled()) {
+      const err = new Error("Tác vụ đã bị hủy.");
+      err.code = "JOB_CANCELLED";
+      throw err;
+    }
     try {
       await renderGeneratedLessonPlanDocx(target.scheduleItemId, {
         db,
@@ -121,12 +133,15 @@ async function renderMissingScheduleDocx(scheduleId, options = {}) {
       const percent = Math.min(95, Math.round((completed / total) * 90) + 5);
       progressCb(percent, `Tạo Word ${completed}/${total}: ${target.lessonTitle}`);
     } catch (err) {
+      if (err.code === "JOB_CANCELLED" || isCancelled()) {
+        throw err;
+      }
       errors.push({ scheduleItemId: target.scheduleItemId, error: err.message, code: err.code || "RENDER_ERROR" });
     }
   };
 
   // Bounded concurrency pool of 2
-  await runWithBoundedConcurrency(itemsToRender, 2, worker);
+  await runWithBoundedConcurrency(itemsToRender, 2, worker, isCancelled);
   progressCb(100, `Đã hoàn tất tạo ${completed}/${total} file Word.`);
 
   return {
@@ -171,7 +186,7 @@ async function exportWeekWordZip(scheduleId, options = {}) {
 
   // 1. Check cache freshness unless explicit regenerate requested
   if (!regenerate) {
-    const freshness = await checkWeekExportFreshness(scheduleId, db, effectiveStorage);
+    const freshness = await checkWeekExportFreshness(scheduleId, db, effectiveStorage, { allowPartial });
     if (!freshness.isStale && freshness.exportRecord) {
       progressCb(100, "Đã có bộ giáo án tuần hợp lệ (sử dụng bản lưu sẵn).");
       return {
@@ -285,7 +300,9 @@ async function exportWeekWordZip(scheduleId, options = {}) {
     exportedItems: itemsToPackage,
     skippedItems,
     blockedItems,
-    isPartial: allowPartial
+    isPartial: allowPartial,
+    readinessSnapshotHash: readiness.readinessSnapshotHash,
+    readinessSnapshot: readiness.readinessSnapshot
   });
 
   zip.file("MANIFEST.json", JSON.stringify(manifest, null, 2));
@@ -314,7 +331,8 @@ async function exportWeekWordZip(scheduleId, options = {}) {
   const rawItems = db.getScheduleItems ? db.getScheduleItems(scheduleId) : [];
   const scheduleSnapshotHash = computeScheduleSnapshotHash(schedule, rawItems);
 
-  const weekStr = String(schedule.week_number || 1).padStart(2, "0");
+  const hasWeek = (schedule && schedule.week_number !== undefined && schedule.week_number !== null && schedule.week_number !== "");
+  const weekSegment = hasWeek ? `Tuan_${String(schedule.week_number).padStart(2, "0")}` : "Tuan_Chua-xac-dinh";
   const tempId = crypto.randomUUID();
   const tempPath = path.join(effectiveStorage.paths.weekExports, `_tmp_week_export_${tempId}.zip`);
 
@@ -325,7 +343,7 @@ async function exportWeekWordZip(scheduleId, options = {}) {
     fs.closeSync(fd);
   } catch (_) {}
 
-  const finalFileName = `Giao_an_Tuan_${weekStr}_${tempId.slice(0, 8)}.zip`;
+  const finalFileName = `Giao_an_${weekSegment}_${tempId.slice(0, 8)}.zip`;
   const finalPath = path.join(effectiveStorage.paths.weekExports, finalFileName);
 
   if (!isPathInside(effectiveStorage.paths.weekExports, finalPath)) {
@@ -359,7 +377,8 @@ async function exportWeekWordZip(scheduleId, options = {}) {
   }
 
   // 10. Clean up old export file now that new DB record is persisted
-  if (oldZipPath && oldZipPath !== finalPath && fs.existsSync(oldZipPath)) {
+  // Critical safety: only delete if contained inside weekExports directory
+  if (oldZipPath && oldZipPath !== finalPath && isPathInside(effectiveStorage.paths.weekExports, oldZipPath) && fs.existsSync(oldZipPath)) {
     try {
       fs.unlinkSync(oldZipPath);
     } catch (_) {}

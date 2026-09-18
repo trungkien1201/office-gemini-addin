@@ -45,7 +45,12 @@ function sanitizeZipEntryName(entryPath) {
  * @returns {Map<string, string>} scheduleItemId -> zipEntryName
  */
 function generateZipEntryNames(items, weekNumber) {
-  const rootFolder = `Giao_an_Tuan_${String(weekNumber || "01").padStart(2, "0")}`;
+  let rootFolder;
+  if (weekNumber !== undefined && weekNumber !== null && String(weekNumber).trim() !== "") {
+    rootFolder = `Giao_an_Tuan_${String(weekNumber).padStart(2, "0")}`;
+  } else {
+    rootFolder = "Giao_an_Tuan_Chua-xac-dinh";
+  }
   const nameMap = new Map();
   const seenNames = new Set();
 
@@ -85,10 +90,21 @@ function generateZipEntryNames(items, weekNumber) {
  * @param {Array<object>} [params.skippedItems]
  * @param {Array<object>} [params.blockedItems]
  * @param {boolean} [params.isPartial=false]
+ * @param {string} [params.readinessSnapshotHash=null]
+ * @param {Array<object>} [params.readinessSnapshot=null]
  * @returns {object}
  */
-function buildWeekExportManifest({ schedule, exportedItems, skippedItems = [], blockedItems = [], isPartial = false }) {
-  const weekNum = schedule.week_number || schedule.weekNumber || 1;
+function buildWeekExportManifest({
+  schedule,
+  exportedItems,
+  skippedItems = [],
+  blockedItems = [],
+  isPartial = false,
+  readinessSnapshotHash = null,
+  readinessSnapshot = null
+}) {
+  const rawWeek = schedule.week_number !== undefined ? schedule.week_number : schedule.weekNumber;
+  const weekNum = (rawWeek !== undefined && rawWeek !== null && String(rawWeek).trim() !== "") ? Number(rawWeek) : null;
   const createdAt = new Date().toISOString();
 
   const manifest = {
@@ -100,6 +116,8 @@ function buildWeekExportManifest({ schedule, exportedItems, skippedItems = [], b
     endDate: schedule.end_date || schedule.endDate || null,
     createdAt,
     isPartial: Boolean(isPartial),
+    readinessSnapshotHash: readinessSnapshotHash || null,
+    readinessSnapshot: readinessSnapshot || null,
     summary: {
       totalItems: exportedItems.length + skippedItems.length + blockedItems.length,
       exportedCount: exportedItems.length,

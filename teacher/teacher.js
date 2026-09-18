@@ -2049,12 +2049,19 @@ document.addEventListener("DOMContentLoaded", function () {
 
   async function loadWeekExportStatus() {
     if (!TeacherState.activeScheduleId) return;
-    const btnDownload = document.getElementById("btn-download-week-zip");
+    var btnDownload = document.getElementById("btn-download-week-zip");
     if (!btnDownload) return;
     try {
-      const res = await apiCall("/api/teacher/schedules/" + TeacherState.activeScheduleId + "/word-export");
+      var res = await apiCall("/api/teacher/schedules/" + TeacherState.activeScheduleId + "/word-export");
       if (res && res.exists && res.downloadUrl) {
         btnDownload.style.display = "inline-flex";
+        if (res.isPartial) {
+          var exported = res.exportedCount || 0;
+          var total = exported + (res.blockedCount || 0) + (res.skippedCount || 0);
+          btnDownload.textContent = "⬇ Tải ZIP (Đã xuất " + exported + "/" + total + " giáo án)";
+        } else {
+          btnDownload.textContent = "⬇ Tải ZIP tuần";
+        }
         btnDownload.onclick = function () {
           window.location.href = res.downloadUrl;
         };
@@ -2102,6 +2109,7 @@ document.addEventListener("DOMContentLoaded", function () {
         "PLAN_STALE": '<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b;">⚠ Nội dung giáo án đã cũ</span>',
         "PLAN_QA_REVIEW_REQUIRED": '<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b;">⚠ Cần duyệt giáo án</span>',
         "PLAN_QA_INVALID": '<span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid #ef4444;">❌ Giáo án chưa đạt chuẩn</span>',
+        "GRADE_NOT_CONFIGURED": '<span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid #ef4444;">❌ Khối lớp chưa cấu hình</span>',
         "TEMPLATE_MISSING": '<span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid #ef4444;">❌ Chưa có mẫu Word</span>',
         "TEMPLATE_STALE": '<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b;">⚠ Mẫu Word đã thay đổi</span>',
         "TEMPLATE_MAPPING_REVIEW_REQUIRED": '<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b;">⚠ Cần kiểm tra mapping mẫu</span>',
@@ -2179,16 +2187,17 @@ document.addEventListener("DOMContentLoaded", function () {
     }
   }
 
-  async function handleCreateWeekZip() {
+  async function handleCreateWeekZip(allowPartialOption) {
     if (!TeacherState.activeScheduleId) {
       showToast("error", "Vui lòng chọn hoặc nạp một kế hoạch tuần trước.");
       return;
     }
 
-    const pBox = document.getElementById("week-export-progress-box");
-    const pText = document.getElementById("week-export-progress-text");
-    const pPercent = document.getElementById("week-export-progress-percent");
-    const pBar = document.getElementById("week-export-progress-bar");
+    var isPartialRequested = Boolean(allowPartialOption);
+    var pBox = document.getElementById("week-export-progress-box");
+    var pText = document.getElementById("week-export-progress-text");
+    var pPercent = document.getElementById("week-export-progress-percent");
+    var pBar = document.getElementById("week-export-progress-bar");
 
     if (pBox) pBox.style.display = "block";
     if (pText) pText.textContent = "Khởi tạo tiến trình đóng gói giáo án tuần...";
@@ -2196,22 +2205,34 @@ document.addEventListener("DOMContentLoaded", function () {
     if (pBar) pBar.style.width = "0%";
 
     try {
-      const res = await apiCall("/api/teacher/schedules/" + TeacherState.activeScheduleId + "/export-word-zip", "POST", {
-        allowPartial: false,
+      var res = await apiCall("/api/teacher/schedules/" + TeacherState.activeScheduleId + "/export-word-zip", "POST", {
+        allowPartial: isPartialRequested,
         regenerate: true
       });
       if (res && res.jobId) {
-        await pollJobStatus(res.jobId, function (p) {
+        var completedJob = await pollJobStatus(res.jobId, function (p) {
           if (pText) pText.textContent = p.message || "Đang đóng gói ZIP...";
           if (pPercent) pPercent.textContent = (p.progress || 0) + "%";
           if (pBar) pBar.style.width = (p.progress || 0) + "%";
         });
-        showToast("success", "Đóng gói toàn bộ giáo án tuần thành công!");
+        var jobResult = completedJob && completedJob.result;
+        var manifest = jobResult && jobResult.manifest;
+        var isPartial = Boolean(manifest && manifest.isPartial);
+        if (isPartial) {
+          var summary = (manifest && manifest.summary) || {};
+          var exported = summary.exportedCount || 0;
+          var total = summary.totalItems || exported;
+          var blocked = summary.blockedCount || 0;
+          showToast("warning", "Đã xuất " + exported + "/" + total + " giáo án (còn " + blocked + " tiết chưa sẵn sàng).");
+        } else {
+          showToast("success", "Đóng gói toàn bộ giáo án tuần thành công!");
+        }
         await handleCheckWeekReadiness();
       }
     } catch (err) {
       if (err.code === "WEEK_EXPORT_BLOCKED") {
-        showToast("error", "Không thể xuất toàn bộ: còn tiết chưa sẵn sàng. Vui lòng kiểm tra danh sách.");
+        var blockedNum = (err.summary && err.summary.blockedItems) || (err.blockedItems && err.blockedItems.length) || 0;
+        showToast("error", "Không thể xuất toàn bộ: còn " + blockedNum + " tiết chưa sẵn sàng. Vui lòng kiểm tra danh sách.");
         await handleCheckWeekReadiness();
       } else {
         showToast("error", err.message);

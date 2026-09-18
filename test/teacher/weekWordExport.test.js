@@ -13,6 +13,7 @@ const {
   WEEK_WORD_EXPORT_VERSION,
   ITEM_STATES,
   ITEM_STATUS_LABELS,
+  getVietnameseDayOrder,
   buildWeekExportReadiness,
   sha256,
   mapDaySlug,
@@ -279,7 +280,7 @@ async function addLessonAndDocx(env, scheduleId, options = {}) {
     ...(options.plan || {})
   });
 
-  const qaStatus = options.qaStatus || "passed";
+  const qaStatus = options.qaStatus !== undefined ? options.qaStatus : "passed";
   const savedPlan = env.db.saveGeneratedLessonPlan({
     schedule_item_id: itemId,
     subject,
@@ -1077,3 +1078,446 @@ test("Phase 9 - Scenario 20: Full E2E V1 Pipeline (textbook -> catalog -> schedu
     env.cleanup();
   }
 });
+
+// ============================================================
+// PHASE 9.1 TEST SCENARIOS
+// ============================================================
+
+// 21. Strict QA allowlist in readiness (Requirements 1 & 2)
+test("Phase 9.1 - Scenario 21: Strict QA allowlist in week readiness", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-strict-qa";
+    env.db.createSchedule({ id: schId, week_number: 1, grade: 3 });
+
+    // item 1: passed -> ready
+    await addLessonAndDocx(env, schId, { itemId: "item-qa-passed", qaStatus: "passed", periodNumber: 1 });
+    // item 2: review without approval -> PLAN_QA_REVIEW_REQUIRED (skipDocx because unapproved review blocks docx render)
+    await addLessonAndDocx(env, schId, { itemId: "item-qa-review-unapproved", qaStatus: "review", qaReviewApproved: false, periodNumber: 2, skipDocx: true });
+    // item 3: review with approval -> ready
+    await addLessonAndDocx(env, schId, { itemId: "item-qa-review-approved", qaStatus: "review", qaReviewApproved: true, periodNumber: 3 });
+    // item 4: pending -> PLAN_QA_INVALID (skipDocx)
+    await addLessonAndDocx(env, schId, { itemId: "item-qa-pending", qaStatus: "pending", periodNumber: 4, skipDocx: true });
+    // item 5: null -> PLAN_QA_INVALID (skipDocx)
+    await addLessonAndDocx(env, schId, { itemId: "item-qa-null", qaStatus: null, periodNumber: 5, skipDocx: true });
+    // item 6: unknown -> PLAN_QA_INVALID (skipDocx)
+    await addLessonAndDocx(env, schId, { itemId: "item-qa-unknown", qaStatus: "some_weird_status", periodNumber: 6, skipDocx: true });
+
+    const readiness = await buildWeekExportReadiness(schId, env.db, env.storage);
+    assert.strictEqual(readiness.readyForExport, false);
+
+    const map = new Map(readiness.items.map(it => [it.scheduleItemId, it]));
+    assert.strictEqual(map.get("item-qa-passed").status, ITEM_STATES.READY);
+    assert.strictEqual(map.get("item-qa-review-unapproved").status, ITEM_STATES.PLAN_QA_REVIEW_REQUIRED);
+    assert.strictEqual(map.get("item-qa-review-approved").status, ITEM_STATES.READY);
+    assert.strictEqual(map.get("item-qa-pending").status, ITEM_STATES.PLAN_QA_INVALID);
+    assert.strictEqual(map.get("item-qa-null").status, ITEM_STATES.PLAN_QA_INVALID);
+    assert.strictEqual(map.get("item-qa-unknown").status, ITEM_STATES.PLAN_QA_INVALID);
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 22. Unknown grade blocked with GRADE_NOT_CONFIGURED (Requirement 17)
+test("Phase 9.1 - Scenario 22: Unknown grade blocked with GRADE_NOT_CONFIGURED without defaulting to Grade 1", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    // Clear profile grade
+    env.db.db.prepare("UPDATE teaching_profiles SET default_grade = NULL").run();
+
+    const schId = "sch-no-grade";
+    env.db.createSchedule({ id: schId, week_number: 2, grade: null, default_grade: null });
+
+    // Item without grade (skipDocx because missing grade blocks docx render)
+    await addLessonAndDocx(env, schId, { itemId: "item-nograde", grade: null, periodNumber: 1, skipDocx: true });
+
+    const readiness = await buildWeekExportReadiness(schId, env.db, env.storage);
+    const it = readiness.items.find(x => x.scheduleItemId === "item-nograde");
+    assert.ok(it);
+    assert.strictEqual(it.status, ITEM_STATES.GRADE_NOT_CONFIGURED);
+    assert.ok(it.blockers.includes(ITEM_STATES.GRADE_NOT_CONFIGURED));
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 23. Partial cache must never satisfy strict export (Requirements 3, 4, 28)
+test("Phase 9.1 - Scenario 23: Partial cache never satisfies strict export and full e2e cache regression", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-cache-mode";
+    env.db.createSchedule({ id: schId, week_number: 3, grade: 3 });
+
+    // 3 eligible items: 2 ready, 1 blocked (skip plan -> PLAN_MISSING)
+    await addLessonAndDocx(env, schId, { itemId: "item-p1", periodNumber: 1 });
+    await addLessonAndDocx(env, schId, { itemId: "item-p2", periodNumber: 2 });
+    await addLessonAndDocx(env, schId, { itemId: "item-p3-blocked", periodNumber: 3, skipPlan: true });
+
+    // Step A: export allowPartial=true -> succeeds, 2 DOCX
+    const partialRes = await exportWeekWordZip(schId, { allowPartial: true, db: env.db, storage: env.storage });
+    assert.strictEqual(partialRes.success, true);
+    assert.strictEqual(partialRes.manifest.isPartial, true);
+    assert.strictEqual(partialRes.manifest.items.length, 2);
+
+    // Step B: call strict allowPartial=false -> MUST NOT return cached partial ZIP -> WEEK_EXPORT_BLOCKED
+    await assert.rejects(
+      async () => {
+        await exportWeekWordZip(schId, { allowPartial: false, db: env.db, storage: env.storage });
+      },
+      (err) => {
+        assert.strictEqual(err.code, "WEEK_EXPORT_BLOCKED");
+        return true;
+      }
+    );
+
+    // Freshness check with allowPartial=false should return isStale: true with EXPORT_MODE_CHANGED
+    const freshnessStrict = await checkWeekExportFreshness(schId, env.db, env.storage, { allowPartial: false });
+    assert.strictEqual(freshnessStrict.isStale, true);
+    assert.strictEqual(freshnessStrict.reason, "EXPORT_MODE_CHANGED");
+
+    // Step C: make third item ready
+    const plan = createSamplePlan({ identity: { subject: "Toán", grade: 3, lessonTitle: "Phép cộng trong phạm vi 10 000", lessonPart: "Tiết 1" } });
+    env.db.saveGeneratedLessonPlan({
+      schedule_item_id: "item-p3-blocked",
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Phép cộng trong phạm vi 10 000",
+      plan,
+      qa_status: "passed"
+    });
+    await renderGeneratedLessonPlanDocx("item-p3-blocked", { db: env.db, storage: env.storage });
+
+    // Step D: call strict allowPartial=false -> produces 3 DOCX full ZIP
+    const fullRes = await exportWeekWordZip(schId, { allowPartial: false, db: env.db, storage: env.storage });
+    assert.strictEqual(fullRes.success, true);
+    assert.strictEqual(fullRes.manifest.isPartial, false);
+    assert.strictEqual(fullRes.manifest.items.length, 3);
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 24. Partial cache invalidates when blocked item becomes ready (Requirements 5, 6, 29)
+test("Phase 9.1 - Scenario 24: checkWeekExportFreshness flags EXPORT_READINESS_CHANGED after blocker resolved", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-readiness-inv";
+    env.db.createSchedule({ id: schId, week_number: 4, grade: 3 });
+
+    await addLessonAndDocx(env, schId, { itemId: "item-r1", periodNumber: 1 });
+    await addLessonAndDocx(env, schId, { itemId: "item-r2-blocked", periodNumber: 2, skipPlan: true });
+
+    // Create partial ZIP
+    const partExp = await exportWeekWordZip(schId, { allowPartial: true, db: env.db, storage: env.storage });
+    assert.strictEqual(partExp.success, true);
+
+    // Freshness should currently be fresh for partial
+    let freshness = await checkWeekExportFreshness(schId, env.db, env.storage, { allowPartial: true });
+    assert.strictEqual(freshness.isStale, false);
+
+    // Now resolve blocked item
+    const plan = createSamplePlan();
+    env.db.saveGeneratedLessonPlan({
+      schedule_item_id: "item-r2-blocked",
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 2",
+      plan,
+      qa_status: "passed"
+    });
+    await renderGeneratedLessonPlanDocx("item-r2-blocked", { db: env.db, storage: env.storage });
+
+    // Freshness must now flag EXPORT_READINESS_CHANGED
+    freshness = await checkWeekExportFreshness(schId, env.db, env.storage, { allowPartial: true });
+    assert.strictEqual(freshness.isStale, true);
+    assert.strictEqual(freshness.reason, "EXPORT_READINESS_CHANGED");
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 25. Strict QA regression: plan qa_status becomes pending/null invalidates ZIP (Requirement 30)
+test("Phase 9.1 - Scenario 25: Plan QA status changed to pending/null makes existing ZIP stale", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-qa-stale";
+    env.db.createSchedule({ id: schId, week_number: 5, grade: 3 });
+    await addLessonAndDocx(env, schId, { itemId: "item-qa-deg", periodNumber: 1 });
+
+    const exp = await exportWeekWordZip(schId, { db: env.db, storage: env.storage });
+    assert.strictEqual(exp.success, true);
+
+    let freshness = await checkWeekExportFreshness(schId, env.db, env.storage);
+    assert.strictEqual(freshness.isStale, false);
+
+    // Degrade QA status to pending in DB
+    env.db.db.prepare("UPDATE generated_lesson_plans SET qa_status = 'pending' WHERE schedule_item_id = ?")
+      .run("item-qa-deg");
+
+    // Readiness must block
+    const readiness = await buildWeekExportReadiness(schId, env.db, env.storage);
+    assert.strictEqual(readiness.readyForExport, false);
+    const it = readiness.items.find(x => x.scheduleItemId === "item-qa-deg");
+    assert.strictEqual(it.status, ITEM_STATES.PLAN_QA_INVALID);
+
+    // Existing ZIP must become stale
+    freshness = await checkWeekExportFreshness(schId, env.db, env.storage);
+    assert.strictEqual(freshness.isStale, true);
+    assert.strictEqual(freshness.reason, "PLAN_QA_INVALID");
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 26. Embedded MANIFEST.json validation (Requirements 10 & 31)
+test("Phase 9.1 - Scenario 26: Embedded MANIFEST.json validation (missing, invalid, mismatch)", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-manifest-qa";
+    env.db.createSchedule({ id: schId, week_number: 6, grade: 3 });
+    await addLessonAndDocx(env, schId, { itemId: "item-mani", periodNumber: 1 });
+
+    const exp = await exportWeekWordZip(schId, { db: env.db, storage: env.storage });
+    const originalZipBuf = fs.readFileSync(exp.zipArtifactPath);
+
+    // 1. Missing MANIFEST.json
+    const zipNoMani = await JSZip.loadAsync(originalZipBuf);
+    zipNoMani.remove("MANIFEST.json");
+    const bufNoMani = await zipNoMani.generateAsync({ type: "nodebuffer" });
+    const qa1 = await validateWeekExportZip(bufNoMani, exp.manifest);
+    assert.strictEqual(qa1.passed, false);
+    assert.ok(qa1.errors.some(e => e.includes("MANIFEST_MISSING")));
+
+    // 2. Invalid JSON in MANIFEST.json
+    const zipBadJson = await JSZip.loadAsync(originalZipBuf);
+    zipBadJson.file("MANIFEST.json", "{ malformed json: true, ");
+    const bufBadJson = await zipBadJson.generateAsync({ type: "nodebuffer" });
+    const qa2 = await validateWeekExportZip(bufBadJson, exp.manifest);
+    assert.strictEqual(qa2.passed, false);
+    assert.ok(qa2.errors.some(e => e.includes("MANIFEST_INVALID")));
+
+    // 3. Mismatched MANIFEST.json
+    const tamperedManifest = { ...exp.manifest, scheduleId: "sch-different-id" };
+    const zipMismatch = await JSZip.loadAsync(originalZipBuf);
+    zipMismatch.file("MANIFEST.json", JSON.stringify(tamperedManifest));
+    const bufMismatch = await zipMismatch.generateAsync({ type: "nodebuffer" });
+    const qa3 = await validateWeekExportZip(bufMismatch, exp.manifest);
+    assert.strictEqual(qa3.passed, false);
+    assert.ok(qa3.errors.some(e => e.includes("MANIFEST_MISMATCH")));
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 27. Unexpected ZIP entries rejected & unsafe entry chars (Requirements 11 & 12)
+test("Phase 9.1 - Scenario 27: Unexpected ZIP entries rejected with UNEXPECTED_ZIP_ENTRY and control characters", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-unexp-zip";
+    env.db.createSchedule({ id: schId, week_number: 7, grade: 3 });
+    await addLessonAndDocx(env, schId, { itemId: "item-unexp", periodNumber: 1 });
+
+    const exp = await exportWeekWordZip(schId, { db: env.db, storage: env.storage });
+    const originalZipBuf = fs.readFileSync(exp.zipArtifactPath);
+
+    // Add an unexpected file
+    const zipWithExtra = await JSZip.loadAsync(originalZipBuf);
+    zipWithExtra.file("unexpected_notes.txt", "Some unauthorized text file");
+    const bufWithExtra = await zipWithExtra.generateAsync({ type: "nodebuffer" });
+
+    const qa = await validateWeekExportZip(bufWithExtra, exp.manifest);
+    assert.strictEqual(qa.passed, false);
+    assert.ok(qa.errors.some(e => e.includes("UNEXPECTED_ZIP_ENTRY")));
+
+    // Add entry with control char
+    const zipWithControl = await JSZip.loadAsync(originalZipBuf);
+    zipWithControl.file("bad\x00entry.docx", "test");
+    const bufWithControl = await zipWithControl.generateAsync({ type: "nodebuffer" });
+    const qaControl = await validateWeekExportZip(bufWithControl, exp.manifest);
+    assert.strictEqual(qaControl.passed, false);
+    assert.ok(qaControl.errors.some(e => e.includes("UNSAFE_ZIP_ENTRY")));
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 28. External old ZIP delete containment safety (Requirements 13, 14, 32)
+test("Phase 9.1 - Scenario 28: External old ZIP path outside weekExports is NOT deleted on re-export", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-ext-del";
+    env.db.createSchedule({ id: schId, week_number: 8, grade: 3 });
+    await addLessonAndDocx(env, schId, { itemId: "item-ext-del", periodNumber: 1 });
+
+    // Create an external file outside storage.paths.weekExports
+    const externalDir = fs.mkdtempSync(path.join(os.tmpdir(), "teacher_ext_secret_"));
+    const externalFile = path.join(externalDir, "do-not-delete.txt");
+    fs.writeFileSync(externalFile, "CRITICAL SECRET DATA");
+
+    // Insert fake export record with external zip_artifact_path
+    env.db.db.prepare(`
+      INSERT INTO teaching_schedule_exports (id, schedule_id, status, zip_artifact_path, manifest_json, created_at, updated_at)
+      VALUES ('exp-fake', ?, 'completed', ?, '{}', datetime('now'), datetime('now'))
+    `).run(schId, externalFile);
+
+    // Now run exportWeekWordZip with regenerate: true
+    const res = await exportWeekWordZip(schId, { regenerate: true, db: env.db, storage: env.storage });
+    assert.strictEqual(res.success, true);
+
+    // External file must still exist and be intact
+    assert.strictEqual(fs.existsSync(externalFile), true);
+    assert.strictEqual(fs.readFileSync(externalFile, "utf8"), "CRITICAL SECRET DATA");
+
+    // Clean up external temp dir
+    fs.rmSync(externalDir, { recursive: true, force: true });
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 29. Unknown week number uses Chua-xac-dinh without fake Week 1 (Requirements 15, 16)
+test("Phase 9.1 - Scenario 29: Unknown week number uses Chua-xac-dinh and null weekNumber", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-no-week";
+    env.db.createSchedule({ id: schId, week_number: null, grade: 3 });
+    await addLessonAndDocx(env, schId, { itemId: "item-noweek", periodNumber: 1 });
+
+    const res = await exportWeekWordZip(schId, { db: env.db, storage: env.storage });
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.manifest.weekNumber, null);
+    assert.ok(path.basename(res.zipArtifactPath).startsWith("Giao_an_Tuan_Chua-xac-dinh"));
+    assert.ok(res.manifest.items[0].zipEntryName.startsWith("Giao_an_Tuan_Chua-xac-dinh/"));
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 30. Bulk render cancellation stops before next item and releases reservation (Requirements 21, 22, 23, 24)
+test("Phase 9.1 - Scenario 30: Bulk render cancellation stops execution and releases reservation", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-cancel-test";
+    env.db.createSchedule({ id: schId, week_number: 9, grade: 3 });
+
+    // Add 4 lessons without rendered docx
+    for (let i = 1; i <= 4; i++) {
+      await addLessonAndDocx(env, schId, { itemId: `item-c${i}`, periodNumber: i, skipDocx: true });
+    }
+
+    let cancelTriggered = false;
+    let itemsRendered = 0;
+
+    await assert.rejects(
+      async () => {
+        await renderMissingScheduleDocx(schId, {
+          db: env.db,
+          storage: env.storage,
+          progressCb: () => {
+            itemsRendered++;
+            cancelTriggered = true; // Cancel after first progress
+          },
+          isCancelled: () => cancelTriggered
+        });
+      },
+      (err) => {
+        assert.strictEqual(err.code, "JOB_CANCELLED");
+        return true;
+      }
+    );
+
+    // Ensure not all 4 items were rendered
+    const items = env.db.getScheduleItems(schId);
+    let docxCount = 0;
+    for (const it of items) {
+      const glp = env.db.getGeneratedLessonPlanByScheduleItem(it.id);
+      if (glp && glp.docx_artifact_path && fs.existsSync(glp.docx_artifact_path)) {
+        docxCount++;
+      }
+    }
+    assert.ok(docxCount < 4);
+
+    // Test API queue cancellation releases reservation
+    reservedWeekExportJobs.add(schId);
+    assert.strictEqual(reservedWeekExportJobs.has(schId), true);
+    const job = env.db.createJob(schId, "render_missing_docx");
+    const cancelReq = mockRequest("POST", {}, `/api/teacher/jobs/${job.id}/cancel`);
+    const cancelRes = mockResponse();
+    await handleTeacherApi(cancelReq, cancelRes, cancelReq.url, {}, { db: env.db, storage: env.storage, queue: { cancelJob: () => {} } });
+    assert.strictEqual(cancelRes.statusCode, 200);
+    assert.strictEqual(reservedWeekExportJobs.has(schId), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 31. Strict boolean validation on API options (Requirement 25)
+test("Phase 9.1 - Scenario 31: Strict boolean validation returns 400 INVALID_BOOLEAN_OPTION", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-bool-val";
+    env.db.createSchedule({ id: schId, week_number: 10, grade: 3 });
+
+    // 1. allowPartial as string "true"
+    const req1 = mockRequest("POST", { allowPartial: "true" }, `/api/teacher/schedules/${schId}/export-word-zip`);
+    const res1 = mockResponse();
+    await handleTeacherApi(req1, res1, req1.url, {}, { db: env.db, storage: env.storage });
+    assert.strictEqual(res1.statusCode, 400);
+    assert.strictEqual(res1.json().code, "INVALID_BOOLEAN_OPTION");
+
+    // 2. regenerate as number 1
+    const req2 = mockRequest("POST", { regenerate: 1 }, `/api/teacher/schedules/${schId}/export-word-zip`);
+    const res2 = mockResponse();
+    await handleTeacherApi(req2, res2, req2.url, {}, { db: env.db, storage: env.storage });
+    assert.strictEqual(res2.statusCode, 400);
+    assert.strictEqual(res2.json().code, "INVALID_BOOLEAN_OPTION");
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 32. Status API exposes partial state (Requirement 27)
+test("Phase 9.1 - Scenario 32: Status API exposes isPartial, exportedCount, blockedCount, skippedCount", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-status-api";
+    env.db.createSchedule({ id: schId, week_number: 11, grade: 3 });
+
+    await addLessonAndDocx(env, schId, { itemId: "item-st1", periodNumber: 1 });
+    await addLessonAndDocx(env, schId, { itemId: "item-st2-blocked", periodNumber: 2, skipPlan: true });
+
+    // Export partial
+    await exportWeekWordZip(schId, { allowPartial: true, db: env.db, storage: env.storage });
+
+    const req = mockRequest("GET", null, `/api/teacher/schedules/${schId}/word-export`);
+    const res = mockResponse();
+    await handleTeacherApi(req, res, req.url, {}, { db: env.db, storage: env.storage });
+
+    assert.strictEqual(res.statusCode, 200);
+    const body = res.json();
+    assert.strictEqual(body.success, true);
+    assert.strictEqual(body.isPartial, true);
+    assert.strictEqual(body.exportedCount, 1);
+    assert.strictEqual(body.blockedCount, 1);
+    assert.strictEqual(body.skippedCount, 0);
+    assert.strictEqual(body.zipArtifactPath, undefined); // No physical path
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 33. Vietnamese day ordering consistency across helpers (Requirements 18, 19, 20)
+test("Phase 9.1 - Scenario 33: getVietnameseDayOrder deterministic chronological sorting", async () => {
+  const days = ["Chủ Nhật", "Thứ 7", "Thứ Sáu", "Thứ Năm", "Thứ 4", "Thứ Ba", "Thứ Hai"];
+  const sorted = [...days].sort((a, b) => getVietnameseDayOrder(a) - getVietnameseDayOrder(b));
+  assert.deepStrictEqual(sorted, [
+    "Thứ Hai",
+    "Thứ Ba",
+    "Thứ 4",
+    "Thứ Năm",
+    "Thứ Sáu",
+    "Thứ 7",
+    "Chủ Nhật"
+  ]);
+});
+

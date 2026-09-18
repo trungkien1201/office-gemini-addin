@@ -41,8 +41,8 @@ async function validateWeekExportZip(zipBuffer, expectedManifest, options = {}) 
   const docxEntries = [];
 
   for (const entryName of entries) {
-    // 1. Check entry safety (no traversal, no backslashes, no drive letters)
-    if (entryName.includes("..") || entryName.startsWith("/") || entryName.startsWith("\\") || /^[a-zA-Z]:/.test(entryName)) {
+    // 1. Check entry safety (no traversal, no backslashes, no drive letters, no control characters)
+    if (entryName.includes("..") || entryName.startsWith("/") || entryName.startsWith("\\") || /^[a-zA-Z]:/.test(entryName) || /[\x00-\x1f\x7f]/.test(entryName)) {
       errors.push(`UNSAFE_ZIP_ENTRY: Tên tệp trong ZIP không an toàn: ${entryName}`);
     }
 
@@ -65,9 +65,43 @@ async function validateWeekExportZip(zipBuffer, expectedManifest, options = {}) 
 
   docxCount = docxEntries.length;
 
-  // 4. Manifest alignment checks
+  // 4. Embedded MANIFEST.json validation (Requirement 10)
+  const manifestEntry = zip.file("MANIFEST.json");
+  if (!manifestEntry) {
+    errors.push("MANIFEST_MISSING: Tệp MANIFEST.json bị thiếu trong gói ZIP.");
+  } else {
+    let parsedManifest = null;
+    try {
+      const manifestText = await manifestEntry.async("text");
+      parsedManifest = JSON.parse(manifestText);
+    } catch (err) {
+      errors.push(`MANIFEST_INVALID: MANIFEST.json trong ZIP không hợp lệ: ${err.message}`);
+    }
+
+    if (parsedManifest && expectedManifest) {
+      const isMismatch = (
+        parsedManifest.schemaVersion !== expectedManifest.schemaVersion ||
+        parsedManifest.exportVersion !== expectedManifest.exportVersion ||
+        String(parsedManifest.scheduleId || "") !== String(expectedManifest.scheduleId || "") ||
+        Boolean(parsedManifest.isPartial) !== Boolean(expectedManifest.isPartial) ||
+        (parsedManifest.summary && expectedManifest.summary && parsedManifest.summary.exportedCount !== expectedManifest.summary.exportedCount)
+      );
+      if (isMismatch) {
+        errors.push("MANIFEST_MISMATCH: Nội dung MANIFEST.json không khớp với dữ liệu xuất dự kiến.");
+      }
+    }
+  }
+
+  // 5. Unexpected files rejection & manifest alignment (Requirement 11)
   if (expectedManifest) {
     const expectedItems = expectedManifest.items || [];
+    const expectedEntrySet = new Set(["MANIFEST.json", ...expectedItems.map(it => it.zipEntryName)]);
+
+    for (const entryName of entries) {
+      if (!expectedEntrySet.has(entryName)) {
+        errors.push(`UNEXPECTED_ZIP_ENTRY: Tệp không mong muốn trong ZIP: ${entryName}`);
+      }
+    }
 
     // Strict count check: expected items count must match exactly
     if (docxCount !== expectedItems.length) {

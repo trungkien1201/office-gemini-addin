@@ -91,6 +91,9 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         if (tid) {
           reservedIndexJobs.delete(tid);
           reservedBatchScheduleJobs.delete(tid);
+          if (!j || j.status !== "running") {
+            reservedWeekExportJobs.delete(tid);
+          }
         }
       } catch (_) {}
     });
@@ -243,6 +246,9 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           if (targetId) {
             reservedIndexJobs.delete(targetId);
             reservedBatchScheduleJobs.delete(targetId);
+            if (!job || job.status !== "running") {
+              reservedWeekExportJobs.delete(targetId);
+            }
           }
           return sendJson(res, 200, { success: true });
         }
@@ -1449,7 +1455,8 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
                 return await renderMissingScheduleDocx(id, {
                   db,
                   storage,
-                  progressCb: (pct, msg) => progress(pct, msg)
+                  progressCb: (pct, msg) => progress(pct, msg),
+                  isCancelled: () => queue.isCancelled(job.id)
                 });
               } finally {
                 reservedWeekExportJobs.delete(id);
@@ -1477,6 +1484,22 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           const sch = db.getSchedule(id);
           if (!sch) return sendJson(res, 404, { error: "Không tìm thấy kế hoạch tuần.", code: "SCHEDULE_NOT_FOUND" });
 
+          const body = req.body || {};
+          if (body.allowPartial !== undefined && typeof body.allowPartial !== "boolean") {
+            return sendJson(res, 400, {
+              error: "Tùy chọn allowPartial phải là kiểu boolean (true/false).",
+              code: "INVALID_BOOLEAN_OPTION"
+            });
+          }
+          if (body.regenerate !== undefined && typeof body.regenerate !== "boolean") {
+            return sendJson(res, 400, {
+              error: "Tùy chọn regenerate phải là kiểu boolean (true/false).",
+              code: "INVALID_BOOLEAN_OPTION"
+            });
+          }
+          const allowPartial = body.allowPartial === true;
+          const regenerate = body.regenerate === true;
+
           if (reservedWeekExportJobs.has(id)) {
             return sendJson(res, 409, {
               error: "Đang có tác vụ xuất file hoặc tạo Word hàng loạt cho thời khóa biểu này.",
@@ -1486,10 +1509,6 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           reservedWeekExportJobs.add(id);
 
           try {
-            const body = req.body || {};
-            const allowPartial = body.allowPartial === true;
-            const regenerate = body.regenerate === true;
-
             const job = db.createJob(id, "export_word_zip");
             const runPromise = queue.runJob(job.id, "export_word_zip", async (progress) => {
               try {
@@ -1588,11 +1607,21 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
               };
             }
 
+            const isPartial = Boolean(exp && exp.manifest && exp.manifest.isPartial);
+            const expSummary = (exp && exp.manifest && exp.manifest.summary) || {};
+            const exportedCount = Number(expSummary.exportedCount) || 0;
+            const blockedCount = Number(expSummary.blockedCount) || 0;
+            const skippedCount = Number(expSummary.skippedCount) || 0;
+
             return sendJson(res, 200, {
               success: true,
               exists: !isStale && hasFile,
               isStale,
               reason,
+              isPartial,
+              exportedCount,
+              blockedCount,
+              skippedCount,
               summary: exp && exp.manifest ? exp.manifest.summary : null,
               manifest: safeManifest,
               downloadUrl: (!isStale && hasFile)

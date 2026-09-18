@@ -3,7 +3,8 @@
 const {
   WEEK_WORD_EXPORT_VERSION,
   ITEM_STATES,
-  ITEM_STATUS_LABELS
+  ITEM_STATUS_LABELS,
+  getVietnameseDayOrder
 } = require("./constants");
 
 const {
@@ -36,6 +37,7 @@ module.exports = {
   WEEK_WORD_EXPORT_VERSION,
   ITEM_STATES,
   ITEM_STATUS_LABELS,
+  getVietnameseDayOrder,
   buildWeekExportReadiness,
   sha256,
   mapDaySlug,

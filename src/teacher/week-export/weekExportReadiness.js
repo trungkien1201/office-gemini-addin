@@ -7,7 +7,8 @@ const { checkRenderedDocxFreshness } = require("../word-renderer/wordRenderFresh
 const { isTemplateAnalysisStale } = require("../word-template/wordTemplateAnalyzer");
 const { isPathInside } = require("../utils");
 const { getTeacherStorage } = require("../storage");
-const { ITEM_STATES } = require("./constants");
+const { ITEM_STATES, getVietnameseDayOrder } = require("./constants");
+const { sha256 } = require("./weekExportManifest");
 
 /**
  * Evaluates readiness of all schedule items in a teaching schedule for weekly Word export.
@@ -52,9 +53,8 @@ async function buildWeekExportReadiness(scheduleId, db, storage) {
     const dateB = b.date || "";
     if (dateA !== dateB) return dateA.localeCompare(dateB);
 
-    const dayOrder = { "Thứ 2": 2, "Thứ 3": 3, "Thứ 4": 4, "Thứ 5": 5, "Thứ 6": 6, "Thứ 7": 7, "Chủ nhật": 8 };
-    const orderA = dayOrder[a.day_of_week] || (Number(a.day_of_week) || 0);
-    const orderB = dayOrder[b.day_of_week] || (Number(b.day_of_week) || 0);
+    const orderA = getVietnameseDayOrder(a.day_of_week);
+    const orderB = getVietnameseDayOrder(b.day_of_week);
     if (orderA !== orderB) return orderA - orderB;
 
     const periodA = Number(a.period_number) || 0;
@@ -127,28 +127,27 @@ async function buildWeekExportReadiness(scheduleId, db, storage) {
     // 1b. Check plan freshness against current curriculum & schedule
     const planFreshness = checkGeneratedPlanFreshness(db, glp.plan, item);
     if (planFreshness && planFreshness.isStale) {
-      baseResult.lessonPlanStatus = "STALE";
-      baseResult.status = ITEM_STATES.PLAN_STALE;
-      baseResult.blockers.push(ITEM_STATES.PLAN_STALE);
+      if (planFreshness.reason === "GRADE_NOT_CONFIGURED") {
+        baseResult.lessonPlanStatus = "STALE";
+        baseResult.status = ITEM_STATES.GRADE_NOT_CONFIGURED;
+        baseResult.blockers.push(ITEM_STATES.GRADE_NOT_CONFIGURED);
+      } else {
+        baseResult.lessonPlanStatus = "STALE";
+        baseResult.status = ITEM_STATES.PLAN_STALE;
+        baseResult.blockers.push(ITEM_STATES.PLAN_STALE);
+      }
       blockedCount++;
       processedItems.push(baseResult);
       continue;
     }
 
-    // 1c. Check plan QA status
+    // 1c. Strict QA status allowlist (Requirements 1 & 2)
     const rawQaStatus = glp.qa_status;
-    const qaStatus = typeof rawQaStatus === "string" ? rawQaStatus.toLowerCase() : rawQaStatus;
+    const qaStatus = typeof rawQaStatus === "string" ? rawQaStatus.toLowerCase().trim() : null;
 
-    if (qaStatus === "failed" || qaStatus === "error") {
-      baseResult.lessonPlanStatus = "INVALID";
-      baseResult.status = ITEM_STATES.PLAN_QA_INVALID;
-      baseResult.blockers.push(ITEM_STATES.PLAN_QA_INVALID);
-      blockedCount++;
-      processedItems.push(baseResult);
-      continue;
-    }
-
-    if (qaStatus === "review") {
+    if (qaStatus === "passed") {
+      // Valid, proceed
+    } else if (qaStatus === "review") {
       const isApproved = Boolean(glp.qa_review_approved_at || glp.approvedQaReview);
       if (!isApproved) {
         baseResult.lessonPlanStatus = "REVIEW";
@@ -158,6 +157,14 @@ async function buildWeekExportReadiness(scheduleId, db, storage) {
         processedItems.push(baseResult);
         continue;
       }
+    } else {
+      // Any other state (null, undefined, 'pending', 'failed', 'error', unknown) is invalid
+      baseResult.lessonPlanStatus = "INVALID";
+      baseResult.status = ITEM_STATES.PLAN_QA_INVALID;
+      baseResult.blockers.push(ITEM_STATES.PLAN_QA_INVALID);
+      blockedCount++;
+      processedItems.push(baseResult);
+      continue;
     }
 
     if (glp.qaWarnings && Array.isArray(glp.qaWarnings)) {
@@ -169,7 +176,17 @@ async function buildWeekExportReadiness(scheduleId, db, storage) {
 
     // 2. Template checks
     const profile = db.getTeachingProfile ? db.getTeachingProfile() : null;
-    const targetGrade = (glp && glp.grade) || item.grade || (schedule && (schedule.grade || schedule.default_grade)) || (profile && (profile.defaultGrade || profile.default_grade)) || 1;
+    const rawGrade = (glp && glp.grade) || item.grade || (schedule && (schedule.grade || schedule.default_grade)) || (profile && (profile.defaultGrade || profile.default_grade));
+    const targetGrade = (rawGrade !== undefined && rawGrade !== null && rawGrade !== "") ? Number(rawGrade) : null;
+
+    if (!targetGrade || isNaN(targetGrade) || targetGrade < 1 || targetGrade > 12) {
+      baseResult.status = ITEM_STATES.GRADE_NOT_CONFIGURED;
+      baseResult.blockers.push(ITEM_STATES.GRADE_NOT_CONFIGURED);
+      blockedCount++;
+      processedItems.push(baseResult);
+      continue;
+    }
+
     const template = db.getSubjectTemplateBySubject(item.subject, targetGrade);
     if (!template) {
       baseResult.status = ITEM_STATES.TEMPLATE_MISSING;
@@ -281,9 +298,18 @@ async function buildWeekExportReadiness(scheduleId, db, storage) {
 
   const readyForExport = (blockedCount === 0 && readyCount > 0);
 
+  const canonicalReadinessSnapshot = processedItems.map(it => ({
+    scheduleItemId: it.scheduleItemId,
+    status: it.status,
+    blockers: [...(it.blockers || [])].sort()
+  }));
+  const readinessSnapshotHash = sha256(Buffer.from(JSON.stringify(canonicalReadinessSnapshot), "utf8"));
+
   return {
     scheduleId,
     readyForExport,
+    readinessSnapshotHash,
+    readinessSnapshot: canonicalReadinessSnapshot,
     summary: {
       totalItems: sortedItems.length,
       eligibleItems: eligibleCount,

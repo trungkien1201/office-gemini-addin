@@ -2213,7 +2213,9 @@ class TeacherDatabase {
     const createdAt = data.created_at || now;
     const planJson = typeof data.plan === "object" ? JSON.stringify(data.plan) : (data.plan_json || "{}");
     const warningsJson = typeof data.qa_warnings === "object" ? JSON.stringify(data.qa_warnings) : (data.qa_warnings_json || "[]");
-    const qaStatus = data.qa_status || data.qaStatus || "passed";
+    const qaStatus = data.qa_status !== undefined
+      ? data.qa_status
+      : (data.qaStatus !== undefined ? data.qaStatus : "passed");
     const docxPath = data.docx_artifact_path || data.docxArtifactPath || "";
     const renderMetadata = data.docx_render_metadata_json !== undefined
       ? (typeof data.docx_render_metadata_json === "string" ? data.docx_render_metadata_json : JSON.stringify(data.docx_render_metadata_json))
