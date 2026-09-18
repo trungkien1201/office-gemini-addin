@@ -142,7 +142,8 @@ async function generatePageUnderstanding(params = {}) {
     pageNumber,
     mode,
     hasImages: Boolean(params.hasImages || (typeof params.imageCount === "number" && params.imageCount > 0)),
-    imageAvailable: imageSourceAvailable
+    imageAvailable: imageSourceAvailable,
+    imageSourceAvailable
   });
 
   const baseOptions = {

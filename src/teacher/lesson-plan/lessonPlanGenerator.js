@@ -383,10 +383,10 @@ async function generateGroundedLessonPlan(db, scheduleItemId, options = {}) {
     // 1. Build and validate source context
     const context = await buildGroundedLessonSourceContext(db, scheduleItemId, options);
 
-    // Requirement 8: Guard against missing/incomplete visual evidence
+    // Requirement 8 & 14: Guard against missing/incomplete visual evidence
     if (context.evidencePack && Array.isArray(context.evidencePack.warnings)) {
       if (context.evidencePack.warnings.includes("EVIDENCE_VISUAL_INCOMPLETE")) {
-        if (!options.allowIncompleteVisual && !options.approvedVisualReview) {
+        if (!options.allowIncompleteVisual) {
           const err = new Error("Bài học có bài tập phụ thuộc yếu tố trực quan nhưng ngữ liệu hình ảnh chưa hoàn tất hoặc bị lỗi. Cần giáo viên kiểm tra trước khi soạn giáo án.");
           err.code = "EVIDENCE_VISUAL_INCOMPLETE";
           throw err;

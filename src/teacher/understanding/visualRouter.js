@@ -33,6 +33,12 @@ const EXERCISE_MARKER_REGEX = /(bài|câu)\s*\d+|^\s*\d+[\.\)]\s*/im;
 function evaluateVisualRouting(pageText = "", options = {}) {
   const mode = options.mode || "fast";
   const text = (typeof pageText === "string" ? pageText : "").trim();
+  const imageSourceAvailable = Boolean(
+    options.imageSourceAvailable ||
+    options.imageAvailable ||
+    options.mockAiResponse ||
+    options.pageImageBase64
+  );
   const hasImages = Boolean(
     options.hasImages ||
     (typeof options.imageCount === "number" && options.imageCount > 0)
@@ -70,6 +76,9 @@ function evaluateVisualRouting(pageText = "", options = {}) {
       triggers.push("sparse_text_with_image");
       maxWeight = Math.max(maxWeight, 0.85);
     }
+  } else if (imageSourceAvailable && text.length === 0) {
+    triggers.push("image_only_candidate");
+    maxWeight = Math.max(maxWeight, 0.95);
   }
 
   // 2. Check keyword patterns

@@ -501,7 +501,18 @@ test("Phase 3 - Schedule Availability: Trước index ready: false (TEXTBOOK_NOT
   const indexer = new TextbookIndexer({ db, storage });
   await indexer.indexTextbook(tb.id);
 
-  // 3. Kiểm tra availability SAU KHI INDEX: ready phải bằng true!
+  // Kiểm tra availability sau khi index nhưng chưa hiểu: ready phải bằng false
+  const availPendingReq = mockRequest("GET", null, `/api/teacher/schedules/${sch.id}/availability`);
+  const availPendingRes = mockResponse();
+  await handleTeacherApi(availPendingReq, availPendingRes, `/api/teacher/schedules/${sch.id}/availability`, {}, { db, storage });
+  assert.equal(availPendingRes.statusCode, 200);
+  assert.equal(availPendingRes.json().items[0].textbook.ready, false);
+  assert.equal(availPendingRes.json().items[0].textbook.reason, "TEXTBOOK_UNDERSTANDING_PENDING");
+
+  // Hoàn tất hiểu SGK
+  db.updateTextbookUnderstandingStatus(tb.id, "completed");
+
+  // 3. Kiểm tra availability SAU KHI INDEX + HIỂU SGK: ready phải bằng true!
   const availAfterReq = mockRequest("GET", null, `/api/teacher/schedules/${sch.id}/availability`);
   const availAfterRes = mockResponse();
   await handleTeacherApi(availAfterReq, availAfterRes, `/api/teacher/schedules/${sch.id}/availability`, {}, { db, storage });

@@ -69,6 +69,32 @@ async function buildGroundedLessonSourceContext(db, scheduleItemId, options = {}
 
   const catalogLesson = grounding.lesson;
   const textbook = grounding.textbook;
+
+  // Requirement 2 & 3: Refuse generation if textbook understanding is not ready
+  if (!options.allowLegacyTextGrounding) {
+    const uSt = textbook.understanding_status || "pending";
+    if (uSt === "pending") {
+      const error = new Error("Sách giáo khoa chưa hoàn tất phân tích bóc tách (Page Understanding).");
+      error.code = "TEXTBOOK_UNDERSTANDING_PENDING";
+      throw error;
+    }
+    if (uSt === "understanding") {
+      const error = new Error("Sách giáo khoa đang trong tiến trình phân tích bóc tách (Page Understanding).");
+      error.code = "TEXTBOOK_UNDERSTANDING_RUNNING";
+      throw error;
+    }
+    if (uSt === "partial") {
+      const error = new Error("Sách giáo khoa mới chỉ được phân tích một phần, chưa sẵn sàng soạn giáo án.");
+      error.code = "TEXTBOOK_UNDERSTANDING_PARTIAL";
+      throw error;
+    }
+    if (uSt === "review" && options.approvedVisualReview !== true) {
+      const error = new Error("Sách giáo khoa có trang cần giáo viên kiểm tra (review). Cần xác nhận phê duyệt (approvedVisualReview) để tiếp tục.");
+      error.code = "TEXTBOOK_UNDERSTANDING_REVIEW";
+      throw error;
+    }
+  }
+
   const startPage = catalogLesson.start_page;
   const endPage = catalogLesson.end_page;
 
@@ -134,14 +160,16 @@ async function buildGroundedLessonSourceContext(db, scheduleItemId, options = {}
       title: catalogLesson.title,
       lessonPart: item.lesson_part,
       startPage,
-      endPage
+      endPage,
+      requireUnderstandingReady: true,
+      allowLegacyTextGrounding: Boolean(options.allowLegacyTextGrounding)
     });
   } catch (err) {
     if (options.allowLegacyTextGrounding) {
       evidencePack = null;
     } else {
       const error = new Error(`Không thể xây dựng LessonEvidencePack cho bài học '${catalogLesson.title}': ${err.message}`);
-      error.code = "EVIDENCE_PACK_BUILD_FAILED";
+      error.code = err.code || "EVIDENCE_PACK_BUILD_FAILED";
       error.diagnostic = err.message;
       throw error;
     }

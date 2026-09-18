@@ -1273,3 +1273,478 @@ test("Real elementary visual exercise: Bài 2 Tìm và viết tên sự vật b�
   assert.equal(understanding.needsReview, false);
   assert.equal(understanding.provider, "9router");
 });
+
+// ============================================================
+// FINAL READINESS & VISION ROUTING REGRESSION TESTS
+// ============================================================
+
+test("Requirement 11: Routing integration test through API /understand (Cases A, B, C)", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+  const queue = new JobQueue({ db });
+
+  try {
+    const pdfPath = path.join(tmpDir, "sample.pdf");
+    fs.writeFileSync(pdfPath, "mock pdf bytes");
+
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 2,
+      subject: "Tiếng Việt",
+      title: "Tiếng Việt 2",
+      pdf_path: pdfPath,
+      page_count: 3,
+      index_status: "indexed",
+      understanding_status: "pending"
+    });
+
+    // Case A: Page 1 empty raw text, render source available -> image_only_candidate -> useVision: true
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textContent: ""
+    });
+
+    // Case B: Page 2 sparse plain text, no visual keywords -> useVision: false
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 2,
+      textContent: "Lời nói đầu của sách giáo khoa."
+    });
+
+    // Case C: Page 3 visual instruction text -> useVision: true
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 3,
+      textContent: "Tìm và viết tên sự vật bắt đầu bằng c hoặc k trong các hình dưới đây."
+    });
+
+    const progressMessages = [];
+    const origEmit = queue.emit.bind(queue);
+    queue.emit = function (event, data) {
+      if (data && data.message) {
+        progressMessages.push(data.message);
+      }
+      return origEmit(event, data);
+    };
+
+    const req = {
+      method: "POST",
+      body: {
+        mockAiResponse: (prompt) => {
+          return JSON.stringify({
+            schemaVersion: "v1",
+            headings: [{ text: "Bài học", level: 1, sectionType: "lesson_title" }],
+            contentBlocks: [{ id: "b1", type: "paragraph", text: "Nội dung" }],
+            exercises: [],
+            visualElements: []
+          });
+        }
+      }
+    };
+
+    let resStatus = 0;
+    let resData = null;
+    const res = {
+      writeHead(s) { resStatus = s; },
+      end(d) { resData = JSON.parse(d); }
+    };
+
+    await handleTeacherApi(req, res, `/api/teacher/textbooks/${tb.id}/understand`, {}, { db, storage, queue });
+    assert.equal(resStatus, 202);
+
+    await queue.waitForJob(resData.jobId, 5000);
+
+    const u1 = db.getPageUnderstanding(tb.id, 1);
+    const u2 = db.getPageUnderstanding(tb.id, 2);
+    const u3 = db.getPageUnderstanding(tb.id, 3);
+
+    // Case A: visionUsed = true, reason contains image_only_candidate
+    assert.ok(u1);
+    assert.equal(u1.understanding.visionUsed, true);
+    assert.ok(u1.understanding.visualRoutingReason.includes("image_only_candidate"));
+
+    // Case B: visionUsed = false, reason contains no_visual_triggers
+    assert.ok(u2);
+    assert.equal(u2.understanding.visionUsed, false);
+    assert.equal(u2.understanding.visualRoutingReason, "no_visual_triggers");
+
+    // Case C: visionUsed = true, reason contains visual_observation
+    assert.ok(u3);
+    assert.equal(u3.understanding.visionUsed, true);
+    assert.ok(u3.understanding.visualRoutingReason.includes("visual_observation"));
+
+    // Verify progress routing decision matched stored PageUnderstanding.visionUsed
+    const p1Prog = progressMessages.find(m => m.toLowerCase().includes("trang 1"));
+    const p2Prog = progressMessages.find(m => m.toLowerCase().includes("trang 2"));
+    const p3Prog = progressMessages.find(m => m.toLowerCase().includes("trang 3"));
+
+    assert.ok(p1Prog && p1Prog.includes("cần Vision"), "Progress for page 1 indicates Vision required");
+    assert.ok(p2Prog && !p2Prog.includes("cần Vision"), "Progress for page 2 does not request Vision");
+    assert.ok(p3Prog && p3Prog.includes("cần Vision"), "Progress for page 3 indicates Vision required");
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Requirement 12: Readiness regression test (pending -> false, completed -> true)", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+
+  try {
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Toán",
+      title: "Toán 3 - Tập 1",
+      index_status: "indexed",
+      understanding_status: "pending"
+    });
+
+    db.saveSubjectTemplate({
+      subject: "Toán",
+      gradeScope: "3",
+      name: "Mẫu giáo án Toán 3"
+    });
+
+    const sch = db.createSchedule({ weekNumber: 1 });
+    db.addScheduleItem(sch.id, {
+      dayOfWeek: "Hai",
+      periodNumber: 1,
+      subject: "Toán",
+      lessonTitle: "Bài 1: Ôn tập các số đến 1000",
+      teacherType: "homeroom"
+    });
+
+    // 1. Availability when understanding_status is 'pending': NOT READY
+    let resStatus = 0;
+    let resData = null;
+    const req = { method: "GET" };
+    const res = {
+      writeHead(s) { resStatus = s; },
+      end(d) { resData = JSON.parse(d); }
+    };
+
+    await handleTeacherApi(req, res, `/api/teacher/schedules/${sch.id}/availability`, {}, { db, storage });
+    assert.equal(resStatus, 200);
+    assert.equal(resData.items[0].textbook.ready, false);
+    assert.equal(resData.items[0].isReadyForGeneration, false);
+    assert.equal(resData.items[0].textbook.reason, "TEXTBOOK_UNDERSTANDING_PENDING");
+    assert.equal(resData.readyForGenerationCount, 0);
+    assert.equal(resData.blockedCount, 1);
+
+    // 2. Set understanding_status to 'completed': READY
+    db.updateTextbookUnderstandingStatus(tb.id, "completed");
+
+    let resStatus2 = 0;
+    let resData2 = null;
+    const res2 = {
+      writeHead(s) { resStatus2 = s; },
+      end(d) { resData2 = JSON.parse(d); }
+    };
+
+    await handleTeacherApi(req, res2, `/api/teacher/schedules/${sch.id}/availability`, {}, { db, storage });
+    assert.equal(resStatus2, 200);
+    assert.equal(resData2.items[0].textbook.ready, true);
+    assert.equal(resData2.items[0].isReadyForGeneration, true);
+    assert.equal(resData2.items[0].textbook.reason, null);
+    assert.equal(resData2.readyForGenerationCount, 1);
+    assert.equal(resData2.blockedCount, 0);
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Requirement 13: Direct generation regression (pending blocks without AI call, completed proceeds)", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+
+  try {
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Toán",
+      title: "Toán 3 - Tập 1",
+      index_status: "indexed",
+      understanding_status: "pending"
+    });
+
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 10,
+      textContent: "Bài 5: Bảng nhân 6"
+    });
+
+    const lessonId = db.addCatalogLesson({
+      textbook_id: tb.id,
+      lesson_number: 5,
+      title: "Bảng nhân 6",
+      start_page: 10,
+      end_page: 10,
+      status: "confirmed"
+    });
+
+    const sch = db.createSchedule({ weekNumber: 1 });
+    const itemId = db.addScheduleItem(sch.id, {
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bảng nhân 6",
+      matched_lesson_id: lessonId,
+      status: "confirmed",
+      teacher_type: "homeroom"
+    });
+
+    let aiCallCount = 0;
+    const mockPlanAiResponse = () => {
+      aiCallCount++;
+      return JSON.stringify({
+        requirements: {
+          competencies: [
+            { id: "OBJ-1", category: "specific", description: "Học thuộc bảng nhân 6" }
+          ],
+          qualities: ["Chăm chỉ"]
+        },
+        materials: { teacher: ["Bảng phụ"], students: ["SGK"] },
+        activities: [
+          {
+            id: "act-1",
+            phase: "warmup",
+            name: "Khởi động",
+            durationMinutes: 35,
+            objectiveIds: ["OBJ-1"],
+            teacherActions: "GV tổ chức trò chơi",
+            studentActions: "HS hát và đếm theo nhịp",
+            questions: ["6 x 1 = ?"],
+            expectedProducts: "Kết quả đúng",
+            assessment: "Quan sát",
+            sourceReferences: [{ pdfPage: 10, sourceType: "text", evidence: "Bảng nhân 6" }],
+            isAiSupplemented: false
+          }
+        ],
+        homework: "Ôn tập bảng nhân 6"
+      });
+    };
+
+    // 1. Direct POST /schedule-items/:id/generate-plan when understanding is pending
+    const req = {
+      method: "POST",
+      body: { regenerate: true }
+    };
+    let resStatus = 0;
+    let resData = null;
+    const res = {
+      writeHead(s) { resStatus = s; },
+      end(d) { resData = JSON.parse(d); }
+    };
+
+    await handleTeacherApi(req, res, `/api/teacher/schedule-items/${itemId}/generate-plan`, {}, {
+      db,
+      storage,
+      mockAiResponse: mockPlanAiResponse,
+      repairAiResponse: mockPlanAiResponse
+    });
+
+    assert.equal(resStatus, 400);
+    assert.equal(resData.code, "TEXTBOOK_UNDERSTANDING_PENDING");
+    assert.equal(aiCallCount, 0, "No AI call made when understanding is pending");
+
+    // 2. Set understanding_status to completed -> direct POST succeeds
+    db.updateTextbookUnderstandingStatus(tb.id, "completed");
+
+    let resStatus2 = 0;
+    let resData2 = null;
+    const res2 = {
+      writeHead(s) { resStatus2 = s; },
+      end(d) { resData2 = JSON.parse(d); }
+    };
+
+    await handleTeacherApi(req, res2, `/api/teacher/schedule-items/${itemId}/generate-plan`, {}, {
+      db,
+      storage,
+      mockAiResponse: mockPlanAiResponse,
+      repairAiResponse: mockPlanAiResponse
+    });
+
+    assert.equal(resStatus2, 200);
+    assert.equal(resData2.success, true);
+    assert.ok(resData2.plan);
+    assert.equal(aiCallCount, 1, "AI call executed after completed understanding");
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Requirement 14: Review regression (unapproved blocks, approved proceeds unless visual incomplete)", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+
+  try {
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Toán",
+      title: "Toán 3 - Review Test",
+      index_status: "indexed",
+      understanding_status: "review"
+    });
+
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 20,
+      textContent: "Bài 1 Quan sát hình và tính"
+    });
+
+    const lessonId = db.addCatalogLesson({
+      textbook_id: tb.id,
+      lesson_number: 1,
+      title: "Hình học trực quan",
+      start_page: 20,
+      end_page: 20,
+      status: "confirmed"
+    });
+
+    const sch = db.createSchedule({ weekNumber: 1 });
+    const itemId = db.addScheduleItem(sch.id, {
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Hình học trực quan",
+      matched_lesson_id: lessonId,
+      status: "confirmed",
+      teacher_type: "homeroom"
+    });
+
+    // Understanding page 20 with missing visual elements (causing EVIDENCE_VISUAL_INCOMPLETE)
+    db.upsertPageUnderstanding({
+      textbookId: tb.id,
+      pageNumber: 20,
+      textbookIndexRevision: tb.index_revision || 0,
+      understanding: {
+        schemaVersion: "v1",
+        pageNumber: 20,
+        headings: [{ text: "Hình học trực quan", level: 1, sectionType: "lesson_title" }],
+        contentBlocks: [{ id: "b1", type: "paragraph", text: "Quan sát hình" }],
+        exercises: [
+          {
+            id: "ex_p20_1",
+            label: "Bài 1",
+            prompt: "Quan sát hình vẽ",
+            visualDependency: true,
+            visualRefs: ["vis_missing_1"]
+          }
+        ],
+        visualElements: [] // vis_missing_1 is missing!
+      }
+    });
+
+    const mockPlanAiResponse = () => JSON.stringify({
+      requirements: {
+        competencies: [
+          { id: "OBJ-1", category: "specific", description: "Nhận biết hình" }
+        ],
+        qualities: ["Chăm chỉ"]
+      },
+      materials: { teacher: ["SGK"], students: ["Vở"] },
+      activities: [
+        {
+          id: "act-1",
+          phase: "practice",
+          name: "Luyện tập",
+          durationMinutes: 35,
+          objectiveIds: ["OBJ-1"],
+          teacherActions: "GV hướng dẫn quan sát",
+          studentActions: "HS làm bài 1",
+          questions: ["Hình nào đúng?"],
+          expectedProducts: "Bài làm",
+          assessment: "Đánh giá",
+          sourceReferences: [{ pdfPage: 20, sourceType: "text", evidence: "Quan sát hình" }],
+          isAiSupplemented: false
+        }
+      ],
+      homework: "Làm bài tập"
+    });
+
+    // 1. Without approvedVisualReview: blocks with TEXTBOOK_UNDERSTANDING_REVIEW
+    let resStatus1 = 0;
+    let resData1 = null;
+    const req1 = { method: "POST", body: { regenerate: true } };
+    const res1 = {
+      writeHead(s) { resStatus1 = s; },
+      end(d) { resData1 = JSON.parse(d); }
+    };
+
+    await handleTeacherApi(req1, res1, `/api/teacher/schedule-items/${itemId}/generate-plan`, {}, {
+      db,
+      storage,
+      mockAiResponse: mockPlanAiResponse,
+      repairAiResponse: mockPlanAiResponse
+    });
+
+    assert.equal(resStatus1, 400);
+    assert.equal(resData1.code, "TEXTBOOK_UNDERSTANDING_REVIEW");
+
+    // 2. With approvedVisualReview: true, but visual evidence incomplete -> STILL BLOCKS with EVIDENCE_VISUAL_INCOMPLETE
+    let resStatus2 = 0;
+    let resData2 = null;
+    const req2 = { method: "POST", body: { regenerate: true, approvedVisualReview: true } };
+    const res2 = {
+      writeHead(s) { resStatus2 = s; },
+      end(d) { resData2 = JSON.parse(d); }
+    };
+
+    await handleTeacherApi(req2, res2, `/api/teacher/schedule-items/${itemId}/generate-plan`, {}, {
+      db,
+      storage,
+      mockAiResponse: mockPlanAiResponse,
+      repairAiResponse: mockPlanAiResponse
+    });
+
+    assert.equal(resStatus2, 400);
+    assert.equal(resData2.code, "EVIDENCE_VISUAL_INCOMPLETE");
+
+    // 3. Resolve visual elements so evidence pack is complete
+    db.upsertPageUnderstanding({
+      textbookId: tb.id,
+      pageNumber: 20,
+      textbookIndexRevision: tb.index_revision || 0,
+      understanding: {
+        schemaVersion: "v1",
+        pageNumber: 20,
+        headings: [{ text: "Hình học trực quan", level: 1, sectionType: "lesson_title" }],
+        contentBlocks: [{ id: "b1", type: "paragraph", text: "Quan sát hình" }],
+        exercises: [
+          {
+            id: "ex_p20_1",
+            label: "Bài 1",
+            prompt: "Quan sát hình vẽ",
+            visualDependency: true,
+            visualRefs: ["vis_complete_1"]
+          }
+        ],
+        visualElements: [
+          { id: "vis_complete_1", type: "illustration", description: "Hình tam giác", pedagogicalRole: "exercise_target" }
+        ]
+      }
+    });
+
+    // Now with approvedVisualReview: true, generation succeeds
+    let resStatus3 = 0;
+    let resData3 = null;
+    const res3 = {
+      writeHead(s) { resStatus3 = s; },
+      end(d) { resData3 = JSON.parse(d); }
+    };
+
+    await handleTeacherApi(req2, res3, `/api/teacher/schedule-items/${itemId}/generate-plan`, {}, {
+      db,
+      storage,
+      mockAiResponse: mockPlanAiResponse,
+      repairAiResponse: mockPlanAiResponse
+    });
+
+    assert.equal(resStatus3, 200);
+    assert.equal(resData3.success, true);
+    assert.ok(resData3.plan);
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

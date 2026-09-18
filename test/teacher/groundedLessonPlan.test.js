@@ -43,8 +43,8 @@ function createTestDb() {
 
   // Create textbook
   db.db.prepare(`
-    INSERT INTO textbooks (id, book_series_id, grade, subject, volume, title, edition_year, publisher, pdf_path, index_status, index_revision, page_count, uploaded_at)
-    VALUES ('tb-toan-3', 'ket-noi-tri-thuc', 3, 'Toán', 1, 'Toán 3 Tập 1', 2023, 'NXB Giáo dục', 'storage/toan3.pdf', 'indexed', 1, 80, ?)
+    INSERT INTO textbooks (id, book_series_id, grade, subject, volume, title, edition_year, publisher, pdf_path, index_status, index_revision, page_count, understanding_status, uploaded_at)
+    VALUES ('tb-toan-3', 'ket-noi-tri-thuc', 3, 'Toán', 1, 'Toán 3 Tập 1', 2023, 'NXB Giáo dục', 'storage/toan3.pdf', 'indexed', 1, 80, 'completed', ?)
   `).run(now);
 
   // Create textbook pages: page 10 and 11

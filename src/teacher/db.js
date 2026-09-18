@@ -1233,6 +1233,15 @@ class TeacherDatabase {
       attrs.index_status || attrs.indexStatus || "pending",
       now
     );
+
+    const rawUnderstandingStatus = attrs.understanding_status || attrs.understandingStatus;
+    const understandingStatus = rawUnderstandingStatus !== undefined
+      ? rawUnderstandingStatus
+      : ((attrs.index_status === "indexed" || attrs.indexStatus === "indexed") ? "completed" : "pending");
+    if (understandingStatus && understandingStatus !== "pending") {
+      this.updateTextbookUnderstandingStatus(id, understandingStatus);
+    }
+
     return this.getTextbook(id);
   }
 

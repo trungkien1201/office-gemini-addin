@@ -872,10 +872,23 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
                   if (queue.isCancelled(job.id)) return;
 
                   const pNum = Number(p.page_number);
+                  const imageExists = Boolean(p.image_path && fs.existsSync(p.image_path));
+                  const imageSourceAvailable = Boolean(
+                    imageExists ||
+                    (currentTb.pdf_path && fs.existsSync(currentTb.pdf_path)) ||
+                    body.mockAiResponse
+                  );
+                  const hasImages = Boolean(
+                    imageExists ||
+                    (p.metadata && (p.metadata.hasImages || (typeof p.metadata.imageCount === "number" && p.metadata.imageCount > 0)))
+                  );
+
                   const routing = evaluateVisualRouting(p.searchable_text || p.text_content || "", {
                     pageNumber: pNum,
                     mode,
-                    hasImages: Boolean(p.image_path && fs.existsSync(p.image_path)) || Boolean(currentTb.pdf_path && fs.existsSync(currentTb.pdf_path))
+                    hasImages,
+                    imageAvailable: imageSourceAvailable,
+                    imageSourceAvailable
                   });
 
                   if (routing.useVision) {
@@ -900,7 +913,8 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
                     textbookId: id,
                     textbookIndexRevision: currentTb.index_revision,
                     ocrUsed: Boolean(p.metadata && p.metadata.ocrUsed),
-                    mockAiResponse: body.mockAiResponse
+                    mockAiResponse: body.mockAiResponse,
+                    routing
                   });
 
                   db.upsertPageUnderstanding({
@@ -1319,28 +1333,45 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
               };
             } else {
               const st = bestCandidate.index_status || "pending";
+              const uSt = bestCandidate.understanding_status || "pending";
               let ready = false;
               let reason = null;
-              if (st === "indexed") {
-                ready = true;
-                reason = null;
-              } else if (st === "pending") {
-                reason = "TEXTBOOK_PENDING";
-              } else if (st === "uploaded") {
-                reason = "TEXTBOOK_NOT_INDEXED";
-              } else if (st === "indexing") {
-                reason = "TEXTBOOK_INDEXING";
-              } else if (st === "error") {
-                reason = "TEXTBOOK_INDEX_ERROR";
+              if (st !== "indexed") {
+                if (st === "pending") {
+                  reason = "TEXTBOOK_PENDING";
+                } else if (st === "uploaded") {
+                  reason = "TEXTBOOK_NOT_INDEXED";
+                } else if (st === "indexing") {
+                  reason = "TEXTBOOK_INDEXING";
+                } else if (st === "error") {
+                  reason = "TEXTBOOK_INDEX_ERROR";
+                } else {
+                  reason = "TEXTBOOK_UNKNOWN";
+                }
               } else {
-                reason = "TEXTBOOK_UNKNOWN";
+                if (uSt === "completed") {
+                  ready = true;
+                  reason = null;
+                } else if (uSt === "understanding") {
+                  ready = false;
+                  reason = "TEXTBOOK_UNDERSTANDING_RUNNING";
+                } else if (uSt === "partial") {
+                  ready = false;
+                  reason = "TEXTBOOK_UNDERSTANDING_PARTIAL";
+                } else if (uSt === "review") {
+                  ready = false;
+                  reason = "TEXTBOOK_UNDERSTANDING_REVIEW";
+                } else {
+                  ready = false;
+                  reason = "TEXTBOOK_UNDERSTANDING_PENDING";
+                }
               }
 
               textbookInfo = {
                 exists: true,
                 ready,
                 status: st,
-                understandingStatus: bestCandidate.understanding_status || "pending",
+                understandingStatus: uSt,
                 reason,
                 textbookId: bestCandidate.id,
                 title: bestCandidate.title,
@@ -1522,8 +1553,12 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           if (body.approvedLowConfidence !== undefined && typeof body.approvedLowConfidence !== "boolean") {
             return sendJson(res, 400, { error: "Tham số approvedLowConfidence phải là giá trị boolean.", code: "INVALID_BOOLEAN_OPTION" });
           }
+          if (body.approvedVisualReview !== undefined && typeof body.approvedVisualReview !== "boolean") {
+            return sendJson(res, 400, { error: "Tham số approvedVisualReview phải là giá trị boolean.", code: "INVALID_BOOLEAN_OPTION" });
+          }
           const regenerate = body.regenerate === true;
           const approvedLowConfidence = body.approvedLowConfidence === true;
+          const approvedVisualReview = body.approvedVisualReview === true;
 
           // Requirement 11: Duration validation
           const rawDuration = body.totalDurationMinutes !== undefined ? body.totalDurationMinutes : body.durationMinutes;
@@ -1554,6 +1589,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
                 const batchOptions = {
                   totalDurationMinutes,
                   approvedLowConfidence,
+                  approvedVisualReview,
                   regenerate,
                   model: runtime.model,
                   provider: runtime.provider,
@@ -1993,8 +2029,12 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           if (body.approvedLowConfidence !== undefined && typeof body.approvedLowConfidence !== "boolean") {
             return sendJson(res, 400, { error: "Tham số approvedLowConfidence phải là giá trị boolean.", code: "INVALID_BOOLEAN_OPTION" });
           }
+          if (body.approvedVisualReview !== undefined && typeof body.approvedVisualReview !== "boolean") {
+            return sendJson(res, 400, { error: "Tham số approvedVisualReview phải là giá trị boolean.", code: "INVALID_BOOLEAN_OPTION" });
+          }
           const regenerate = body.regenerate === true;
           const approvedLowConfidence = body.approvedLowConfidence === true;
+          const approvedVisualReview = body.approvedVisualReview === true;
 
           // Requirement 11: Duration validation
           const rawDuration = body.totalDurationMinutes !== undefined ? body.totalDurationMinutes : body.durationMinutes;
@@ -2039,6 +2079,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           const planOptions = {
             totalDurationMinutes,
             approvedLowConfidence,
+            approvedVisualReview,
             regenerate,
             model: runtime.model,
             provider: runtime.provider,

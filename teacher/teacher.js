@@ -231,7 +231,16 @@ async function loadTextbooks() {
       } else if (tb.index_status === "error") {
         actionButtons += `<button class="btn btn-warning btn-sm btn-index-textbook" data-id="${escapeAttribute(tb.id)}" title="Thử lại index">🔄 Thử lại</button> `;
       } else if (tb.index_status === "indexed") {
-        actionButtons += `<button class="btn btn-primary btn-sm btn-understand-textbook" data-id="${escapeAttribute(tb.id)}" title="Hiểu SGK đa phương thức">🧠 Hiểu SGK</button> `;
+        const uSt = tb.understanding_status || "pending";
+        if (uSt === "understanding") {
+          actionButtons += `<button class="btn btn-secondary btn-sm" disabled title="Đang hiểu SGK">⏳ Đang hiểu...</button> `;
+        } else if (uSt === "completed") {
+          actionButtons += `<button class="btn btn-primary btn-sm btn-understand-textbook" data-id="${escapeAttribute(tb.id)}" title="Phân tích lại hiểu SGK">🔄 Phân tích lại</button> `;
+        } else if (uSt === "review") {
+          actionButtons += `<button class="btn btn-warning btn-sm btn-understand-textbook" data-id="${escapeAttribute(tb.id)}" title="Kiểm tra / Phân tích lại">🔄 Kiểm tra / Phân tích lại</button> `;
+        } else {
+          actionButtons += `<button class="btn btn-primary btn-sm btn-understand-textbook" data-id="${escapeAttribute(tb.id)}" title="Hiểu SGK đa phương thức">🧠 Hiểu SGK</button> `;
+        }
         actionButtons += `<button class="btn btn-outline btn-sm btn-view-catalog" data-id="${escapeAttribute(tb.id)}" data-title="${escapeAttribute(tb.title)}" title="Danh mục bài học">📑 Bài học</button> `;
         actionButtons += `<button class="btn btn-outline btn-sm btn-view-textbook-pages" data-id="${escapeAttribute(tb.id)}" data-title="${escapeAttribute(tb.title)}" title="Xem nội dung các trang">📖 Xem</button> `;
         actionButtons += `<button class="btn btn-outline btn-sm btn-index-textbook" data-id="${escapeAttribute(tb.id)}" title="Lập chỉ mục lại">🔄</button> `;
@@ -372,7 +381,14 @@ async function pollUnderstandingJob(jobId, textbookId) {
       }
       if (job.status === "completed") {
         clearInterval(timer);
-        showToast("success", "Hoàn tất phân tích hiểu SGK đa phương thức!");
+        const resultStatus = (job.result && job.result.status) || "completed";
+        if (resultStatus === "review") {
+          showToast("warning", "Phân tích xong nhưng có trang cần kiểm tra.");
+        } else if (resultStatus === "partial") {
+          showToast("info", "Mới phân tích một phần SGK.");
+        } else {
+          showToast("success", "Đã hiểu SGK thành công.");
+        }
         await loadTextbooks();
       } else if (job.status === "failed") {
         clearInterval(timer);

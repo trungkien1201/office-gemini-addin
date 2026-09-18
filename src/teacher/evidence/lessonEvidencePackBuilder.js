@@ -119,6 +119,9 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
   const verifiedReadings = [];
   const verifiedVisuals = [];
 
+  const allowLegacyTextGrounding = Boolean(lessonInfo.allowLegacyTextGrounding);
+  const uSt = tb ? (tb.understanding_status || "pending") : "pending";
+
   for (let pNum = startPage; pNum <= endPage; pNum++) {
     let understanding = understandingByPage.get(pNum);
     const rawP = rawPageByNumber.get(pNum);
@@ -127,6 +130,13 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
     const pageWarnings = [];
 
     if (!understanding || !understanding.contentBlocks) {
+      // Requirement 4: Do not fall back to text before understanding during generation
+      if (lessonInfo.requireUnderstandingReady && !allowLegacyTextGrounding && ["pending", "understanding", "partial"].includes(uSt)) {
+        const error = new Error(`Sách giáo khoa chưa hoàn tất phân tích hiểu nội dung (trạng thái: ${uSt}). Không thể tự động chuyển sang văn bản thô.`);
+        error.code = "TEXTBOOK_UNDERSTANDING_NOT_READY";
+        throw error;
+      }
+
       if (pageText.trim().length > 0) {
         understanding = extractStructuredText(pageText, pNum, {
           printedPageNumber: printedPage,
