@@ -91,9 +91,6 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         if (tid) {
           reservedIndexJobs.delete(tid);
           reservedBatchScheduleJobs.delete(tid);
-          if (!j || j.status !== "running") {
-            reservedWeekExportJobs.delete(tid);
-          }
         }
       } catch (_) {}
     });
@@ -246,9 +243,6 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           if (targetId) {
             reservedIndexJobs.delete(targetId);
             reservedBatchScheduleJobs.delete(targetId);
-            if (!job || job.status !== "running") {
-              reservedWeekExportJobs.delete(targetId);
-            }
           }
           return sendJson(res, 200, { success: true });
         }
@@ -1451,16 +1445,12 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           try {
             const job = db.createJob(id, "render_missing_docx");
             const runPromise = queue.runJob(job.id, "render_missing_docx", async (progress) => {
-              try {
-                return await renderMissingScheduleDocx(id, {
-                  db,
-                  storage,
-                  progressCb: (pct, msg) => progress(pct, msg),
-                  isCancelled: () => queue.isCancelled(job.id)
-                });
-              } finally {
-                reservedWeekExportJobs.delete(id);
-              }
+              return await renderMissingScheduleDocx(id, {
+                db,
+                storage,
+                progressCb: (pct, msg) => progress(pct, msg),
+                isCancelled: () => queue.isCancelled(job.id)
+              });
             });
 
             Promise.resolve(runPromise).finally(() => {
@@ -1511,19 +1501,16 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           try {
             const job = db.createJob(id, "export_word_zip");
             const runPromise = queue.runJob(job.id, "export_word_zip", async (progress) => {
-              try {
-                const exportResult = await exportWeekWordZip(id, {
-                  db,
-                  storage,
-                  allowPartial,
-                  regenerate,
-                  progressCb: (pct, msg) => progress(pct, msg)
-                });
-                const { zipArtifactPath, ...safeResult } = exportResult;
-                return safeResult;
-              } finally {
-                reservedWeekExportJobs.delete(id);
-              }
+              const exportResult = await exportWeekWordZip(id, {
+                db,
+                storage,
+                allowPartial,
+                regenerate,
+                progressCb: (pct, msg) => progress(pct, msg),
+                isCancelled: () => queue.isCancelled(job.id)
+              });
+              const { zipArtifactPath, ...safeResult } = exportResult;
+              return safeResult;
             });
 
             Promise.resolve(runPromise).finally(() => {
@@ -1558,7 +1545,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
               return sendJson(res, 404, { error: "Chưa có file ZIP đã xuất cho kế hoạch tuần này.", code: "WEEK_EXPORT_NOT_FOUND" });
             }
 
-            const freshness = await checkWeekExportFreshness(id, db, storage);
+            const freshness = await checkWeekExportFreshness(id, db, storage, { requestedMode: null });
             if (freshness.isStale) {
               return sendJson(res, 409, {
                 error: `Tệp ZIP xuất tuần đã cũ (${freshness.reason}). Vui lòng tạo lại trước khi tải xuống.`,
@@ -1577,7 +1564,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             stream.pipe(res);
             return;
           } else {
-            const freshness = await checkWeekExportFreshness(id, db, storage);
+            const freshness = await checkWeekExportFreshness(id, db, storage, { requestedMode: null });
             const exp = freshness.exportRecord || db.getScheduleExport(id);
             const isInside = Boolean(exp && exp.zip_artifact_path && isPathInside(storage.paths.weekExports, exp.zip_artifact_path));
             const hasFile = Boolean(exp && exp.zip_artifact_path && isInside && fs.existsSync(exp.zip_artifact_path));

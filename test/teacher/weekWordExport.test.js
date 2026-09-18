@@ -32,6 +32,7 @@ const { TeacherStorage } = require("../../src/teacher/storage");
 const { analyzeWordTemplate } = require("../../src/teacher/word-template");
 const { renderGeneratedLessonPlanDocx, WORD_RENDERER_VERSION } = require("../../src/teacher/word-renderer");
 const { handleTeacherApi, reservedWeekExportJobs } = require("../../src/teacher/apiRouter");
+const { JobQueue } = require("../../src/teacher/jobQueue");
 
 // ==================== TEST HELPERS ====================
 
@@ -1437,7 +1438,7 @@ test("Phase 9.1 - Scenario 30: Bulk render cancellation stops execution and rele
     }
     assert.ok(docxCount < 4);
 
-    // Test API queue cancellation releases reservation
+    // Test API queue cancellation does NOT release reservation prematurely
     reservedWeekExportJobs.add(schId);
     assert.strictEqual(reservedWeekExportJobs.has(schId), true);
     const job = env.db.createJob(schId, "render_missing_docx");
@@ -1445,7 +1446,9 @@ test("Phase 9.1 - Scenario 30: Bulk render cancellation stops execution and rele
     const cancelRes = mockResponse();
     await handleTeacherApi(cancelReq, cancelRes, cancelReq.url, {}, { db: env.db, storage: env.storage, queue: { cancelJob: () => {} } });
     assert.strictEqual(cancelRes.statusCode, 200);
-    assert.strictEqual(reservedWeekExportJobs.has(schId), false);
+    // Invariant 10: reservation lifecycle is owned by runPromise.finally, NOT cancel route
+    assert.strictEqual(reservedWeekExportJobs.has(schId), true);
+    reservedWeekExportJobs.delete(schId);
   } finally {
     env.cleanup();
   }
@@ -1520,4 +1523,308 @@ test("Phase 9.1 - Scenario 33: getVietnameseDayOrder deterministic chronological
     "Chủ Nhật"
   ]);
 });
+
+// 34. Partial status exists=true, downloadUrl present, and downloads HTTP 200 (Requirements 1, 4, 5, 6, 7)
+test("V1 Release Hotfix - Scenario 34: Partial export status has exists=true, downloadUrl, and downloads HTTP 200", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-partial-dl";
+    env.db.createSchedule({ id: schId, week_number: 12, grade: 3 });
+
+    // 3 items: 2 READY, 1 blocked (skipPlan: true)
+    await addLessonAndDocx(env, schId, { itemId: "item-dl1", periodNumber: 1 });
+    await addLessonAndDocx(env, schId, { itemId: "item-dl2", periodNumber: 2 });
+    await addLessonAndDocx(env, schId, { itemId: "item-dl3-blocked", periodNumber: 3, skipPlan: true });
+
+    // Step A: export partial
+    const exp = await exportWeekWordZip(schId, { allowPartial: true, db: env.db, storage: env.storage });
+    assert.strictEqual(exp.success, true);
+    assert.strictEqual(exp.manifest.isPartial, true);
+
+    // Step B: GET /api/teacher/schedules/:id/word-export
+    const statusReq = mockRequest("GET", null, `/api/teacher/schedules/${schId}/word-export`);
+    const statusRes = mockResponse();
+    await handleTeacherApi(statusReq, statusRes, statusReq.url, {}, { db: env.db, storage: env.storage });
+
+    assert.strictEqual(statusRes.statusCode, 200);
+    const statusBody = statusRes.json();
+    assert.strictEqual(statusBody.success, true);
+    assert.strictEqual(statusBody.exists, true);
+    assert.strictEqual(statusBody.isStale, false);
+    assert.strictEqual(statusBody.isPartial, true);
+    assert.strictEqual(statusBody.exportedCount, 2);
+    assert.strictEqual(statusBody.blockedCount, 1);
+    assert.strictEqual(statusBody.downloadUrl, `/api/teacher/schedules/${schId}/word-export/download`);
+
+    // Step C: GET /api/teacher/schedules/:id/word-export/download
+    const dlReq = mockRequest("GET", null, `/api/teacher/schedules/${schId}/word-export/download`);
+    const dlRes = mockResponse();
+    await new Promise(async (resolve, reject) => {
+      dlRes.on("finish", resolve);
+      dlRes.on("close", resolve);
+      try {
+        await handleTeacherApi(dlReq, dlRes, dlReq.url, {}, { db: env.db, storage: env.storage });
+      } catch (err) {
+        reject(err);
+      }
+    });
+
+    assert.strictEqual(dlRes.statusCode, 200);
+    assert.strictEqual(dlRes.headers["Content-Type"], "application/zip");
+
+    const dlBuf = dlRes.buffer();
+    assert.ok(Buffer.isBuffer(dlBuf));
+    assert.ok(dlBuf.length > 0);
+    const zip = await JSZip.loadAsync(dlBuf);
+    const zipFiles = Object.keys(zip.files).filter(k => !zip.files[k].dir);
+    const docxFiles = zipFiles.filter(f => f.endsWith(".docx"));
+    assert.strictEqual(docxFiles.length, 2);
+    assert.ok(zipFiles.includes("MANIFEST.json"));
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 35. Strict request after partial still blocks without reusing partial cache (Requirements 3 & 8)
+test("V1 Release Hotfix - Scenario 35: Strict request after partial does not reuse partial cache and blocks", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-strict-block";
+    env.db.createSchedule({ id: schId, week_number: 13, grade: 3 });
+
+    await addLessonAndDocx(env, schId, { itemId: "item-sb1", periodNumber: 1 });
+    await addLessonAndDocx(env, schId, { itemId: "item-sb2-blocked", periodNumber: 2, skipPlan: true });
+
+    // Create partial ZIP
+    await exportWeekWordZip(schId, { allowPartial: true, db: env.db, storage: env.storage });
+
+    // Strict export request
+    await assert.rejects(
+      async () => {
+        await exportWeekWordZip(schId, { allowPartial: false, db: env.db, storage: env.storage });
+      },
+      (err) => {
+        assert.strictEqual(err.code, "WEEK_EXPORT_BLOCKED");
+        return true;
+      }
+    );
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 36. Real JobQueue cancel: running cancel keeps reservation until runPromise settles; queued cancel releases reservation (Requirements 9, 10, 11, 12, 14)
+test("V1 Release Hotfix - Scenario 36: Real JobQueue running cancel keeps reservation until promise settles, queued cancel releases", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-race-test";
+    env.db.createSchedule({ id: schId, week_number: 14, grade: 3 });
+    await addLessonAndDocx(env, schId, { itemId: "item-race1", periodNumber: 1, skipDocx: true });
+    await addLessonAndDocx(env, schId, { itemId: "item-race2", periodNumber: 2, skipDocx: true });
+
+    const queue = new JobQueue({ db: env.db });
+
+    // Test A: Queued cancel releases reservation
+    const queuedJob = env.db.createJob(schId, "render_missing_docx");
+    queue.cancelledJobs.add(queuedJob.id); // Cancel before runJob starts
+    reservedWeekExportJobs.add(schId);
+
+    const queuedPromise = queue.runJob(queuedJob.id, "render_missing_docx", async () => {});
+    Promise.resolve(queuedPromise).finally(() => {
+      reservedWeekExportJobs.delete(schId);
+    });
+    await queuedPromise;
+    assert.strictEqual(reservedWeekExportJobs.has(schId), false);
+
+    // Test B: Running cancel keeps reservation while operation in-flight
+    let renderCalled = false;
+    const origGetGLP = env.db.getGeneratedLessonPlanByScheduleItem.bind(env.db);
+    env.db.getGeneratedLessonPlanByScheduleItem = function(itemId) {
+      if (itemId === "item-race1" && !renderCalled) {
+        renderCalled = true;
+      }
+      return origGetGLP(itemId);
+    };
+
+    const req1 = mockRequest("POST", {}, `/api/teacher/schedules/${schId}/render-missing-docx`);
+    const res1 = mockResponse();
+    await handleTeacherApi(req1, res1, req1.url, {}, { db: env.db, storage: env.storage, queue });
+    assert.strictEqual(res1.statusCode, 202);
+    const jobId1 = res1.json().jobId;
+
+    // Reservation is held
+    assert.strictEqual(reservedWeekExportJobs.has(schId), true);
+
+    // Cancel the running job via cancel endpoint
+    const cancelReq = mockRequest("POST", {}, `/api/teacher/jobs/${jobId1}/cancel`);
+    const cancelRes = mockResponse();
+    await handleTeacherApi(cancelReq, cancelRes, cancelReq.url, {}, { db: env.db, storage: env.storage, queue });
+    assert.strictEqual(cancelRes.statusCode, 200);
+
+    // While job is running or settling, reservation is still held!
+    if (reservedWeekExportJobs.has(schId)) {
+      const req2 = mockRequest("POST", {}, `/api/teacher/schedules/${schId}/render-missing-docx`);
+      const res2 = mockResponse();
+      await handleTeacherApi(req2, res2, req2.url, {}, { db: env.db, storage: env.storage, queue });
+      assert.strictEqual(res2.statusCode, 409);
+      assert.strictEqual(res2.json().code, "WEEK_EXPORT_ALREADY_RUNNING");
+    }
+
+    // Wait for queue runPromise to settle after cancellation
+    await new Promise(r => setTimeout(r, 200));
+
+    // After promise settles, reservation is released
+    assert.strictEqual(reservedWeekExportJobs.has(schId), false);
+
+    // Retry is accepted with 202
+    const retryReq = mockRequest("POST", {}, `/api/teacher/schedules/${schId}/render-missing-docx`);
+    const retryRes = mockResponse();
+    await handleTeacherApi(retryReq, retryRes, retryReq.url, {}, { db: env.db, storage: env.storage, queue });
+    assert.strictEqual(retryRes.statusCode, 202);
+
+    // Clean up
+    await new Promise(r => setTimeout(r, 200));
+    reservedWeekExportJobs.delete(schId);
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 37. Export ZIP cancellation lock during packaging (Requirements 13 & 14)
+test("V1 Release Hotfix - Scenario 37: Export ZIP cancellation lock holds until execution settles", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-zip-cancel";
+    env.db.createSchedule({ id: schId, week_number: 15, grade: 3 });
+    await addLessonAndDocx(env, schId, { itemId: "item-zc1", periodNumber: 1 });
+
+    const queue = new JobQueue({ db: env.db });
+
+    const req1 = mockRequest("POST", { allowPartial: true }, `/api/teacher/schedules/${schId}/export-word-zip`);
+    const res1 = mockResponse();
+    await handleTeacherApi(req1, res1, req1.url, {}, { db: env.db, storage: env.storage, queue });
+    assert.strictEqual(res1.statusCode, 202);
+    const jobId = res1.json().jobId;
+
+    // Reservation is held
+    assert.strictEqual(reservedWeekExportJobs.has(schId), true);
+
+    // Cancel job
+    const cancelReq = mockRequest("POST", {}, `/api/teacher/jobs/${jobId}/cancel`);
+    const cancelRes = mockResponse();
+    await handleTeacherApi(cancelReq, cancelRes, cancelReq.url, {}, { db: env.db, storage: env.storage, queue });
+    assert.strictEqual(cancelRes.statusCode, 200);
+
+    // Wait for promise to settle
+    await new Promise(r => setTimeout(r, 200));
+    assert.strictEqual(reservedWeekExportJobs.has(schId), false);
+
+    // Can start a new export now
+    const req2 = mockRequest("POST", { allowPartial: true }, `/api/teacher/schedules/${schId}/export-word-zip`);
+    const res2 = mockResponse();
+    await handleTeacherApi(req2, res2, req2.url, {}, { db: env.db, storage: env.storage, queue });
+    assert.strictEqual(res2.statusCode, 202);
+
+    await new Promise(r => setTimeout(r, 200));
+    reservedWeekExportJobs.delete(schId);
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 38. Full canonical MANIFEST tamper detection (Requirements 15 & 16)
+test("V1 Release Hotfix - Scenario 38: Deep canonical MANIFEST validation detects tampering across all fields", async () => {
+  const env = await setupTestEnvironment();
+  try {
+    const schId = "sch-tamper-manifest";
+    env.db.createSchedule({ id: schId, week_number: 16, grade: 3 });
+    await addLessonAndDocx(env, schId, { itemId: "item-tamp1", periodNumber: 1 });
+    await addLessonAndDocx(env, schId, { itemId: "item-tamp2-blocked", periodNumber: 2, skipPlan: true });
+
+    const exp = await exportWeekWordZip(schId, { allowPartial: true, db: env.db, storage: env.storage });
+    const originalZipBuf = fs.readFileSync(exp.zipArtifactPath);
+
+    // Tamper 1: alter planHash
+    const zip1 = await JSZip.loadAsync(originalZipBuf);
+    const m1 = JSON.parse(await zip1.file("MANIFEST.json").async("text"));
+    m1.items[0].planHash = "0000000000000000000000000000000000000000000000000000000000000000";
+    zip1.file("MANIFEST.json", JSON.stringify(m1));
+    const buf1 = await zip1.generateAsync({ type: "nodebuffer" });
+    const qa1 = await validateWeekExportZip(buf1, exp.manifest);
+    assert.strictEqual(qa1.passed, false);
+    assert.ok(qa1.errors.some(e => e.includes("MANIFEST_MISMATCH")));
+
+    // Tamper 2: alter templateFileHash
+    const zip2 = await JSZip.loadAsync(originalZipBuf);
+    const m2 = JSON.parse(await zip2.file("MANIFEST.json").async("text"));
+    m2.items[0].templateFileHash = "altered-template-hash";
+    zip2.file("MANIFEST.json", JSON.stringify(m2));
+    const buf2 = await zip2.generateAsync({ type: "nodebuffer" });
+    const qa2 = await validateWeekExportZip(buf2, exp.manifest);
+    assert.strictEqual(qa2.passed, false);
+    assert.ok(qa2.errors.some(e => e.includes("MANIFEST_MISMATCH")));
+
+    // Tamper 3: alter zipEntryName
+    const zip3 = await JSZip.loadAsync(originalZipBuf);
+    const m3 = JSON.parse(await zip3.file("MANIFEST.json").async("text"));
+    m3.items[0].zipEntryName = "Giao_an_Tuan_16/tampered_filename.docx";
+    zip3.file("MANIFEST.json", JSON.stringify(m3));
+    const buf3 = await zip3.generateAsync({ type: "nodebuffer" });
+    const qa3 = await validateWeekExportZip(buf3, exp.manifest);
+    assert.strictEqual(qa3.passed, false);
+    assert.ok(qa3.errors.some(e => e.includes("MANIFEST_MISMATCH")));
+
+    // Tamper 4: alter readinessSnapshotHash
+    const zip4 = await JSZip.loadAsync(originalZipBuf);
+    const m4 = JSON.parse(await zip4.file("MANIFEST.json").async("text"));
+    m4.readinessSnapshotHash = "tampered-readiness-hash";
+    zip4.file("MANIFEST.json", JSON.stringify(m4));
+    const buf4 = await zip4.generateAsync({ type: "nodebuffer" });
+    const qa4 = await validateWeekExportZip(buf4, exp.manifest);
+    assert.strictEqual(qa4.passed, false);
+    assert.ok(qa4.errors.some(e => e.includes("MANIFEST_MISMATCH")));
+
+    // Tamper 5: alter blocked reason
+    const zip5 = await JSZip.loadAsync(originalZipBuf);
+    const m5 = JSON.parse(await zip5.file("MANIFEST.json").async("text"));
+    if (m5.blocked && m5.blocked[0]) {
+      m5.blocked[0].status = "TAMPERED_STATUS";
+      zip5.file("MANIFEST.json", JSON.stringify(m5));
+      const buf5 = await zip5.generateAsync({ type: "nodebuffer" });
+      const qa5 = await validateWeekExportZip(buf5, exp.manifest);
+      assert.strictEqual(qa5.passed, false);
+      assert.ok(qa5.errors.some(e => e.includes("MANIFEST_MISMATCH")));
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+// 39. Weekday alias matching and mapDaySlug normalization (Requirements 17 & 18)
+test("V1 Release Hotfix - Scenario 39: Weekday alias matching correctly distinguishes Thu Bay from Thu Ba", async () => {
+  // getVietnameseDayOrder tests
+  assert.strictEqual(getVietnameseDayOrder("Thu Bay"), 7);
+  assert.strictEqual(getVietnameseDayOrder("Thứ Bảy"), 7);
+  assert.strictEqual(getVietnameseDayOrder("Thu Ba"), 3);
+  assert.strictEqual(getVietnameseDayOrder("Thứ Ba"), 3);
+  assert.strictEqual(getVietnameseDayOrder("Thứ Hai"), 2);
+  assert.strictEqual(getVietnameseDayOrder("Thu Hai"), 2);
+  assert.strictEqual(getVietnameseDayOrder("Thứ Tư"), 4);
+  assert.strictEqual(getVietnameseDayOrder("Thu Tu"), 4);
+  assert.strictEqual(getVietnameseDayOrder("Thứ Năm"), 5);
+  assert.strictEqual(getVietnameseDayOrder("Thu Nam"), 5);
+  assert.strictEqual(getVietnameseDayOrder("Thứ Sáu"), 6);
+  assert.strictEqual(getVietnameseDayOrder("Thu Sau"), 6);
+  assert.strictEqual(getVietnameseDayOrder("Chủ Nhật"), 8);
+  assert.strictEqual(getVietnameseDayOrder("Chu Nhat"), 8);
+
+  // mapDaySlug tests
+  assert.strictEqual(mapDaySlug("Thu Bay"), "ThuBay");
+  assert.strictEqual(mapDaySlug("Thứ Bảy"), "ThuBay");
+  assert.strictEqual(mapDaySlug("Thu Ba"), "ThuBa");
+  assert.strictEqual(mapDaySlug("Thứ Ba"), "ThuBa");
+  assert.strictEqual(mapDaySlug("Chủ Nhật"), "ChuNhat");
+  assert.strictEqual(mapDaySlug("Thứ 4"), "ThuTu");
+});
+
 

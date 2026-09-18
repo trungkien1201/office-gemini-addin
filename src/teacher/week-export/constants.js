@@ -34,18 +34,29 @@ const ITEM_STATUS_LABELS = Object.freeze({
   READY: "Sẵn sàng"
 });
 
+const { slugifyVietnamese } = require("../utils");
+
 function getVietnameseDayOrder(dayOfWeek) {
   if (!dayOfWeek) return 99;
-  const s = String(dayOfWeek).toLowerCase().trim();
-  if (s.includes("hai") || s.includes("2")) return 2;
-  if (s.includes("ba") || s.includes("3")) return 3;
-  if (s.includes("tư") || s.includes("tu") || s.includes("4")) return 4;
-  if (s.includes("năm") || s.includes("nam") || s.includes("5")) return 5;
-  if (s.includes("sáu") || s.includes("sau") || s.includes("6")) return 6;
-  if (s.includes("bảy") || s.includes("bay") || s.includes("7")) return 7;
-  if (s.includes("nhật") || s.includes("nhat") || s === "cn") return 8;
-  const num = parseInt(s, 10);
-  if (!isNaN(num) && num >= 2 && num <= 8) return num;
+  const raw = String(dayOfWeek).trim();
+  const singleNum = parseInt(raw, 10);
+  if (!isNaN(singleNum) && String(singleNum) === raw && singleNum >= 2 && singleNum <= 8) {
+    return singleNum;
+  }
+
+  const norm = slugifyVietnamese(raw).toLowerCase().replace(/[^a-z0-9]/g, " ").trim();
+  if (!norm) return 99;
+
+  const tokens = norm.split(/\s+/).filter(Boolean);
+
+  if (tokens.includes("bay") || tokens.includes("7") || tokens.includes("t7")) return 7;
+  if (tokens.includes("cn") || tokens.includes("nhat") || tokens.includes("8")) return 8;
+  if (tokens.includes("hai") || tokens.includes("2") || tokens.includes("t2")) return 2;
+  if (tokens.includes("ba") || tokens.includes("3") || tokens.includes("t3")) return 3;
+  if (tokens.includes("tu") || tokens.includes("4") || tokens.includes("t4")) return 4;
+  if (tokens.includes("nam") || tokens.includes("5") || tokens.includes("t5")) return 5;
+  if (tokens.includes("sau") || tokens.includes("6") || tokens.includes("t6")) return 6;
+
   return 99;
 }
 

@@ -85,13 +85,21 @@ async function checkWeekExportFreshness(scheduleId, db, storage, options = {}) {
 
   let effectiveStorage = storage;
   let effectiveOptions = options;
-  if (storage && typeof storage.paths !== "object" && typeof storage.allowPartial === "boolean") {
+  if (storage && typeof storage.paths !== "object" && (storage.allowPartial !== undefined || storage.requestedMode !== undefined)) {
     effectiveOptions = storage;
     effectiveStorage = getTeacherStorage();
   } else if (!effectiveStorage) {
     effectiveStorage = getTeacherStorage();
   }
-  const allowPartial = Boolean(effectiveOptions && effectiveOptions.allowPartial);
+
+  let requestedMode = null;
+  if (effectiveOptions) {
+    if (effectiveOptions.requestedMode !== undefined) {
+      requestedMode = effectiveOptions.requestedMode;
+    } else if (typeof effectiveOptions.allowPartial === "boolean") {
+      requestedMode = effectiveOptions.allowPartial ? "partial" : "strict";
+    }
+  }
 
   const exportRecord = db.getScheduleExport ? db.getScheduleExport(scheduleId) : null;
   if (!exportRecord) {
@@ -139,8 +147,8 @@ async function checkWeekExportFreshness(scheduleId, db, storage, options = {}) {
     return { isStale: true, reason: "WEEK_EXPORT_VERSION_CHANGED", exportRecord };
   }
 
-  // 5. Partial cache must never satisfy strict export (Requirements 3 & 4)
-  if (!allowPartial && manifest.isPartial === true) {
+  // 5. Strict request must reject partial cached export (Requirements 2, 3, 4)
+  if (requestedMode === "strict" && manifest.isPartial === true) {
     return { isStale: true, reason: "EXPORT_MODE_CHANGED", exportRecord };
   }
 

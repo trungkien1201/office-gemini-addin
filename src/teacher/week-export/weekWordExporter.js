@@ -170,6 +170,13 @@ async function exportWeekWordZip(scheduleId, options = {}) {
   const allowPartial = options.allowPartial === true;
   const regenerate = options.regenerate === true;
   const progressCb = typeof options.progressCb === "function" ? options.progressCb : (() => {});
+  const isCancelled = typeof options.isCancelled === "function" ? options.isCancelled : (() => false);
+
+  if (isCancelled()) {
+    const err = new Error("Tác vụ đã bị hủy.");
+    err.code = "JOB_CANCELLED";
+    throw err;
+  }
 
   if (!scheduleId || !db) {
     const err = new Error("Thiếu tham số scheduleId hoặc database.");
@@ -186,7 +193,11 @@ async function exportWeekWordZip(scheduleId, options = {}) {
 
   // 1. Check cache freshness unless explicit regenerate requested
   if (!regenerate) {
-    const freshness = await checkWeekExportFreshness(scheduleId, db, effectiveStorage, { allowPartial });
+    const requestedMode = allowPartial ? "partial" : "strict";
+    const freshness = await checkWeekExportFreshness(scheduleId, db, effectiveStorage, {
+      requestedMode,
+      allowPartial
+    });
     if (!freshness.isStale && freshness.exportRecord) {
       progressCb(100, "Đã có bộ giáo án tuần hợp lệ (sử dụng bản lưu sẵn).");
       return {
@@ -198,6 +209,12 @@ async function exportWeekWordZip(scheduleId, options = {}) {
         zipSha256: freshness.exportRecord.zip_sha256
       };
     }
+  }
+
+  if (isCancelled()) {
+    const err = new Error("Tác vụ đã bị hủy.");
+    err.code = "JOB_CANCELLED";
+    throw err;
   }
 
   progressCb(10, "Đang kiểm tra mức độ sẵn sàng của các tiết học trong tuần...");
@@ -232,6 +249,12 @@ async function exportWeekWordZip(scheduleId, options = {}) {
   // 4. Validate each physical DOCX before packaging (Requirement 20)
   const itemsToPackage = [];
   for (const item of readyItems) {
+    if (isCancelled()) {
+      const err = new Error("Tác vụ đã bị hủy.");
+      err.code = "JOB_CANCELLED";
+      throw err;
+    }
+
     const docxPath = item.docxArtifactPath;
     if (!docxPath || !isPathInside(effectiveStorage.paths.lessonPlans, docxPath) || !fs.existsSync(docxPath)) {
       const err = new Error(`FINAL_DOCX_INVALID: Không tìm thấy file Word của tiết "${item.lessonTitle}".`);
@@ -286,6 +309,12 @@ async function exportWeekWordZip(scheduleId, options = {}) {
     });
   }
 
+  if (isCancelled()) {
+    const err = new Error("Tác vụ đã bị hủy.");
+    err.code = "JOB_CANCELLED";
+    throw err;
+  }
+
   progressCb(50, "Đang khởi tạo gói ZIP và nén các tệp giáo án...");
 
   // 5. Assemble ZIP package
@@ -307,11 +336,23 @@ async function exportWeekWordZip(scheduleId, options = {}) {
 
   zip.file("MANIFEST.json", JSON.stringify(manifest, null, 2));
 
+  if (isCancelled()) {
+    const err = new Error("Tác vụ đã bị hủy.");
+    err.code = "JOB_CANCELLED";
+    throw err;
+  }
+
   const zipBuffer = await zip.generateAsync({
     type: "nodebuffer",
     compression: "DEFLATE",
     compressionOptions: { level: 6 }
   });
+
+  if (isCancelled()) {
+    const err = new Error("Tác vụ đã bị hủy.");
+    err.code = "JOB_CANCELLED";
+    throw err;
+  }
 
   progressCb(75, "Đang thẩm định tính an toàn và tính toàn vẹn của tệp ZIP...");
 
@@ -321,6 +362,12 @@ async function exportWeekWordZip(scheduleId, options = {}) {
     const err = new Error(`WEEK_EXPORT_INVALID: Thẩm định gói ZIP thất bại: ${qa.errors.join("; ")}`);
     err.code = "WEEK_EXPORT_INVALID";
     err.qaErrors = qa.errors;
+    throw err;
+  }
+
+  if (isCancelled()) {
+    const err = new Error("Tác vụ đã bị hủy.");
+    err.code = "JOB_CANCELLED";
     throw err;
   }
 

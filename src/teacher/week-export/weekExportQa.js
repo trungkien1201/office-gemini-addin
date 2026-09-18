@@ -2,6 +2,28 @@
 
 const JSZip = require("jszip");
 
+function canonicalize(val) {
+  if (val === null || typeof val !== "object") {
+    return val;
+  }
+  if (Array.isArray(val)) {
+    return val.map(canonicalize);
+  }
+  const sortedKeys = Object.keys(val).sort();
+  const res = {};
+  for (const key of sortedKeys) {
+    if (val[key] !== undefined) {
+      res[key] = canonicalize(val[key]);
+    }
+  }
+  return res;
+}
+
+function stableStringify(obj) {
+  if (obj === undefined || obj === null) return "";
+  return JSON.stringify(canonicalize(JSON.parse(JSON.stringify(obj))));
+}
+
 /**
  * Validates a generated Weekly Export ZIP package against strict safety and completeness criteria.
  * 
@@ -65,7 +87,7 @@ async function validateWeekExportZip(zipBuffer, expectedManifest, options = {}) 
 
   docxCount = docxEntries.length;
 
-  // 4. Embedded MANIFEST.json validation (Requirement 10)
+  // 4. Embedded MANIFEST.json validation (Requirement 10 & 15)
   const manifestEntry = zip.file("MANIFEST.json");
   if (!manifestEntry) {
     errors.push("MANIFEST_MISSING: Tệp MANIFEST.json bị thiếu trong gói ZIP.");
@@ -79,14 +101,9 @@ async function validateWeekExportZip(zipBuffer, expectedManifest, options = {}) 
     }
 
     if (parsedManifest && expectedManifest) {
-      const isMismatch = (
-        parsedManifest.schemaVersion !== expectedManifest.schemaVersion ||
-        parsedManifest.exportVersion !== expectedManifest.exportVersion ||
-        String(parsedManifest.scheduleId || "") !== String(expectedManifest.scheduleId || "") ||
-        Boolean(parsedManifest.isPartial) !== Boolean(expectedManifest.isPartial) ||
-        (parsedManifest.summary && expectedManifest.summary && parsedManifest.summary.exportedCount !== expectedManifest.summary.exportedCount)
-      );
-      if (isMismatch) {
+      const parsedCanonical = stableStringify(parsedManifest);
+      const expectedCanonical = stableStringify(expectedManifest);
+      if (parsedCanonical !== expectedCanonical) {
         errors.push("MANIFEST_MISMATCH: Nội dung MANIFEST.json không khớp với dữ liệu xuất dự kiến.");
       }
     }

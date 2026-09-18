@@ -3,23 +3,30 @@
 const crypto = require("crypto");
 const path = require("path");
 const { slugifyVietnamese } = require("../utils");
-const { WEEK_WORD_EXPORT_VERSION } = require("./constants");
+const { WEEK_WORD_EXPORT_VERSION, getVietnameseDayOrder } = require("./constants");
 
 function sha256(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
 
+const DAY_ORDER_TO_SLUG = Object.freeze({
+  2: "ThuHai",
+  3: "ThuBa",
+  4: "ThuTu",
+  5: "ThuNam",
+  6: "ThuSau",
+  7: "ThuBay",
+  8: "ChuNhat"
+});
+
 function mapDaySlug(dayOfWeek) {
   if (!dayOfWeek) return "Ngay";
-  const s = String(dayOfWeek).toLowerCase().trim();
-  if (s.includes("2") || s.includes("hai")) return "ThuHai";
-  if (s.includes("3") || s.includes("ba")) return "ThuBa";
-  if (s.includes("4") || s.includes("tư") || s.includes("tu")) return "ThuTu";
-  if (s.includes("5") || s.includes("năm") || s.includes("nam")) return "ThuNam";
-  if (s.includes("6") || s.includes("sáu") || s.includes("sau")) return "ThuSau";
-  if (s.includes("7") || s.includes("bảy") || s.includes("bay")) return "ThuBay";
-  if (s.includes("nhật") || s.includes("nhat")) return "ChuNhat";
-  return slugifyVietnamese(dayOfWeek).replace(/[^a-zA-Z0-9]/g, "");
+  const order = getVietnameseDayOrder(dayOfWeek);
+  if (DAY_ORDER_TO_SLUG[order]) {
+    return DAY_ORDER_TO_SLUG[order];
+  }
+  const fallback = slugifyVietnamese(String(dayOfWeek)).replace(/[^a-zA-Z0-9]/g, "");
+  return fallback || "Ngay";
 }
 
 /**
