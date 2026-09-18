@@ -17,7 +17,22 @@ const {
   isPathInside
 } = require("./utils");
 
-const DB_SCHEMA_VERSION = 8;
+const DB_SCHEMA_VERSION = 9;
+
+function formatPageUnderstandingRow(row) {
+  if (!row) return row;
+  let understanding = {};
+  if (row.understanding_json) {
+    try {
+      understanding = typeof row.understanding_json === "string" ? JSON.parse(row.understanding_json) : row.understanding_json;
+    } catch (_) {
+      understanding = {};
+    }
+  }
+  row.understanding = understanding;
+  row.has_visual_elements = Boolean(row.has_visual_elements);
+  return row;
+}
 
 function formatTextbookPageRow(row) {
   if (!row) return row;
@@ -118,6 +133,13 @@ class TeacherDatabase {
         this.migration_7_to_8();
       });
       currentVersion = 8;
+    }
+
+    if (currentVersion < 9) {
+      this.executeAtomicMigration(9, () => {
+        this.migration_8_to_9();
+      });
+      currentVersion = 9;
     }
   }
 
@@ -744,6 +766,31 @@ class TeacherDatabase {
         FOREIGN KEY(schedule_id) REFERENCES teaching_schedules(id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_tse_schedule_id ON teaching_schedule_exports(schedule_id);
+    `);
+  }
+
+  migration_8_to_9() {
+    const tbCols = this.getTableColumns("textbooks");
+    if (!tbCols.includes("understanding_status")) {
+      this.db.exec("ALTER TABLE textbooks ADD COLUMN understanding_status TEXT DEFAULT 'pending';");
+    }
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS textbook_page_understandings (
+        id TEXT PRIMARY KEY,
+        textbook_id TEXT NOT NULL,
+        page_number INTEGER NOT NULL,
+        understanding_version TEXT DEFAULT 'v1',
+        has_visual_elements INTEGER DEFAULT 0,
+        visual_routing_reason TEXT,
+        understanding_json TEXT NOT NULL,
+        model TEXT,
+        created_at TEXT,
+        updated_at TEXT,
+        FOREIGN KEY(textbook_id) REFERENCES textbooks(id) ON DELETE CASCADE,
+        UNIQUE(textbook_id, page_number)
+      );
+      CREATE INDEX IF NOT EXISTS idx_tpu_tb_page ON textbook_page_understandings(textbook_id, page_number);
     `);
   }
 
@@ -1459,6 +1506,94 @@ class TeacherDatabase {
       this.db.prepare("DELETE FROM fts_textbook_pages WHERE textbook_id = ?").run(String(textbookId));
     } catch (_) {}
     return true;
+  }
+
+  // --- Textbook Page Understandings (Multimodal V1) ---
+  upsertPageUnderstanding(data = {}) {
+    const rawTb = data.textbookId !== undefined ? data.textbookId : data.textbook_id;
+    const textbookId = (rawTb && typeof rawTb === "object") ? rawTb.id : rawTb;
+    if (!textbookId) {
+      throw new Error("textbookId là bắt buộc để lưu bóc tách hiểu trang SGK.");
+    }
+    const pageNumber = Number(data.pageNumber || data.page_number);
+    if (!Number.isInteger(pageNumber) || pageNumber < 1) {
+      throw new Error(`pageNumber không hợp lệ: ${pageNumber}`);
+    }
+
+    const version = data.understandingVersion || data.understanding_version || "v1";
+    const hasVisual = data.hasVisualElements !== undefined
+      ? (data.hasVisualElements ? 1 : 0)
+      : (data.has_visual_elements ? 1 : 0);
+    const routingReason = data.visualRoutingReason || data.visual_routing_reason || "";
+    const model = data.model || "";
+
+    const rawUnderstanding = data.understanding !== undefined ? data.understanding : data.understanding_json;
+    const understandingJson = typeof rawUnderstanding === "string"
+      ? rawUnderstanding
+      : JSON.stringify(rawUnderstanding || {});
+
+    const id = data.id || crypto.randomUUID();
+    const now = new Date().toISOString();
+
+    this.db.prepare(`
+      INSERT INTO textbook_page_understandings (
+        id, textbook_id, page_number, understanding_version, has_visual_elements,
+        visual_routing_reason, understanding_json, model, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(textbook_id, page_number) DO UPDATE SET
+        understanding_version = excluded.understanding_version,
+        has_visual_elements = excluded.has_visual_elements,
+        visual_routing_reason = excluded.visual_routing_reason,
+        understanding_json = excluded.understanding_json,
+        model = excluded.model,
+        updated_at = excluded.updated_at
+    `).run(
+      id, textbookId, pageNumber, version, hasVisual,
+      routingReason, understandingJson, model, now, now
+    );
+
+    return this.getPageUnderstanding(textbookId, pageNumber);
+  }
+
+  getPageUnderstanding(textbookId, pageNumber) {
+    const rawId = (textbookId && typeof textbookId === "object") ? textbookId.id : textbookId;
+    const row = this.db.prepare(
+      "SELECT * FROM textbook_page_understandings WHERE textbook_id = ? AND page_number = ?"
+    ).get(rawId, Number(pageNumber));
+    return formatPageUnderstandingRow(row);
+  }
+
+  getPageUnderstandings(textbookId, startPage, endPage) {
+    const rawId = (textbookId && typeof textbookId === "object") ? textbookId.id : textbookId;
+    let rows;
+    if (startPage !== undefined && endPage !== undefined) {
+      rows = this.db.prepare(`
+        SELECT * FROM textbook_page_understandings
+        WHERE textbook_id = ? AND page_number >= ? AND page_number <= ?
+        ORDER BY page_number ASC
+      `).all(rawId, Number(startPage), Number(endPage));
+    } else {
+      rows = this.db.prepare(`
+        SELECT * FROM textbook_page_understandings
+        WHERE textbook_id = ?
+        ORDER BY page_number ASC
+      `).all(rawId);
+    }
+    return rows.map(formatPageUnderstandingRow);
+  }
+
+  deletePageUnderstandings(textbookId) {
+    const rawId = (textbookId && typeof textbookId === "object") ? textbookId.id : textbookId;
+    this.db.prepare("DELETE FROM textbook_page_understandings WHERE textbook_id = ?").run(rawId);
+    return true;
+  }
+
+  updateTextbookUnderstandingStatus(id, status) {
+    const rawId = (id && typeof id === "object") ? id.id : id;
+    const current = this.getTextbook(rawId);
+    if (!current) throw new Error("Không tìm thấy sách giáo khoa.");
+    this.db.prepare("UPDATE textbooks SET understanding_status = ? WHERE id = ?").run(status, rawId);
+    return this.getTextbook(rawId);
   }
 
   // --- Lesson Catalog ---

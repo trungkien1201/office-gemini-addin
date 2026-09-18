@@ -2,6 +2,7 @@
 
 const { validateLessonGrounding } = require("../lesson-catalog/lessonGroundingValidator");
 const { getSubjectProfile } = require("./subjectTeachingProfiles");
+const { buildLessonEvidencePack } = require("../evidence/lessonEvidencePackBuilder");
 
 const MAX_LESSON_SOURCE_CHARS = 50000;
 
@@ -121,6 +122,24 @@ async function buildGroundedLessonSourceContext(db, scheduleItemId, options = {}
   const contextText = `${disclaimer}\n\n${pageXmlBlocks}`;
   const subjectProfile = getSubjectProfile(grounding.canonicalSubject || item.subject);
 
+  let evidencePack = null;
+  try {
+    evidencePack = buildLessonEvidencePack(db, {
+      textbookId: textbook.id,
+      catalogLessonId: catalogLesson.id,
+      canonicalSubject: grounding.canonicalSubject,
+      subject: item.subject,
+      grade: grounding.grade,
+      bookSeriesId: grounding.bookSeriesId,
+      title: catalogLesson.title,
+      lessonPart: item.lesson_part,
+      startPage,
+      endPage
+    });
+  } catch (_) {
+    evidencePack = null;
+  }
+
   return {
     scheduleItem: item,
     catalogLesson,
@@ -134,6 +153,7 @@ async function buildGroundedLessonSourceContext(db, scheduleItemId, options = {}
     sourcePages,
     sourcePagesMap,
     contextText,
+    evidencePack,
     totalChars,
     subjectProfile
   };

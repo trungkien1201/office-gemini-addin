@@ -59,6 +59,8 @@ const {
   checkRenderedDocxFreshness,
   WORD_RENDERER_VERSION
 } = require("./word-renderer");
+const { generatePageUnderstanding } = require("./understanding/pageUnderstandingService");
+const { buildLessonEvidencePack } = require("./evidence/lessonEvidencePackBuilder");
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
@@ -797,6 +799,51 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
               return sendJson(res, 400, { error: err.message, code: "INVALID_LESSON_DATA" });
             }
           }
+        }
+      } else if (subResource === "understandings") {
+        const tb = db.getTextbook(id);
+        if (!tb) return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa.", code: "NOT_FOUND" });
+        const query = new URL(req.url, "http://localhost").searchParams;
+        const startPage = query.get("startPage") ? Number(query.get("startPage")) : undefined;
+        const endPage = query.get("endPage") ? Number(query.get("endPage")) : undefined;
+        const pageNumber = query.get("pageNumber") ? Number(query.get("pageNumber")) : undefined;
+
+        if (pageNumber !== undefined) {
+          const item = db.getPageUnderstanding(id, pageNumber);
+          return sendJson(res, 200, { success: true, understanding: item });
+        }
+        const items = db.getPageUnderstandings(id, startPage, endPage);
+        return sendJson(res, 200, { success: true, understandings: items });
+      } else if (subResource === "understand") {
+        if (req.method === "POST") {
+          const tb = db.getTextbook(id);
+          if (!tb) return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa.", code: "NOT_FOUND" });
+          const body = req.body || {};
+          const startPage = Number(body.startPage || 1);
+          const endPage = Number(body.endPage || tb.page_count || startPage);
+          const mode = body.mode || "fast";
+
+          const pages = db.getTextbookPages(id, startPage, endPage);
+          const results = [];
+          for (const p of pages) {
+            const understanding = await generatePageUnderstanding({
+              pageNumber: p.page_number,
+              printedPageNumber: p.printed_page_number,
+              rawText: p.searchable_text || p.text_content || "",
+              imagePath: p.image_path,
+              mode
+            });
+            const saved = db.upsertPageUnderstanding({
+              textbookId: id,
+              pageNumber: p.page_number,
+              hasVisualElements: (understanding.visualElements || []).length > 0,
+              visualRoutingReason: understanding.visualRoutingReason,
+              understanding
+            });
+            results.push(saved);
+          }
+          db.updateTextbookUnderstandingStatus(id, "completed");
+          return sendJson(res, 200, { success: true, count: results.length, understandings: results });
         }
       }
     }
@@ -1771,6 +1818,37 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           });
         } catch (err) {
           return sendJson(res, 400, { error: err.message, code: "UPDATE_MATCH_FAILED" });
+        }
+      }
+    }
+
+    if (id && subResource === "evidence-pack") {
+      if (req.method === "GET") {
+        const item = db.getScheduleItem(id);
+        if (!item) {
+          return sendJson(res, 404, { error: "Không tìm thấy tiết dạy.", code: "SCHEDULE_ITEM_NOT_FOUND" });
+        }
+        if (!item.matched_lesson_id) {
+          return sendJson(res, 400, { error: "Tiết dạy chưa được đối chiếu bài học trong SGK.", code: "LESSON_NOT_MATCHED" });
+        }
+        const lesson = db.getCatalogLesson(item.matched_lesson_id);
+        if (!lesson) {
+          return sendJson(res, 404, { error: "Không tìm thấy bài học SGK đã đối chiếu.", code: "LESSON_NOT_FOUND" });
+        }
+        try {
+          const pack = buildLessonEvidencePack(db, {
+            textbookId: lesson.textbook_id,
+            catalogLessonId: lesson.id,
+            subject: item.subject,
+            grade: lesson.grade || item.grade,
+            title: lesson.title,
+            lessonPart: item.lesson_part,
+            startPage: lesson.start_page,
+            endPage: lesson.end_page
+          });
+          return sendJson(res, 200, { success: true, evidencePack: pack });
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message, code: "EVIDENCE_PACK_BUILD_FAILED" });
         }
       }
     }

@@ -3,6 +3,7 @@
 const { LessonPlanV1Schema } = require("./lessonPlanSchema");
 const { verifyDurationSum } = require("./durationPlanner");
 const { validateSourceReferences } = require("./sourceReferenceValidator");
+const { verifyDeterministicGrounding } = require("../evidence/groundingVerifier");
 
 /**
  * Deterministically validates a lesson plan object against canonical lesson-plan-v1 QA contracts.
@@ -191,6 +192,18 @@ function validateLessonPlan(plan, context = {}) {
         message: `Trích dẫn nguồn SGK không hợp lệ: ${firstInvalid.message}`,
         details: refCheck.invalidReferences
       });
+    }
+  }
+
+  // 8. Evidence Pack Grounding Check
+  if (context && context.evidencePack) {
+    const groundCheck = verifyDeterministicGrounding(plan, context.evidencePack);
+    if (!groundCheck.isValid) {
+      for (const err of groundCheck.fatalErrors) {
+        if (!fatalErrors.some(e => e.code === err.code)) {
+          fatalErrors.push(err);
+        }
+      }
     }
   }
 

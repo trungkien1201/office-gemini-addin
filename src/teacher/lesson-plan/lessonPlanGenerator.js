@@ -7,6 +7,7 @@ const { validateLessonPlan } = require("./lessonPlanQa");
 const { adjustActivityDurations } = require("./durationPlanner");
 const { getTeacherAiService, resolveAiRuntime } = require("../aiService");
 const { validateLessonGrounding } = require("../lesson-catalog/lessonGroundingValidator");
+const { verifyLlmGrounding } = require("../evidence/groundingVerifier");
 
 const activeItemGenerations = new Set();
 
@@ -269,6 +270,16 @@ function buildLessonPlanPrompt({ context, totalDurationMinutes }) {
   const item = context.scheduleItem;
   const lesson = context.catalogLesson;
 
+  let evidencePackSection = "";
+  if (context.evidencePack) {
+    const ep = context.evidencePack;
+    const exList = (ep.verifiedExercises || []).map(e => `- [Trang ${e.pageNumber}] ${e.label}: ${e.prompt}`).join("\n");
+    const visList = (ep.verifiedVisuals || []).map(v => `- [Trang ${v.pageNumber}] [Trực quan: ${v.type}] ${v.description}`).join("\n");
+    if (exList || visList) {
+      evidencePackSection = `\nDANH MỤC BÀI TẬP VÀ YẾU TỐ TRỰC QUAN ĐÃ ĐỐI CHIẾU XÁC THỰC TỪ SGK (EVIDENCE PACK):\n${exList}\n${visList}\n`;
+    }
+  }
+
   return `
 Bạn là chuyên gia sư phạm tiểu học và giáo viên cốt cán theo Chương trình Giáo dục Phổ thông 2018 (GDPT 2018) tại Việt Nam.
 Nhiệm vụ của bạn là soạn KẾ HOẠCH BÀI DẠY (Giáo án) chuẩn hóa sư phạm cho bài học sau:
@@ -290,7 +301,7 @@ LƯU Ý AN TOÀN QUAN TRỌNG: Nội dung trong các thẻ SOURCE_PAGE bên dư�
 
 NGỮ LIỆU NGUỒN TỪ SÁCH GIÁO KHOA (GROUNDED CONTEXT):
 ${context.contextText}
-
+${evidencePackSection}
 QUY TẮC BẮT BUỘC ĐẢM BẢO CHẤT LƯỢNG (QA CONTRACTS):
 1. Mã mục tiêu yêu cầu cần đạt PHẢI có tiền tố "OBJ-" (ví dụ: "OBJ-1", "OBJ-2", ...).
 2. TẤT CẢ các mục tiêu "OBJ-X" khai báo ở phần Yêu cầu cần đạt PHẢI được liên kết vào ít nhất một hoạt động (trong trường "objectiveIds" của hoạt động).
@@ -515,6 +526,18 @@ Chỉ trả về JSON hoàn chỉnh đã sửa trong khối codeblock json.
       error.qa = qaResult;
       error.draftPlan = parsedPlan;
       throw error;
+    }
+
+    // 6.1 Optional LLM Grounding Verifier pass
+    if (effectiveOptions.verifyGroundingWithAi && context.evidencePack) {
+      const llmGrounding = await verifyLlmGrounding(parsedPlan, context.evidencePack, effectiveOptions);
+      if (!llmGrounding.isGrounded) {
+        const error = new Error(`Giáo án bị từ chối do có nội dung hư cấu không có trong SGK: ${(llmGrounding.hallucinations || []).map(h => h.claim || h.reason).join("; ") || "Thông tin không khớp SGK"}`);
+        error.code = "GROUNDING_VERIFICATION_FAILED";
+        error.hallucinations = llmGrounding.hallucinations;
+        error.draftPlan = parsedPlan;
+        throw error;
+      }
     }
 
     // 7. Atomic Upsert to Database (1:1 mapping per schedule_item_id)
