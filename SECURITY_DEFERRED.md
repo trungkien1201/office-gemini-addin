@@ -41,13 +41,17 @@ This document records the dependency security audit performed during the V1 rele
 - **Whole Office Add-in Exposure**: Loaded by the broader Office taskpane (`taskpane.html` loads `assets/mermaid.min.js?v=8.14.0`) and used in chat diagram previews and `insertMermaidDiagram`. Therefore, it remains an application-level attack surface for AI-generated or user-provided diagram code.
 
 #### Mitigations Applied
-1. **Strict Security Mode**: `taskpane.js` initializes Mermaid with `securityLevel: "strict"` (previously `"loose"`), disabling HTML labels and disallowing arbitrary DOM/script execution within graph labels.
-2. **Input Boundary Validation**: Added `validateMermaidInput` in `src/actionSchema.js` and `taskpane.js`. Untrusted diagram input is checked before reaching Mermaid. Directives attempting to override `securityLevel` (e.g. `%%{init: {'securityLevel': 'loose'}}%%`), prototype pollution vectors (`__proto__`, `constructor`, `prototype`), and `<script>`/`javascript:` injections are rejected immediately.
-3. **Local Asset Preference**: `taskpane.html` prioritizes loading local bundled asset `assets/mermaid.min.js`.
+1. **Strict Security Mode**: `taskpane.js` initializes Mermaid with `securityLevel: "strict"` (previously `"loose"`), disabling HTML labels (`htmlLabels: false`) and disallowing arbitrary DOM/script execution within graph labels.
+2. **Ban on Init/Config Directives**: All Mermaid directives matching `%%{ ... }%%` are strictly rejected by `validateMermaidInput` (including `%%{init:...}%%` and `%%{config:...}%%`), preventing AI or user diagram input from tampering with runtime configuration.
+3. **Input Boundary Validation & Size Limits**: `validateMermaidInput` enforces `MAX_MERMAID_SOURCE_CHARS = 25000` and rejects prototype pollution vectors, `<script>`, `<foreignObject>`, and event handler injections.
+4. **Rendered Output Validation**: Added `validateRenderedMermaidSvg` enforcing `MAX_MERMAID_SVG_CHARS = 500000`, rejecting outputs containing `<script>`, `<iframe`, `<foreignObject`, inline event handlers (`on[a-z]+=`), `javascript:`, or external URLs (`http://`, `https://`, `//`) in `href`, `src`, or CSS `url(...)`. Internal fragment references (`#id`) remain allowed.
+5. **Elimination of Raw Mermaid SVG DOM Injection**: Direct assignment of Mermaid-generated SVG strings to `innerHTML` has been eliminated across all taskpane surfaces. Chat card previews and action diff previews render purely through SVG-to-PNG conversion, displaying PNG `<img>` elements appended via DOM APIs. If conversion fails, safe text messages are displayed via `textContent`—never falling back to raw SVG DOM rendering.
+6. **PNG-Only Word Insertion**: Diagrams inserted into Word documents are converted to PNG images before insertion via `OfficeTools.WordEditAdapter.applyInsertImage()`; raw SVG/HTML is never inserted into Word.
+7. **Local Asset Preference**: `taskpane.html` prioritizes loading local bundled asset `assets/mermaid.min.js`.
 
 #### Remaining Deferred Risks
 - **CDN Fallback**: If the local script fails to load, `taskpane.html` and `taskpane.js` fall back to downloading Mermaid 8.14.0 from `https://cdn.jsdelivr.net/npm/mermaid@8.14.0/dist/mermaid.min.js`. This external network fallback carries third-party CDN supply chain and network availability risks.
-- **Mermaid 8.14.0 Legacy Core**: Internal DOMPurify / CSS injection vulnerabilities within Mermaid 8.14.0 cannot be fully patched without upgrading to Mermaid v12+.
+- **Mermaid 8.14.0 Legacy Core**: Internal DOMPurify / CSS injection vulnerabilities within Mermaid 8.14.0 dependency cannot be fully patched without upgrading to Mermaid v12+. While runtime hardening and elimination of raw SVG DOM injection reduce the practical attack surface, complete dependency remediation remains deferred.
 
 #### Proposed Migration
 - Schedule a dedicated taskpane modernization track to upgrade to Mermaid v12+. Note that Mermaid v10+ moved to pure ESM and replaced synchronous rendering with async APIs (`mermaid.run()` / `mermaid.render()`), necessitating script loader refactoring across `taskpane.html` and `taskpane.js`.

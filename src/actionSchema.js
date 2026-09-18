@@ -164,20 +164,28 @@
     return { isValid: true, formula: trimmed };
   }
 
+  var MAX_MERMAID_SOURCE_CHARS = 25000;
+  var MAX_MERMAID_SVG_CHARS = 500000;
+
   function isUnsafeMermaidCode(code) {
     if (!code || typeof code !== "string") return true;
+    if (code.length > MAX_MERMAID_SOURCE_CHARS) return true;
     var raw = code.trim();
     if (!raw) return true;
 
-    if (/%%\{.*securityLevel.*\}%%/is.test(raw) || /securityLevel\s*[:=]/i.test(raw)) {
+    // Reject ALL Mermaid directives matching %%{ ... }%%
+    if (/%%\{[\s\S]*?\}%%/.test(raw)) {
       return true;
     }
-    if (/%%\{.*(?:__proto__|constructor|prototype).*\}%%/is.test(raw)) {
+
+    if (/securityLevel\s*[:=]/i.test(raw)) {
       return true;
     }
-    if (/<script\b|javascript:|onerror\s*=|onload\s*=|onclick\s*=|eval\s*\(|<iframe\b/i.test(raw)) {
+
+    if (/<script\b|javascript:|onerror\s*=|onload\s*=|onclick\s*=|eval\s*\(|<iframe\b|<foreignObject\b/i.test(raw)) {
       return true;
     }
+
     return false;
   }
 
@@ -185,24 +193,53 @@
     if (!code || typeof code !== "string") {
       return { valid: false, error: "Mã Mermaid trống hoặc không hợp lệ." };
     }
+    if (code.length > MAX_MERMAID_SOURCE_CHARS) {
+      return { valid: false, error: "Mã Mermaid vượt quá kích thước cho phép (" + MAX_MERMAID_SOURCE_CHARS + " ký tự)." };
+    }
     var raw = code.trim();
     if (!raw) {
       return { valid: false, error: "Mã Mermaid trống." };
     }
 
-    if (/%%\{.*securityLevel.*\}%%/is.test(raw) || /securityLevel\s*[:=]/i.test(raw)) {
+    // Reject ALL Mermaid directives matching %%{ ... }%%
+    if (/%%\{[\s\S]*?\}%%/.test(raw)) {
+      return { valid: false, error: "Chỉ thị cấu hình Mermaid (%%{...}%%) bị cấm vì lý do an toàn bảo mật." };
+    }
+
+    if (/securityLevel\s*[:=]/i.test(raw)) {
       return { valid: false, error: "Mã Mermaid chứa chỉ thị thay đổi securityLevel bị chặn vì lý do bảo mật." };
     }
 
-    if (/%%\{.*(?:__proto__|constructor|prototype).*\}%%/is.test(raw)) {
-      return { valid: false, error: "Mã Mermaid chứa chỉ thị không an toàn." };
-    }
-
-    if (/<script\b|javascript:|onerror\s*=|onload\s*=|onclick\s*=|eval\s*\(|<iframe\b/i.test(raw)) {
+    if (/<script\b|javascript:|onerror\s*=|onload\s*=|onclick\s*=|eval\s*\(|<iframe\b|<foreignObject\b/i.test(raw)) {
       return { valid: false, error: "Mã Mermaid chứa mã thực thi nguy hiểm." };
     }
 
     return { valid: true, code: raw };
+  }
+
+  function validateRenderedMermaidSvg(svg) {
+    if (!svg || typeof svg !== "string") {
+      return { valid: false, error: "MERMAID_OUTPUT_UNSAFE" };
+    }
+    if (svg.length > MAX_MERMAID_SVG_CHARS) {
+      return { valid: false, error: "MERMAID_OUTPUT_TOO_LARGE" };
+    }
+    if (!/<svg\b[^>]*>/i.test(svg) || !/<\/svg>/i.test(svg)) {
+      return { valid: false, error: "MERMAID_OUTPUT_UNSAFE" };
+    }
+    if (/<script\b/i.test(svg) || /<iframe\b/i.test(svg) || /<foreignObject\b/i.test(svg)) {
+      return { valid: false, error: "MERMAID_OUTPUT_UNSAFE" };
+    }
+    if (/on[a-z]+\s*=/i.test(svg) || /javascript:/i.test(svg)) {
+      return { valid: false, error: "MERMAID_OUTPUT_UNSAFE" };
+    }
+    if (/(?:href|src|xlink:href)\s*=\s*["']\s*(?:https?:|\/\/)/i.test(svg)) {
+      return { valid: false, error: "MERMAID_OUTPUT_UNSAFE" };
+    }
+    if (/url\(\s*["']?\s*(?:https?:|\/\/)/i.test(svg)) {
+      return { valid: false, error: "MERMAID_OUTPUT_UNSAFE" };
+    }
+    return { valid: true, svg: svg };
   }
 
   function safeTrim(value) {
@@ -703,13 +740,16 @@
   var ActionSchema = {
     ALLOWED_ACTION_TYPES: ALLOWED_ACTION_TYPES,
     MAX_ACTIONS: MAX_ACTIONS,
+    MAX_MERMAID_SOURCE_CHARS: MAX_MERMAID_SOURCE_CHARS,
+    MAX_MERMAID_SVG_CHARS: MAX_MERMAID_SVG_CHARS,
     validateAction: validateAction,
     validateActionPayload: validateActionPayload,
     parseAIResponse: parseAIResponse,
     extractJsonFromText: extractJsonFromText,
     validateSafeFormula: validateSafeFormula,
     validateMermaidInput: validateMermaidInput,
-    isUnsafeMermaidCode: isUnsafeMermaidCode
+    isUnsafeMermaidCode: isUnsafeMermaidCode,
+    validateRenderedMermaidSvg: validateRenderedMermaidSvg
   };
 
   OfficeTools.ActionSchema = ActionSchema;

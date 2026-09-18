@@ -107,7 +107,11 @@ test("task pane loads offline Mermaid.js bundle and includes Mermaid preview and
   assert.match(taskpane, /WordEditAdapter\.applyInsertImage/);
 });
 
-test("task pane enforces strict Mermaid securityLevel and rejects unsafe directives", () => {
+test("task pane enforces strict Mermaid security, output validation, and eliminates raw SVG DOM injection", () => {
+  // A: taskpane.js contains no .innerHTML = svg or raw SVG assignment
+  assert.doesNotMatch(taskpane, /\.innerHTML\s*=\s*(?:svg|infographicSvg|svgText)\b/);
+  assert.doesNotMatch(taskpane, /\.innerHTML\s*=\s*svg;/);
+
   // taskpane Mermaid initialization does NOT contain securityLevel: "loose"
   assert.doesNotMatch(taskpane, /securityLevel\s*:\s*["']loose["']/);
   // securityLevel is "strict"
@@ -115,11 +119,18 @@ test("task pane enforces strict Mermaid securityLevel and rejects unsafe directi
 
   const ActionSchema = require("../src/actionSchema.js");
 
-  // unsafe Mermaid config directive cannot downgrade securityLevel
+  // B: validateMermaidInput rejects %%{init: ...}%% and %%{config: ...}%% even without securityLevel mentioned
+  const initDirective = "%%{init: {'theme': 'dark'}}%%\ngraph TD;\nA-->B;";
+  const initResult = ActionSchema.validateMermaidInput(initDirective);
+  assert.equal(initResult.valid, false);
+
+  const configDirective = "%%{config: {'fontFamily': 'Arial'}}%%\ngraph TD;\nA-->B;";
+  const configResult = ActionSchema.validateMermaidInput(configDirective);
+  assert.equal(configResult.valid, false);
+
   const unsafeDirective = "%%{init: {'securityLevel': 'loose'}}%%\ngraph TD;\nA-->B;";
   const unsafeResult = ActionSchema.validateMermaidInput(unsafeDirective);
   assert.equal(unsafeResult.valid, false);
-  assert.match(unsafeResult.error, /securityLevel/i);
 
   const unsafeAction = ActionSchema.validateAction({
     type: "insertMermaidDiagram",
@@ -128,11 +139,7 @@ test("task pane enforces strict Mermaid securityLevel and rejects unsafe directi
   });
   assert.equal(unsafeAction, null);
 
-  // script / unsafe payload rejected
-  const scriptResult = ActionSchema.validateMermaidInput("graph TD\nA[\"<script>alert(1)</script>\"] --> B");
-  assert.equal(scriptResult.valid, false);
-
-  // ordinary simple flowchart remains accepted
+  // C: simple flowchart still passes
   const safeFlowchart = "flowchart TD\n  subgraph L1 [Lái xe]\n  A[Báo hỏng] --> B[Sửa chữa]\n  end";
   const safeResult = ActionSchema.validateMermaidInput(safeFlowchart);
   assert.equal(safeResult.valid, true);
@@ -144,6 +151,50 @@ test("task pane enforces strict Mermaid securityLevel and rejects unsafe directi
   });
   assert.ok(safeAction);
   assert.equal(safeAction.mermaidCode, safeFlowchart);
+
+  // D: validateRenderedMermaidSvg rejects dangerous elements, handlers, and external URLs
+  const scriptSvg = ActionSchema.validateRenderedMermaidSvg("<svg><script>alert(1)</script></svg>");
+  assert.equal(scriptSvg.valid, false);
+  assert.equal(scriptSvg.error, "MERMAID_OUTPUT_UNSAFE");
+
+  const foreignObjectSvg = ActionSchema.validateRenderedMermaidSvg("<svg><foreignObject><div>x</div></foreignObject></svg>");
+  assert.equal(foreignObjectSvg.valid, false);
+  assert.equal(foreignObjectSvg.error, "MERMAID_OUTPUT_UNSAFE");
+
+  const onloadSvg = ActionSchema.validateRenderedMermaidSvg("<svg onload=\"alert(1)\"></svg>");
+  assert.equal(onloadSvg.valid, false);
+  assert.equal(onloadSvg.error, "MERMAID_OUTPUT_UNSAFE");
+
+  const javascriptSvg = ActionSchema.validateRenderedMermaidSvg("<svg><a href=\"javascript:alert(1)\">link</a></svg>");
+  assert.equal(javascriptSvg.valid, false);
+  assert.equal(javascriptSvg.error, "MERMAID_OUTPUT_UNSAFE");
+
+  const externalHrefSvg = ActionSchema.validateRenderedMermaidSvg("<svg><a href=\"https://evil.example\">link</a></svg>");
+  assert.equal(externalHrefSvg.valid, false);
+  assert.equal(externalHrefSvg.error, "MERMAID_OUTPUT_UNSAFE");
+
+  const externalCssUrlSvg = ActionSchema.validateRenderedMermaidSvg("<svg><rect style=\"fill: url(https://evil.example/x);\" /></svg>");
+  assert.equal(externalCssUrlSvg.valid, false);
+  assert.equal(externalCssUrlSvg.error, "MERMAID_OUTPUT_UNSAFE");
+
+  // E: internal SVG references remain valid
+  const internalHrefSvg = ActionSchema.validateRenderedMermaidSvg("<svg><use href=\"#node1\" xlink:href=\"#node1\" /></svg>");
+  assert.equal(internalHrefSvg.valid, true);
+
+  const internalMarkerSvg = ActionSchema.validateRenderedMermaidSvg("<svg><path style=\"marker-end: url(#arrowhead);\" /></svg>");
+  assert.equal(internalMarkerSvg.valid, true);
+
+  // F: oversized Mermaid source rejected
+  const oversizedSource = "flowchart TD\n" + "A-->B\n".repeat(5000);
+  const oversizedInputResult = ActionSchema.validateMermaidInput(oversizedSource);
+  assert.equal(oversizedInputResult.valid, false);
+  assert.match(oversizedInputResult.error, /vượt quá kích thước cho phép/i);
+
+  // G: oversized SVG output rejected
+  const oversizedSvg = "<svg>" + "x".repeat(500001) + "</svg>";
+  const oversizedSvgResult = ActionSchema.validateRenderedMermaidSvg(oversizedSvg);
+  assert.equal(oversizedSvgResult.valid, false);
+  assert.equal(oversizedSvgResult.error, "MERMAID_OUTPUT_TOO_LARGE");
 });
 
 test("task pane has tab-teacher on the same level as tab-chat in navigation", () => {

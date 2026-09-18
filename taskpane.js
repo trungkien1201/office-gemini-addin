@@ -2608,20 +2608,51 @@
     if (!code || typeof code !== "string") {
       return { valid: false, error: "Mã Mermaid trống hoặc không hợp lệ." };
     }
+    if (code.length > 25000) {
+      return { valid: false, error: "Mã Mermaid vượt quá kích thước cho phép (25000 ký tự)." };
+    }
     var raw = code.trim();
     if (!raw) {
       return { valid: false, error: "Mã Mermaid trống." };
     }
-    if (/%%\{.*securityLevel.*\}%%/is.test(raw) || /securityLevel\s*[:=]/i.test(raw)) {
+    if (/%%\{[\s\S]*?\}%%/.test(raw)) {
+      return { valid: false, error: "Chỉ thị cấu hình Mermaid (%%{...}%%) bị cấm vì lý do an toàn bảo mật." };
+    }
+    if (/securityLevel\s*[:=]/i.test(raw)) {
       return { valid: false, error: "Mã Mermaid chứa chỉ thị thay đổi securityLevel bị chặn vì lý do bảo mật." };
     }
-    if (/%%\{.*(?:__proto__|constructor|prototype).*\}%%/is.test(raw)) {
-      return { valid: false, error: "Mã Mermaid chứa chỉ thị không an toàn." };
-    }
-    if (/<script\b|javascript:|onerror\s*=|onload\s*=|onclick\s*=|eval\s*\(|<iframe\b/i.test(raw)) {
+    if (/<script\b|javascript:|onerror\s*=|onload\s*=|onclick\s*=|eval\s*\(|<iframe\b|<foreignObject\b/i.test(raw)) {
       return { valid: false, error: "Mã Mermaid chứa mã thực thi nguy hiểm." };
     }
     return { valid: true, code: raw };
+  }
+
+  function validateRenderedMermaidSvg(svg) {
+    if (typeof OfficeTools !== "undefined" && OfficeTools.ActionSchema && typeof OfficeTools.ActionSchema.validateRenderedMermaidSvg === "function") {
+      return OfficeTools.ActionSchema.validateRenderedMermaidSvg(svg);
+    }
+    if (!svg || typeof svg !== "string") {
+      return { valid: false, error: "MERMAID_OUTPUT_UNSAFE" };
+    }
+    if (svg.length > 500000) {
+      return { valid: false, error: "MERMAID_OUTPUT_TOO_LARGE" };
+    }
+    if (!/<svg\b[^>]*>/i.test(svg) || !/<\/svg>/i.test(svg)) {
+      return { valid: false, error: "MERMAID_OUTPUT_UNSAFE" };
+    }
+    if (/<script\b/i.test(svg) || /<iframe\b/i.test(svg) || /<foreignObject\b/i.test(svg)) {
+      return { valid: false, error: "MERMAID_OUTPUT_UNSAFE" };
+    }
+    if (/on[a-z]+\s*=/i.test(svg) || /javascript:/i.test(svg)) {
+      return { valid: false, error: "MERMAID_OUTPUT_UNSAFE" };
+    }
+    if (/(?:href|src|xlink:href)\s*=\s*["']\s*(?:https?:|\/\/)/i.test(svg)) {
+      return { valid: false, error: "MERMAID_OUTPUT_UNSAFE" };
+    }
+    if (/url\(\s*["']?\s*(?:https?:|\/\/)/i.test(svg)) {
+      return { valid: false, error: "MERMAID_OUTPUT_UNSAFE" };
+    }
+    return { valid: true, svg: svg };
   }
 
   function renderMermaidToSvg(code, id, callback) {
@@ -2653,7 +2684,11 @@
           if (container && container.parentNode) {
             try { container.parentNode.removeChild(container); } catch (_) {}
           }
-          callback(null, svgText);
+          var outCheck = validateRenderedMermaidSvg(svgText);
+          if (!outCheck.valid) {
+            return callback(new Error(outCheck.error));
+          }
+          callback(null, outCheck.svg);
         }
         function handleFail(err) {
           if (isDone) return;
@@ -2755,36 +2790,47 @@
         renderMermaidToSvg(code, uniqueId, function (err, svg) {
           if (err) {
             if (loadingEl) {
-              loadingEl.innerHTML = "<div style='color: #ef4444; font-size: 11px;'>⚠️ Lỗi kết xuất sơ đồ Mermaid: " + escapeHtml(err.message || String(err)) + "</div>";
+              loadingEl.innerHTML = "";
+              var errDiv = document.createElement("div");
+              errDiv.style.cssText = "color: #ef4444; font-size: 11px; padding: 6px;";
+              errDiv.textContent = "⚠️ Lỗi kết xuất sơ đồ Mermaid: " + (err.message || String(err));
+              loadingEl.appendChild(errDiv);
             }
             if (codeContainer) codeContainer.style.display = "block";
             return;
           }
 
-          if (loadingEl) loadingEl.style.display = "none";
-          if (svgEl) {
-            svgEl.style.display = "block";
-            svgEl.innerHTML = svg;
-          }
-          if (actionsEl) actionsEl.style.display = "flex";
-
           var cachedPng = null;
           svgToPngBase64(svg, 2, function (pngErr, png) {
-            if (!pngErr && png) {
-              cachedPng = png;
+            if (loadingEl) loadingEl.style.display = "none";
+            if (pngErr || !png) {
               if (svgEl) {
-                var previewImg = document.createElement("img");
-                previewImg.src = png;
-                previewImg.className = "mermaid-rendered-img";
-                previewImg.style.cssText = "max-width: 100%; height: auto; cursor: zoom-in; border-radius: 4px; display: block; margin: 0 auto; background: #fff;";
-                previewImg.title = "Bấm để phóng to sơ đồ toàn màn hình";
-                previewImg.onclick = function () {
-                  openLightbox(png, "Sơ đồ Mermaid", "image/png");
-                };
+                svgEl.style.display = "block";
                 svgEl.innerHTML = "";
-                svgEl.appendChild(previewImg);
+                var failDiv = document.createElement("div");
+                failDiv.style.cssText = "color: #ef4444; font-size: 11px; padding: 8px;";
+                failDiv.textContent = "⚠️ Không thể chuyển đổi sơ đồ sang ảnh PNG: " + (pngErr && pngErr.message ? pngErr.message : "Lỗi chuyển đổi ảnh");
+                svgEl.appendChild(failDiv);
               }
+              if (codeContainer) codeContainer.style.display = "block";
+              return;
             }
+
+            cachedPng = png;
+            if (svgEl) {
+              svgEl.style.display = "block";
+              svgEl.innerHTML = "";
+              var previewImg = document.createElement("img");
+              previewImg.src = png;
+              previewImg.className = "mermaid-rendered-img";
+              previewImg.style.cssText = "max-width: 100%; height: auto; cursor: zoom-in; border-radius: 4px; display: block; margin: 0 auto; background: #fff;";
+              previewImg.title = "Bấm để phóng to sơ đồ toàn màn hình";
+              previewImg.onclick = function () {
+                openLightbox(png, "Sơ đồ Mermaid", "image/png");
+              };
+              svgEl.appendChild(previewImg);
+            }
+            if (actionsEl) actionsEl.style.display = "flex";
           });
 
           if (btnInsert) {
@@ -3803,9 +3849,9 @@
         btnCodeToggle.style.display = "none";
         var infographicSvg = OfficeTools.WordEditAdapter.buildSwimlaneInfographicSvg(action);
         svgToPngBase64(infographicSvg, 2, function (pngErr, pngData) {
+          mPreviewBox.innerHTML = "";
           if (!pngErr && pngData) {
             action._renderedPngBase64 = pngData;
-            mPreviewBox.innerHTML = "";
             var dImg = document.createElement("img");
             dImg.src = pngData;
             dImg.style.cssText = "max-width: 100%; height: auto; border-radius: 4px; display: block; margin: 0 auto; cursor: zoom-in;";
@@ -3819,22 +3865,29 @@
               openLightbox(pngData, action.title || "Sơ đồ phân vai Infographic", "image/png");
             };
           } else {
-            mPreviewBox.innerHTML = infographicSvg;
+            var failBox = document.createElement("div");
+            failBox.style.cssText = "color: #ef4444; font-size: 12px; padding: 10px;";
+            failBox.textContent = "⚠️ Không thể tạo hình ảnh xem trước cho sơ đồ.";
+            mPreviewBox.appendChild(failBox);
           }
         });
       } else {
         var uniqueMermaidId = "diff_mermaid_" + Math.random().toString(36).replace(/[^a-z0-9]/g, "") + "_" + Date.now();
         renderMermaidToSvg(mermaidCode, uniqueMermaidId, function (err, svg) {
           if (err) {
-            mPreviewBox.innerHTML = "<div style='color: #ef4444; font-size: 12px; padding: 10px;'>⚠️ Lỗi kết xuất sơ đồ: " + escapeHtml(err.message || String(err)) + "</div>";
+            mPreviewBox.innerHTML = "";
+            var errBox = document.createElement("div");
+            errBox.style.cssText = "color: #ef4444; font-size: 12px; padding: 10px;";
+            errBox.textContent = "⚠️ Lỗi kết xuất sơ đồ: " + (err.message || String(err));
+            mPreviewBox.appendChild(errBox);
             mCodePre.style.display = "block";
             return;
           }
 
           svgToPngBase64(svg, 2, function (pngErr, pngData) {
+            mPreviewBox.innerHTML = "";
             if (!pngErr && pngData) {
               action._renderedPngBase64 = pngData;
-              mPreviewBox.innerHTML = "";
               var dImg = document.createElement("img");
               dImg.src = pngData;
               dImg.style.cssText = "max-width: 100%; height: auto; border-radius: 4px; display: block; margin: 0 auto; cursor: zoom-in;";
@@ -3848,7 +3901,11 @@
                 openLightbox(pngData, action.title || "Sơ đồ làn bơi Mermaid", "image/png");
               };
             } else {
-              mPreviewBox.innerHTML = svg;
+              var failBox2 = document.createElement("div");
+              failBox2.style.cssText = "color: #ef4444; font-size: 12px; padding: 10px;";
+              failBox2.textContent = "⚠️ Không thể chuyển đổi sơ đồ sang định dạng hình ảnh an toàn.";
+              mPreviewBox.appendChild(failBox2);
+              mCodePre.style.display = "block";
             }
           });
         });
