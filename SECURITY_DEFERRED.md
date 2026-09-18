@@ -1,16 +1,21 @@
-# Security Audit: Deferred Dependencies (Word Lesson Plan V1)
+# Security Audit: Deferred Dependencies & Mitigations
 
-This document records the dependency security audit performed during the V1 release freeze. All reported items were analyzed for operational exposure, mitigations in place, and the risks of forced upgrades.
+This document records the dependency security audit performed during the V1 release freeze. Known vulnerabilities are documented and partially mitigated; major dependency remediation remains deferred.
+
+---
 
 ## Summary
 
-`npm audit` reports 9 vulnerabilities across 3 dependency trees (1 critical, 4 high, 4 moderate). All available automated fixes require breaking major SemVer changes (`isSemVerMajor: true`). Because Word Lesson Plan V1 is frozen and these dependencies do not expose exploitable attack surfaces in production teaching workflows, remediation is safely deferred to subsequent milestone tracks.
+`npm audit` reports 9 vulnerabilities across 3 dependency trees (1 critical, 4 high, 4 moderate). All available automated fixes require breaking major SemVer upgrades (`isSemVerMajor: true`).
+
+- **Word Lesson Plan V1 Pipeline**: Fully isolated from vulnerable libraries (Mermaid and PPTXGenJS are never invoked in SGK indexing, schedule parsing, lesson plan generation, Word template analysis, OOXML rendering, or weekly ZIP packaging).
+- **Whole Office Add-in Context**: Mermaid 8.14.0 and its bundled dependencies are loaded by the broader Office Taskpane client (`taskpane.html`, `taskpane.js`), representing an application-level attack surface that has been partially mitigated at runtime with strict security levels and directive validation. Full major dependency upgrades remain deferred.
 
 ---
 
 ## Detailed Vulnerability Inventory
 
-### 1. `mermaid` Ecosystem
+### 1. `mermaid` Ecosystem (Taskpane Client)
 
 | Package | Current Version | Severity | Dependency Type | Patched Version | Breaking Risk |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -19,54 +24,61 @@ This document records the dependency security audit performed during the V1 rele
 | `d3-color` | 1.4.1 | High | Transitive (`dagre-d3` -> `mermaid`) | >=3.1.0 | High (Requires Mermaid 12+) |
 | `@braintree/sanitize-url` | 3.1.0 | Moderate | Transitive (`mermaid`) | >=6.0.1 | High (Requires Mermaid 12+) |
 
-- **Advisories**:
-  - `GHSA-m4gq-x24j-jpmf`: Prototype pollution in Mermaid's bundled DOMPurify (CVSS 7.0 High)
-  - `GHSA-x3vm-38hw-55wf`: Arbitrary CSS injection into generated graph container (CVSS 4.1 Moderate)
-  - `GHSA-ghcm-xqfw-q4vr`: Improper sanitization of `classDef` in state diagrams (Moderate)
-  - `GHSA-xcj9-5m2h-648r`: Improper sanitization of `classDefs` leads to CSS injection (Moderate)
-  - `GHSA-6m6c-36f7-fhxh`: Gantt Charts infinite loop DoS (CVSS 5.3 Moderate)
-  - `GHSA-87f9-hvmw-gh4p`: Configuration leads to CSS injection (Moderate)
-  - `GHSA-c4c3-pg64-4m4v`: Prototype pollution in configuration APIs (Low)
-  - `GHSA-6x64-9x62-f2gx`: Sibling element CSS injection (Moderate)
-  - `GHSA-j53c-8gq6-p4pr`: ReDoS in `d3-color` (High)
-  - `GHSA-j5vf-vq6m-46bh`: Sanitization bypass in `@braintree/sanitize-url` (Moderate)
-- **Exposure in this app**:
-  - **Zero exposure in Word Lesson Plan V1**: The teacher module (`src/teacher`) does not import, invoke, or package `mermaid`.
-  - `mermaid` is only used on the client taskpane/design-engine if diagram rendering is explicitly requested by office add-in users.
-  - Teacher schedule uploads, SGK PDFs, lesson plan generation, and Word DOCX/ZIP exports never execute Mermaid code.
-- **Mitigation**:
-  - Client diagrams are isolated in Office Taskpane WebViews with iframe sandboxing and do not process unsanitized external diagram syntax from teacher endpoints.
-  - Server endpoints reject non-JSON payloads and do not accept Mermaid definitions.
-- **Proposed Migration**:
-  - Plan a dedicated taskpane modernization milestone to upgrade to Mermaid v12+.
-  - Note: Mermaid v10+ transitioned to ESM-only and replaced synchronous rendering with async APIs (`mermaid.run()` / `mermaid.render()`), which requires build pipeline and loader refactoring in `taskpane.html`/`taskpane.js`.
+#### Advisories
+- `GHSA-m4gq-x24j-jpmf`: Prototype pollution in Mermaid's bundled DOMPurify (CVSS 7.0 High)
+- `GHSA-x3vm-38hw-55wf`: Arbitrary CSS injection into generated graph container (CVSS 4.1 Moderate)
+- `GHSA-ghcm-xqfw-q4vr`: Improper sanitization of `classDef` in state diagrams (Moderate)
+- `GHSA-xcj9-5m2h-648r`: Improper sanitization of `classDefs` leads to CSS injection (Moderate)
+- `GHSA-6m6c-36f7-fhxh`: Gantt Charts infinite loop DoS (CVSS 5.3 Moderate)
+- `GHSA-87f9-hvmw-gh4p`: Configuration leads to CSS injection (Moderate)
+- `GHSA-c4c3-pg64-4m4v`: Prototype pollution in configuration APIs (Low)
+- `GHSA-6x64-9x62-f2gx`: Sibling element CSS injection (Moderate)
+- `GHSA-j53c-8gq6-p4pr`: ReDoS in `d3-color` (High)
+- `GHSA-j5vf-vq6m-46bh`: Sanitization bypass in `@braintree/sanitize-url` (Moderate)
+
+#### Exposure Assessment
+- **Word Lesson Plan Pipeline Exposure**: Not used. The dedicated teacher Word generation and weekly export pipeline (`src/teacher`) does not import, invoke, or package Mermaid.
+- **Whole Office Add-in Exposure**: Loaded by the broader Office taskpane (`taskpane.html` loads `assets/mermaid.min.js?v=8.14.0`) and used in chat diagram previews and `insertMermaidDiagram`. Therefore, it remains an application-level attack surface for AI-generated or user-provided diagram code.
+
+#### Mitigations Applied
+1. **Strict Security Mode**: `taskpane.js` initializes Mermaid with `securityLevel: "strict"` (previously `"loose"`), disabling HTML labels and disallowing arbitrary DOM/script execution within graph labels.
+2. **Input Boundary Validation**: Added `validateMermaidInput` in `src/actionSchema.js` and `taskpane.js`. Untrusted diagram input is checked before reaching Mermaid. Directives attempting to override `securityLevel` (e.g. `%%{init: {'securityLevel': 'loose'}}%%`), prototype pollution vectors (`__proto__`, `constructor`, `prototype`), and `<script>`/`javascript:` injections are rejected immediately.
+3. **Local Asset Preference**: `taskpane.html` prioritizes loading local bundled asset `assets/mermaid.min.js`.
+
+#### Remaining Deferred Risks
+- **CDN Fallback**: If the local script fails to load, `taskpane.html` and `taskpane.js` fall back to downloading Mermaid 8.14.0 from `https://cdn.jsdelivr.net/npm/mermaid@8.14.0/dist/mermaid.min.js`. This external network fallback carries third-party CDN supply chain and network availability risks.
+- **Mermaid 8.14.0 Legacy Core**: Internal DOMPurify / CSS injection vulnerabilities within Mermaid 8.14.0 cannot be fully patched without upgrading to Mermaid v12+.
+
+#### Proposed Migration
+- Schedule a dedicated taskpane modernization track to upgrade to Mermaid v12+. Note that Mermaid v10+ moved to pure ESM and replaced synchronous rendering with async APIs (`mermaid.run()` / `mermaid.render()`), necessitating script loader refactoring across `taskpane.html` and `taskpane.js`.
 
 ---
 
-### 2. `pptxgenjs` Ecosystem
+### 2. `pptxgenjs` Ecosystem (Slide Presentation Export)
 
 | Package | Current Version | Severity | Dependency Type | Patched Version | Breaking Risk |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `pptxgenjs` | 4.0.1 | High | Direct | 2.2.0 (downgrade suggested by npm) | High (Breaking downgrade) |
 | `image-size` | 1.2.1 | High | Transitive (`pptxgenjs`) | None (unpatched in <=2.0.2) | N/A |
 
-- **Advisories**:
-  - `GHSA-w3rx-r6r6-pgpr`: Infinite loop on crafted TIFF/SVG/WEBP files (CVSS 7.5 High)
-  - `GHSA-5p2g-fcmc-qvqq`: JXL and HEIF parsers allow denial of service via infinite loop (CVSS 7.5 High)
-- **Exposure in this app**:
-  - **Zero exposure in Word Lesson Plan V1**: The Word exporter and weekly ZIP packager (`src/teacher/word-renderer`, `src/teacher/week-export`) use `jszip` and OOXML XML manipulation directly and never load `pptxgenjs`.
-  - `pptxgenjs` is only referenced in `src/teacher/pptxExporter.js` for optional PowerPoint slide generation.
-  - PPTX generation uses pre-generated slide canvases and server-generated shapes/text, not raw untrusted user-uploaded JXL/HEIF/TIFF images.
-- **Mitigation**:
-  - Teacher uploads are restricted to PDF and DOCX formats; image parser is not invoked on user uploads.
-  - Downgrading to `pptxgenjs@2.2.0` (as suggested by `npm audit fix`) would break slide formatting APIs used in `pptxExporter.js`.
-- **Proposed Migration**:
-  - Monitor upstream `pptxgenjs` repository for releases with updated `image-size` dependencies.
-  - Alternatively, evaluate applying `npm overrides` once an `image-size` patch is released that preserves PPTX layout compatibility.
+#### Advisories
+- `GHSA-w3rx-r6r6-pgpr`: Infinite loop on crafted TIFF/SVG/WEBP files (CVSS 7.5 High)
+- `GHSA-5p2g-fcmc-qvqq`: JXL and HEIF parsers allow denial of service via infinite loop (CVSS 7.5 High)
+
+#### Exposure Assessment
+- **Word Lesson Plan Pipeline Exposure**: Not used. The Word lesson plan renderer and weekly ZIP packager (`src/teacher/word-renderer`, `src/teacher/week-export`) operate strictly on OOXML DOCX packages via `jszip` and never invoke `pptxgenjs`.
+- **Whole Office Add-in Exposure**: `pptxgenjs` is imported in `src/teacher/pptxExporter.js` for optional PowerPoint presentation export.
+
+#### Mitigations & Remaining Risk
+- The PPTX exporter uses internally generated text and pre-rendered canvas buffers rather than arbitrary user-uploaded JXL/HEIF images.
+- Downgrading to `pptxgenjs@2.2.0` (as proposed by `npm audit fix`) would break presentation formatting APIs.
+
+#### Proposed Migration
+- Monitor upstream `pptxgenjs` for an update packaging safe image parser dependencies or apply `npm overrides` once a compatible `image-size` patch is released.
 
 ---
 
-### 3. `office-addin-dev-certs` Ecosystem
+### 3. `office-addin-dev-certs` Ecosystem (Local Dev Tooling)
 
 | Package | Current Version | Severity | Dependency Type | Patched Version | Breaking Risk |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -74,20 +86,19 @@ This document records the dependency security audit performed during the V1 rele
 | `office-addin-usage-data` | 1.6.14 | Moderate | Transitive (`office-addin-dev-certs`) | None | N/A |
 | `uuid` | 8.3.2 | Moderate | Transitive (`office-addin-usage-data`) | >=11.1.1 | N/A |
 
-- **Advisories**:
-  - `GHSA-w5hq-g745-h8pq`: Missing buffer bounds check in `uuid` v3/v5/v6 when caller passes custom buffer (CVSS 7.5 Moderate)
-- **Exposure in this app**:
-  - **Zero production exposure**: `office-addin-dev-certs` is strictly a `devDependency` used solely via `npm run certs` to install self-signed HTTPS certificates for local development.
-  - It is not imported in runtime code, not present in production deployments (`npm ci --omit=dev`), and not executed on server endpoints.
-  - `office-addin-usage-data` only uses default `uuid.v4()` generation, which does not pass custom buffers and is not subject to the buffer bounds issue.
-- **Mitigation**:
-  - Production deployments omit devDependencies.
-  - Certificate generation is developer-local only.
-- **Proposed Migration**:
-  - Upgrade `office-addin-dev-certs` to 3.x during the next local development tooling update.
+#### Advisories
+- `GHSA-w5hq-g745-h8pq`: Missing buffer bounds check in `uuid` v3/v5/v6 when caller passes custom buffer (CVSS 7.5 Moderate)
+
+#### Exposure Assessment
+- **Word Lesson Plan Pipeline Exposure**: Zero exposure.
+- **Whole Office Add-in Exposure**: Zero production exposure. `office-addin-dev-certs` is strictly a `devDependency` used locally via `npm run certs` to install self-signed HTTPS certificates. Production deployments (`npm ci --omit=dev`) do not include this package.
+- `office-addin-usage-data` only calls `uuid.v4()` without custom buffers, which is unaffected by the buffer bounds issue.
+
+#### Proposed Migration
+- Upgrade `office-addin-dev-certs` to 3.x in the next developer tooling cycle.
 
 ---
 
-## Acceptance Verification
+## Conclusion
 
-Running `npm audit` confirms 9 vulnerabilities with 0 zero-day remote code execution vectors against the V1 Word Lesson Plan pipeline. All core invariants and security gates for Word Lesson Plan V1 remain fully protected.
+Known vulnerabilities are documented and partially mitigated; major dependency remediation remains deferred.

@@ -2527,11 +2527,11 @@
         mermaid.initialize({
           startOnLoad: false,
           theme: "neutral",
-          securityLevel: "loose",
+          securityLevel: "strict",
           fontFamily: "'Times New Roman', 'Segoe UI', Arial, sans-serif",
           flowchart: {
             useMaxWidth: false,
-            htmlLabels: true,
+            htmlLabels: false,
             curve: "basis"
           }
         });
@@ -2601,7 +2601,36 @@
     }, 100);
   }
 
+  function validateMermaidInput(code) {
+    if (typeof OfficeTools !== "undefined" && OfficeTools.ActionSchema && typeof OfficeTools.ActionSchema.validateMermaidInput === "function") {
+      return OfficeTools.ActionSchema.validateMermaidInput(code);
+    }
+    if (!code || typeof code !== "string") {
+      return { valid: false, error: "Mã Mermaid trống hoặc không hợp lệ." };
+    }
+    var raw = code.trim();
+    if (!raw) {
+      return { valid: false, error: "Mã Mermaid trống." };
+    }
+    if (/%%\{.*securityLevel.*\}%%/is.test(raw) || /securityLevel\s*[:=]/i.test(raw)) {
+      return { valid: false, error: "Mã Mermaid chứa chỉ thị thay đổi securityLevel bị chặn vì lý do bảo mật." };
+    }
+    if (/%%\{.*(?:__proto__|constructor|prototype).*\}%%/is.test(raw)) {
+      return { valid: false, error: "Mã Mermaid chứa chỉ thị không an toàn." };
+    }
+    if (/<script\b|javascript:|onerror\s*=|onload\s*=|onclick\s*=|eval\s*\(|<iframe\b/i.test(raw)) {
+      return { valid: false, error: "Mã Mermaid chứa mã thực thi nguy hiểm." };
+    }
+    return { valid: true, code: raw };
+  }
+
   function renderMermaidToSvg(code, id, callback) {
+    var check = validateMermaidInput(code);
+    if (!check.valid) {
+      return callback(new Error(check.error));
+    }
+    var validCode = check.code;
+
     ensureMermaidLoaded(function (loadErr, m) {
       if (loadErr || !m) {
         return callback(new Error("Thư viện Mermaid chưa được nạp."));
@@ -2636,7 +2665,7 @@
         }
 
         var renderFn = m.render || (m.mermaidAPI && m.mermaidAPI.render);
-        var res = renderFn.call(m, cleanId, code, function (svgCode) {
+        var res = renderFn.call(m, cleanId, validCode, function (svgCode) {
           handleSuccess(svgCode);
         }, container);
 

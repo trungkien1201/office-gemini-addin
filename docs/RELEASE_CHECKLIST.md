@@ -6,10 +6,18 @@ This checklist defines the operational gates, repository protections, and releas
 
 ## 1. GitHub Repository Branch Protection (`main`)
 
-To protect the frozen V1 baseline and prevent regressions or accidental overwrites, configure the following settings in **GitHub Repository Settings -> Branches -> Branch protection rules** for pattern `main`:
+### CURRENT REPOSITORY STATE:
+- main protected: NO
+- required status check: NOT YET ENABLED
 
-### Required Status Checks
-- [x] **Require status checks to pass before merging**:
+> [!WARNING]
+> Branch protection rules are NOT yet enabled on the GitHub remote repository. The controls below reflect required target configuration (TO DO) that must be applied in GitHub Repository Settings -> Branches -> Branch protection rules for pattern `main`.
+
+### Target Branch Protection Controls (TO DO)
+- [ ] **Require a pull request before merging**:
+  - Require at least 1 approving review.
+  - Dismiss stale pull request approvals when new commits are pushed.
+- [ ] **Require status checks to pass before merging**:
   - Check: `Require branches to be up to date before merging` (ensures test suite runs on current main).
   - Status Check Name: `Teacher Module CI` (specifically the `test` job).
   - Required sub-steps enforced:
@@ -17,19 +25,12 @@ To protect the frozen V1 baseline and prevent regressions or accidental overwrit
     2. `npm run lint:teacher`
     3. `npm run test:teacher` (must pass 337/337 tests)
     4. `npm test` (full repository test suite)
-
-### Branch Integrity & History Protection
-- [x] **Block force pushes**:
+- [ ] **Block force pushes**:
   - Ensure `Allow force pushes` is unchecked for all users (including admins).
-- [x] **Block branch deletions**:
+- [ ] **Block branch deletions**:
   - Ensure `Allow deletions` is unchecked.
-- [x] **Require linear history** (recommended):
+- [ ] **Require linear history** (recommended):
   - Squash and merge or rebase merge only.
-
-### Pull Request Rules (Optional for Team Environments)
-- [x] **Require a pull request before merging**:
-  - Require at least 1 approving review.
-  - Dismiss stale pull request approvals when new commits are pushed.
 
 ---
 

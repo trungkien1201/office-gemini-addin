@@ -164,6 +164,47 @@
     return { isValid: true, formula: trimmed };
   }
 
+  function isUnsafeMermaidCode(code) {
+    if (!code || typeof code !== "string") return true;
+    var raw = code.trim();
+    if (!raw) return true;
+
+    if (/%%\{.*securityLevel.*\}%%/is.test(raw) || /securityLevel\s*[:=]/i.test(raw)) {
+      return true;
+    }
+    if (/%%\{.*(?:__proto__|constructor|prototype).*\}%%/is.test(raw)) {
+      return true;
+    }
+    if (/<script\b|javascript:|onerror\s*=|onload\s*=|onclick\s*=|eval\s*\(|<iframe\b/i.test(raw)) {
+      return true;
+    }
+    return false;
+  }
+
+  function validateMermaidInput(code) {
+    if (!code || typeof code !== "string") {
+      return { valid: false, error: "Mã Mermaid trống hoặc không hợp lệ." };
+    }
+    var raw = code.trim();
+    if (!raw) {
+      return { valid: false, error: "Mã Mermaid trống." };
+    }
+
+    if (/%%\{.*securityLevel.*\}%%/is.test(raw) || /securityLevel\s*[:=]/i.test(raw)) {
+      return { valid: false, error: "Mã Mermaid chứa chỉ thị thay đổi securityLevel bị chặn vì lý do bảo mật." };
+    }
+
+    if (/%%\{.*(?:__proto__|constructor|prototype).*\}%%/is.test(raw)) {
+      return { valid: false, error: "Mã Mermaid chứa chỉ thị không an toàn." };
+    }
+
+    if (/<script\b|javascript:|onerror\s*=|onload\s*=|onclick\s*=|eval\s*\(|<iframe\b/i.test(raw)) {
+      return { valid: false, error: "Mã Mermaid chứa mã thực thi nguy hiểm." };
+    }
+
+    return { valid: true, code: raw };
+  }
+
   function safeTrim(value) {
     return value === null || value === undefined ? "" : String(value).trim();
   }
@@ -522,13 +563,13 @@
       }
 
       var mCode = action.mermaidCode ? safeTrim(action.mermaidCode) : (action.mermaid ? safeTrim(action.mermaid) : "");
-      if (mCode) {
+      if (mCode && !isUnsafeMermaidCode(mCode)) {
         validated.mermaidCode = mCode;
       }
     } else if (type === "insertMermaidDiagram") {
       validated.title = safeTrim(action.title) || "Sơ đồ Mermaid";
       var mCodeOnly = action.mermaidCode ? safeTrim(action.mermaidCode) : (action.code ? safeTrim(action.code) : (action.mermaid ? safeTrim(action.mermaid) : ""));
-      if (!mCodeOnly) return null;
+      if (!mCodeOnly || isUnsafeMermaidCode(mCodeOnly)) return null;
       validated.mermaidCode = mCodeOnly;
       validated.code = mCodeOnly;
     } else if (type === "insertImage") {
@@ -666,7 +707,9 @@
     validateActionPayload: validateActionPayload,
     parseAIResponse: parseAIResponse,
     extractJsonFromText: extractJsonFromText,
-    validateSafeFormula: validateSafeFormula
+    validateSafeFormula: validateSafeFormula,
+    validateMermaidInput: validateMermaidInput,
+    isUnsafeMermaidCode: isUnsafeMermaidCode
   };
 
   OfficeTools.ActionSchema = ActionSchema;

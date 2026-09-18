@@ -107,6 +107,45 @@ test("task pane loads offline Mermaid.js bundle and includes Mermaid preview and
   assert.match(taskpane, /WordEditAdapter\.applyInsertImage/);
 });
 
+test("task pane enforces strict Mermaid securityLevel and rejects unsafe directives", () => {
+  // taskpane Mermaid initialization does NOT contain securityLevel: "loose"
+  assert.doesNotMatch(taskpane, /securityLevel\s*:\s*["']loose["']/);
+  // securityLevel is "strict"
+  assert.match(taskpane, /securityLevel\s*:\s*["']strict["']/);
+
+  const ActionSchema = require("../src/actionSchema.js");
+
+  // unsafe Mermaid config directive cannot downgrade securityLevel
+  const unsafeDirective = "%%{init: {'securityLevel': 'loose'}}%%\ngraph TD;\nA-->B;";
+  const unsafeResult = ActionSchema.validateMermaidInput(unsafeDirective);
+  assert.equal(unsafeResult.valid, false);
+  assert.match(unsafeResult.error, /securityLevel/i);
+
+  const unsafeAction = ActionSchema.validateAction({
+    type: "insertMermaidDiagram",
+    title: "Test Unsafe",
+    mermaidCode: unsafeDirective
+  });
+  assert.equal(unsafeAction, null);
+
+  // script / unsafe payload rejected
+  const scriptResult = ActionSchema.validateMermaidInput("graph TD\nA[\"<script>alert(1)</script>\"] --> B");
+  assert.equal(scriptResult.valid, false);
+
+  // ordinary simple flowchart remains accepted
+  const safeFlowchart = "flowchart TD\n  subgraph L1 [Lái xe]\n  A[Báo hỏng] --> B[Sửa chữa]\n  end";
+  const safeResult = ActionSchema.validateMermaidInput(safeFlowchart);
+  assert.equal(safeResult.valid, true);
+
+  const safeAction = ActionSchema.validateAction({
+    type: "insertMermaidDiagram",
+    title: "Sơ đồ luồng lái xe",
+    mermaidCode: safeFlowchart
+  });
+  assert.ok(safeAction);
+  assert.equal(safeAction.mermaidCode, safeFlowchart);
+});
+
 test("task pane has tab-teacher on the same level as tab-chat in navigation", () => {
   assert.match(html, /<button class="tab-btn" data-tab="tab-chat">💬 Chat<\/button>/);
   assert.match(html, /<button class="tab-btn" data-tab="tab-teacher">/);
