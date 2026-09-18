@@ -55,6 +55,7 @@ const { LessonPlanV1Schema } = require("../../src/teacher/lesson-plan/lessonPlan
 const {
   generateLessonPlan,
   generateGroundedLessonPlan,
+  generateLessonPlansForSchedule,
   checkGeneratedPlanFreshness
 } = require("../../src/teacher/lesson-plan/lessonPlanGenerator");
 const { hasOcrProvider } = require("../../src/teacher/textbooks/textbookOcr");
@@ -2525,10 +2526,353 @@ test("Regression 22: Availability returns TEXTBOOK_UNDERSTANDING_INCONSISTENT an
     assert.equal(availData.readyForGenerationCount, 0);
     assert.equal(availData.items[0].isReadyForGeneration, false);
     assert.equal(availData.items[0].textbook.reason, "TEXTBOOK_UNDERSTANDING_INCONSISTENT");
+    assert.equal(availData.items[0].textbook.understandingStatus, "partial");
 
     // Check that DB understanding status was defensively repaired to partial
     const tbAfter = db.getTextbook(tb.id);
     assert.equal(tbAfter.understanding_status, "partial");
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Regression 23: createTextbook and updateTextbook are atomic on invalid understanding status
+test("Regression 23: createTextbook and updateTextbook are atomic on invalid understanding status", () => {
+  const { db, tmpDir } = createTempDb();
+
+  try {
+    const beforeCount = db.listTextbooks().length;
+
+    assert.throws(
+      () => {
+        db.createTextbook({
+          bookSeriesId: "ket-noi-tri-thuc",
+          grade: 3,
+          subject: "Toán",
+          title: "Toán 3 Lỗi",
+          understanding_status: "invalid_status"
+        });
+      },
+      (err) => {
+        assert.ok(err.code === "INVALID_UNDERSTANDING_STATUS" || err.message.includes("không hợp lệ"));
+        return true;
+      }
+    );
+
+    const afterCount = db.listTextbooks().length;
+    assert.equal(afterCount, beforeCount, "No orphan/partial textbook row created");
+
+    const tb = db.createTextbook({
+      bookSeriesId: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Toán",
+      title: "Toán 3 Chuẩn",
+      index_status: "indexed",
+      understanding_status: "completed"
+    });
+
+    const beforeStatus = db.getTextbook(tb.id).understanding_status;
+    assert.equal(beforeStatus, "completed");
+
+    assert.throws(
+      () => {
+        db.updateTextbook(tb.id, { understanding_status: "bad_status" });
+      },
+      (err) => {
+        assert.ok(err.code === "INVALID_UNDERSTANDING_STATUS" || err.message.includes("không hợp lệ"));
+        return true;
+      }
+    );
+
+    const afterStatus = db.getTextbook(tb.id).understanding_status;
+    assert.equal(afterStatus, beforeStatus, "Existing row unchanged after failed update");
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Regression 24: Fresh-skip API guard blocks when PageUnderstanding row is deleted
+test("Regression 24: Fresh-skip API guard blocks when PageUnderstanding row is deleted", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+
+  try {
+    db.updateTeachingProfile({
+      defaultGrade: 3,
+      defaultBookSeriesId: "ket-noi-tri-thuc"
+    });
+
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Toán",
+      title: "Toán 3",
+      index_status: "indexed",
+      understanding_status: "completed",
+      page_count: 1
+    });
+
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textContent: "Bài 1: Ôn tập các số đến 1000"
+    });
+
+    db.upsertPageUnderstanding({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textbookIndexRevision: 0,
+      understanding: {
+        schemaVersion: "v1",
+        pageNumber: 1,
+        headings: [{ text: "Ôn tập", level: 1, sectionType: "lesson_title" }],
+        contentBlocks: [{ id: "b1", type: "paragraph", text: "Ôn tập các số đến 1000" }],
+        exercises: [],
+        visualElements: []
+      }
+    });
+
+    const lessonId = db.addCatalogLesson({
+      textbook_id: tb.id,
+      lesson_number: 1,
+      title: "Bài 1",
+      start_page: 1,
+      end_page: 1,
+      status: "confirmed"
+    });
+
+    const sch = db.createSchedule({ weekNumber: 1 });
+    const itemId = db.addScheduleItem(sch.id, {
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      matched_lesson_id: lessonId,
+      status: "confirmed",
+      teacher_type: "homeroom"
+    });
+
+    const pack = buildLessonEvidencePack(db, {
+      textbookId: tb.id,
+      catalogLessonId: lessonId,
+      canonicalSubject: "Toán",
+      subject: "Toán",
+      grade: 3,
+      bookSeriesId: "ket-noi-tri-thuc",
+      title: "Bài 1",
+      startPage: 1,
+      endPage: 1,
+      requireUnderstandingReady: true,
+      allowLegacyTextGrounding: false
+    });
+
+    const plan = {
+      schemaVersion: "lesson-plan-v1",
+      identity: {
+        subject: "Toán",
+        grade: 3,
+        bookSeriesId: "ket-noi-tri-thuc",
+        lessonTitle: "Bài 1",
+        totalDurationMinutes: 35
+      },
+      source: {
+        textbookId: tb.id,
+        catalogLessonId: lessonId,
+        startPage: 1,
+        endPage: 1,
+        revision: 0
+      },
+      metadata: {
+        evidenceCorpusHash: pack.corpusHash,
+        textbookIndexRevision: 0
+      },
+      requirements: { competencies: [], qualities: [] },
+      materials: { teacher: [], students: [] },
+      activities: []
+    };
+
+    db.saveGeneratedLessonPlan({
+      schedule_item_id: itemId,
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      plan,
+      qa_status: "passed",
+      qa_warnings: []
+    });
+
+    let aiCallCount = 0;
+    const mockAiResponse = () => {
+      aiCallCount++;
+      return "{}";
+    };
+
+    // 1. Initial POST generate-plan returns PLAN_ALREADY_FRESH
+    let status1 = 0;
+    let data1 = null;
+    const res1 = {
+      writeHead(s) { status1 = s; },
+      end(d) { data1 = JSON.parse(d); }
+    };
+    await handleTeacherApi(
+      { method: "POST", body: { regenerate: false } },
+      res1,
+      `/api/teacher/schedule-items/${itemId}/generate-plan`,
+      {},
+      { db, storage, mockAiResponse }
+    );
+    assert.equal(status1, 200);
+    assert.equal(data1.skipped, true);
+    assert.equal(data1.reason, "PLAN_ALREADY_FRESH");
+    assert.equal(aiCallCount, 0);
+
+    // 2. Delete PageUnderstanding row
+    db.deletePageUnderstandings(tb.id);
+
+    // 3. POST generate-plan again: MUST NOT return PLAN_ALREADY_FRESH, must block before AI
+    let status2 = 0;
+    let data2 = null;
+    const res2 = {
+      writeHead(s) { status2 = s; },
+      end(d) { data2 = JSON.parse(d); }
+    };
+    await handleTeacherApi(
+      { method: "POST", body: { regenerate: false } },
+      res2,
+      `/api/teacher/schedule-items/${itemId}/generate-plan`,
+      {},
+      { db, storage, mockAiResponse }
+    );
+    assert.notEqual(status2, 200);
+    assert.notEqual(data2?.reason, "PLAN_ALREADY_FRESH");
+    assert.equal(aiCallCount, 0, "AI call count must remain 0");
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Regression 25: Bulk generation does not increment skippedFresh when PageUnderstanding is deleted
+test("Regression 25: Bulk generation does not increment skippedFresh when PageUnderstanding is deleted", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+
+  try {
+    db.updateTeachingProfile({
+      defaultGrade: 3,
+      defaultBookSeriesId: "ket-noi-tri-thuc"
+    });
+
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Toán",
+      title: "Toán 3",
+      index_status: "indexed",
+      understanding_status: "completed",
+      page_count: 1
+    });
+
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textContent: "Bài 1: Ôn tập"
+    });
+
+    db.upsertPageUnderstanding({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textbookIndexRevision: 0,
+      understanding: {
+        schemaVersion: "v1",
+        pageNumber: 1,
+        headings: [{ text: "Ôn tập", level: 1, sectionType: "lesson_title" }],
+        contentBlocks: [{ id: "b1", type: "paragraph", text: "Nội dung" }],
+        exercises: [],
+        visualElements: []
+      }
+    });
+
+    const lessonId = db.addCatalogLesson({
+      textbook_id: tb.id,
+      lesson_number: 1,
+      title: "Bài 1",
+      start_page: 1,
+      end_page: 1,
+      status: "confirmed"
+    });
+
+    const sch = db.createSchedule({ weekNumber: 1 });
+    const itemId = db.addScheduleItem(sch.id, {
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      matched_lesson_id: lessonId,
+      status: "confirmed",
+      teacher_type: "homeroom"
+    });
+
+    const pack = buildLessonEvidencePack(db, {
+      textbookId: tb.id,
+      catalogLessonId: lessonId,
+      canonicalSubject: "Toán",
+      subject: "Toán",
+      grade: 3,
+      bookSeriesId: "ket-noi-tri-thuc",
+      title: "Bài 1",
+      startPage: 1,
+      endPage: 1,
+      requireUnderstandingReady: true,
+      allowLegacyTextGrounding: false
+    });
+
+    const plan = {
+      schemaVersion: "lesson-plan-v1",
+      identity: {
+        subject: "Toán",
+        grade: 3,
+        bookSeriesId: "ket-noi-tri-thuc",
+        lessonTitle: "Bài 1",
+        totalDurationMinutes: 35
+      },
+      source: {
+        textbookId: tb.id,
+        catalogLessonId: lessonId,
+        startPage: 1,
+        endPage: 1,
+        revision: 0
+      },
+      metadata: {
+        evidenceCorpusHash: pack.corpusHash,
+        textbookIndexRevision: 0
+      },
+      requirements: { competencies: [], qualities: [] },
+      materials: { teacher: [], students: [] },
+      activities: []
+    };
+
+    db.saveGeneratedLessonPlan({
+      schedule_item_id: itemId,
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      plan,
+      qa_status: "passed",
+      qa_warnings: []
+    });
+
+    // Delete understanding row
+    db.deletePageUnderstandings(tb.id);
+
+    // Run bulk generation
+    const bulkResult = await generateLessonPlansForSchedule(db, sch.id);
+    assert.equal(bulkResult.skippedFresh, 0, "Must not increment skippedFresh when evidence is missing");
+    assert.equal(bulkResult.failedCount, 1, "Must fail or block the schedule item");
+    assert.equal(bulkResult.results[0].success, false);
+    assert.ok(
+      bulkResult.results[0].code === "EVIDENCE_UNDERSTANDING_MISSING" ||
+      bulkResult.results[0].code === "PLAN_EVIDENCE_UNAVAILABLE" ||
+      bulkResult.results[0].code === "TEXTBOOK_UNDERSTANDING_INCONSISTENT"
+    );
   } finally {
     try { db.db.close(); } catch (_) {}
     fs.rmSync(tmpDir, { recursive: true, force: true });

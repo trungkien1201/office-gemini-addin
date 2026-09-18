@@ -1212,6 +1212,20 @@ class TeacherDatabase {
       year = y;
     }
 
+    const rawUnderstandingStatus = attrs.understanding_status !== undefined
+      ? attrs.understanding_status
+      : attrs.understandingStatus;
+    let understandingStatus = "pending";
+    if (rawUnderstandingStatus !== undefined) {
+      const allowed = ["pending", "understanding", "review", "completed", "partial", "error"];
+      if (!allowed.includes(rawUnderstandingStatus)) {
+        const err = new Error(`Trạng thái hiểu SGK không hợp lệ: ${rawUnderstandingStatus}`);
+        err.code = "INVALID_UNDERSTANDING_STATUS";
+        throw err;
+      }
+      understandingStatus = rawUnderstandingStatus;
+    }
+
     const stmt = this.db.prepare(`
       INSERT INTO textbooks (
         id, book_series_id, grade, subject, volume, title, edition_year,
@@ -1234,19 +1248,6 @@ class TeacherDatabase {
       now
     );
 
-    const rawUnderstandingStatus = attrs.understanding_status !== undefined
-      ? attrs.understanding_status
-      : attrs.understandingStatus;
-    let understandingStatus = "pending";
-    if (rawUnderstandingStatus !== undefined) {
-      const allowed = ["pending", "understanding", "review", "completed", "partial", "error"];
-      if (!allowed.includes(rawUnderstandingStatus)) {
-        const err = new Error(`Trạng thái hiểu SGK không hợp lệ: ${rawUnderstandingStatus}`);
-        err.code = "INVALID_UNDERSTANDING_STATUS";
-        throw err;
-      }
-      understandingStatus = rawUnderstandingStatus;
-    }
     if (understandingStatus && understandingStatus !== "pending") {
       this.updateTextbookUnderstandingStatus(id, understandingStatus);
     }

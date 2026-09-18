@@ -193,6 +193,29 @@ function checkGeneratedPlanFreshness(db, plan, scheduleItem, options = {}) {
           };
         }
 
+        // Validate that every page in lesson.start_page .. lesson.end_page has current-revision PageUnderstanding
+        const currentRevision = Number(grounding.textbook.index_revision || 0);
+        const startP = Number(grounding.lesson.start_page);
+        const endP = Number(grounding.lesson.end_page);
+        if (typeof db.getPageUnderstandings === "function") {
+          const understandings = db.getPageUnderstandings(grounding.textbook.id, startP, endP, { revision: currentRevision }) || [];
+          const validPages = new Set(
+            understandings
+              .filter(u => !u.isStale && Number(u.textbook_index_revision || 0) === currentRevision)
+              .map(u => Number(u.page_number))
+          );
+          for (let p = startP; p <= endP; p++) {
+            if (!validPages.has(p)) {
+              return {
+                isStale: true,
+                reason: "PLAN_EVIDENCE_UNAVAILABLE",
+                missingPage: p,
+                message: "Ngữ liệu hiểu SGK hiện tại không đầy đủ; giáo án cần được kiểm tra hoặc soạn lại."
+              };
+            }
+          }
+        }
+
         try {
           const currentEvidencePack = buildLessonEvidencePack(db, {
             textbookId: grounding.textbook.id,
@@ -205,7 +228,7 @@ function checkGeneratedPlanFreshness(db, plan, scheduleItem, options = {}) {
             lessonPart: scheduleItem.lesson_part,
             startPage: grounding.lesson.start_page,
             endPage: grounding.lesson.end_page,
-            requireUnderstandingReady: false,
+            requireUnderstandingReady: true,
             allowLegacyTextGrounding: false
           });
 
@@ -223,8 +246,9 @@ function checkGeneratedPlanFreshness(db, plan, scheduleItem, options = {}) {
         } catch (packErr) {
           return {
             isStale: true,
-            reason: packErr.code || "PLAN_EVIDENCE_UNAVAILABLE",
-            message: `Không thể kiểm tra độ mới của ngữ liệu SGK: ${packErr.message}`
+            reason: "PLAN_EVIDENCE_UNAVAILABLE",
+            code: packErr.code || "PLAN_EVIDENCE_UNAVAILABLE",
+            message: "Ngữ liệu hiểu SGK hiện tại không đầy đủ; giáo án cần được kiểm tra hoặc soạn lại."
           };
         }
       } else if (planHash) {

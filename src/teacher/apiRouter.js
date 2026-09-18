@@ -1333,7 +1333,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
               };
             } else {
               const st = bestCandidate.index_status || "pending";
-              const uSt = bestCandidate.understanding_status || "pending";
+              let uSt = bestCandidate.understanding_status || "pending";
               let ready = false;
               let reason = null;
               if (st !== "indexed") {
@@ -1365,6 +1365,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
                   } else {
                     ready = false;
                     reason = "TEXTBOOK_UNDERSTANDING_INCONSISTENT";
+                    uSt = "partial";
                     try {
                       db.updateTextbookUnderstandingStatus(bestCandidate.id, "partial");
                       bestCandidate.understanding_status = "partial";
