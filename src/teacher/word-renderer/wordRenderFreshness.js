@@ -3,9 +3,11 @@
 const fs = require("fs");
 const crypto = require("crypto");
 const { isTemplateAnalysisStale } = require("../word-template/wordTemplateAnalyzer");
+const { WORD_TEMPLATE_ANALYZER_VERSION } = require("../word-template");
 const { checkGeneratedPlanFreshness } = require("../lesson-plan");
 const { WORD_RENDERER_VERSION } = require("./constants");
 const { isPathInside } = require("../utils");
+const { getTeacherStorage } = require("../storage");
 
 function sha256(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
@@ -30,11 +32,10 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
     return { isStale: true, reason: "LESSON_PLAN_NOT_FOUND" };
   }
 
+  const effectiveStorage = storage || getTeacherStorage();
   const docxPath = glp.docx_artifact_path;
-  if (storage && storage.paths && storage.paths.lessonPlans) {
-    if (!docxPath || !isPathInside(storage.paths.lessonPlans, docxPath)) {
-      return { isStale: true, reason: "RENDERED_FILE_OUTSIDE_STORAGE", glp };
-    }
+  if (!docxPath || !isPathInside(effectiveStorage.paths.lessonPlans, docxPath)) {
+    return { isStale: true, reason: "RENDERED_FILE_OUTSIDE_STORAGE", glp };
   }
 
   if (!docxPath || !fs.existsSync(docxPath)) {
@@ -178,10 +179,8 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
   }
 
   // 7. Check template physical containment and file existence
-  if (storage && storage.paths && storage.paths.templates) {
-    if (!template.docx_path || !isPathInside(storage.paths.templates, template.docx_path)) {
-      return { isStale: true, reason: "TEMPLATE_FILE_OUTSIDE_STORAGE", glp, template };
-    }
+  if (!template.docx_path || !isPathInside(effectiveStorage.paths.templates, template.docx_path)) {
+    return { isStale: true, reason: "TEMPLATE_FILE_OUTSIDE_STORAGE", glp, template };
   }
 
   if (!template.docx_path || !fs.existsSync(template.docx_path)) {
@@ -220,7 +219,7 @@ async function checkRenderedDocxFreshness(scheduleItemId, db, storage) {
     } catch (_) {}
   }
 
-  const currentAnalyzerVersion = (analysis && (analysis.analyzerVersion || analysis.version)) || "1.1.0";
+  const currentAnalyzerVersion = (analysis && (analysis.analyzerVersion || analysis.version)) || WORD_TEMPLATE_ANALYZER_VERSION;
   if (meta.analyzerVersion && meta.analyzerVersion !== currentAnalyzerVersion) {
     return {
       isStale: true,

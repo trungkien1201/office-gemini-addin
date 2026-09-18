@@ -1337,6 +1337,24 @@ document.addEventListener("DOMContentLoaded", function () {
   if (btnOpenTpl) btnOpenTpl.addEventListener("click", () => openModal("modal-upload-template"));
   if (btnOpenAddSeries) btnOpenAddSeries.addEventListener("click", () => openModal("modal-add-book-series"));
 
+  // Week export action buttons
+  const btnCheckReadiness = document.getElementById("btn-check-week-readiness");
+  const btnRenderMissing = document.getElementById("btn-render-missing-words");
+  const btnCreateZip = document.getElementById("btn-create-week-zip");
+  const btnExportZipHeader = document.getElementById("btn-export-week-zip");
+
+  if (btnCheckReadiness) btnCheckReadiness.addEventListener("click", handleCheckWeekReadiness);
+  if (btnRenderMissing) btnRenderMissing.addEventListener("click", handleRenderMissingWords);
+  if (btnCreateZip) btnCreateZip.addEventListener("click", handleCreateWeekZip);
+  if (btnExportZipHeader) {
+    btnExportZipHeader.disabled = false;
+    btnExportZipHeader.removeAttribute("title");
+    btnExportZipHeader.style.opacity = "1";
+    btnExportZipHeader.style.cursor = "pointer";
+    btnExportZipHeader.innerHTML = "📦 Tạo bộ giáo án tuần (.zip)";
+    btnExportZipHeader.addEventListener("click", handleCreateWeekZip);
+  }
+
   // AI Configuration Modal Wiring (Prefill & Save)
   if (btnApiSettings) {
     btnApiSettings.addEventListener("click", async () => {
@@ -1991,6 +2009,215 @@ document.addEventListener("DOMContentLoaded", function () {
       selectPreviewLessonItem(plannedItems[0].id);
     } else {
       selectPreviewLessonItem(TeacherState.selectedPreviewItemId);
+    }
+
+    loadWeekExportStatus();
+    handleCheckWeekReadiness();
+  }
+
+  function pollJobStatus(jobId, onProgress) {
+    return new Promise(function (resolve, reject) {
+      var timer = setInterval(async function () {
+        try {
+          var res = await apiCall("/api/teacher/jobs/" + jobId);
+          var job = res && res.job;
+          if (!job) {
+            clearInterval(timer);
+            resolve(null);
+            return;
+          }
+          if (typeof onProgress === "function") {
+            onProgress(job);
+          }
+          if (job.status === "completed") {
+            clearInterval(timer);
+            resolve(job);
+          } else if (job.status === "failed") {
+            clearInterval(timer);
+            reject(new Error(job.error || job.message || "Tác vụ thất bại"));
+          } else if (job.status === "cancelled") {
+            clearInterval(timer);
+            reject(new Error("Tác vụ đã bị hủy"));
+          }
+        } catch (err) {
+          clearInterval(timer);
+          reject(err);
+        }
+      }, 600);
+    });
+  }
+
+  async function loadWeekExportStatus() {
+    if (!TeacherState.activeScheduleId) return;
+    const btnDownload = document.getElementById("btn-download-week-zip");
+    if (!btnDownload) return;
+    try {
+      const res = await apiCall("/api/teacher/schedules/" + TeacherState.activeScheduleId + "/word-export");
+      if (res && res.exists && res.downloadUrl) {
+        btnDownload.style.display = "inline-flex";
+        btnDownload.onclick = function () {
+          window.location.href = res.downloadUrl;
+        };
+      } else {
+        btnDownload.style.display = "none";
+      }
+    } catch (_) {
+      btnDownload.style.display = "none";
+    }
+  }
+
+  async function handleCheckWeekReadiness() {
+    if (!TeacherState.activeScheduleId) return;
+
+    const tbody = document.getElementById("tbody-week-readiness");
+    if (tbody) {
+      tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">⏳ Đang thẩm định giáo án toàn tuần...</td></tr>';
+    }
+
+    try {
+      const res = await apiCall("/api/teacher/schedules/" + TeacherState.activeScheduleId + "/export-readiness");
+      const summary = res.summary || {};
+      const totalEl = document.getElementById("readiness-total-count");
+      const readyEl = document.getElementById("readiness-ready-count");
+      const skippedEl = document.getElementById("readiness-skipped-count");
+      const blockedEl = document.getElementById("readiness-blocked-count");
+
+      if (totalEl) totalEl.textContent = summary.totalItems || 0;
+      if (readyEl) readyEl.textContent = summary.readyItems || 0;
+      if (skippedEl) skippedEl.textContent = summary.skippedItems || 0;
+      if (blockedEl) blockedEl.textContent = summary.blockedItems || 0;
+
+      const items = res.items || [];
+      if (!tbody) return;
+      if (items.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">Không có tiết dạy nào trong tuần.</td></tr>';
+        return;
+      }
+
+      const statusMap = {
+        "READY": '<span class="badge" style="background: rgba(34, 197, 94, 0.15); color: #4ade80; border: 1px solid #22c55e;">✅ Sẵn sàng</span>',
+        "SKIPPED_SPECIALIST": '<span class="badge" style="background: rgba(148, 163, 184, 0.1); color: #94a3b8; border: 1px solid #64748b;">— GVBM, không soạn</span>',
+        "UNRESOLVED_LESSON": '<span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid #ef4444;">❌ Chưa đối chiếu SGK</span>',
+        "PLAN_MISSING": '<span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid #ef4444;">❌ Chưa có giáo án</span>',
+        "PLAN_STALE": '<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b;">⚠ Nội dung giáo án đã cũ</span>',
+        "PLAN_QA_REVIEW_REQUIRED": '<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b;">⚠ Cần duyệt giáo án</span>',
+        "PLAN_QA_INVALID": '<span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid #ef4444;">❌ Giáo án chưa đạt chuẩn</span>',
+        "TEMPLATE_MISSING": '<span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid #ef4444;">❌ Chưa có mẫu Word</span>',
+        "TEMPLATE_STALE": '<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b;">⚠ Mẫu Word đã thay đổi</span>',
+        "TEMPLATE_MAPPING_REVIEW_REQUIRED": '<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b;">⚠ Cần kiểm tra mapping mẫu</span>',
+        "WORD_MISSING": '<span class="badge" style="background: rgba(148, 163, 184, 0.15); color: #94a3b8; border: 1px solid #64748b;">📄 Chưa xuất file Word</span>',
+        "WORD_STALE": '<span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b;">⚠ File Word cần tạo lại</span>'
+      };
+
+      tbody.innerHTML = items.map(it => {
+        const statusBadge = statusMap[it.status] || `<span class="badge">${escapeHtml(it.status)}</span>`;
+        let aiBadge = '<span style="color: #94a3b8;">Chưa soạn</span>';
+        if (it.lessonPlanStatus === "READY") aiBadge = '<span style="color: #4ade80;">✓ Đã soạn (đạt)</span>';
+        else if (it.lessonPlanStatus === "REVIEW") aiBadge = '<span style="color: #fbbf24;">⚠ Cần duyệt</span>';
+        else if (it.lessonPlanStatus === "STALE") aiBadge = '<span style="color: #fbbf24;">⚠ Cần soạn lại</span>';
+        else if (it.lessonPlanStatus === "SKIPPED") aiBadge = '<span style="color: #64748b;">—</span>';
+
+        let wordBadge = '<span style="color: #94a3b8;">Chưa tạo</span>';
+        if (it.wordStatus === "READY") wordBadge = '<span style="color: #4ade80;">✓ Đã tạo</span>';
+        else if (it.wordStatus === "STALE") wordBadge = '<span style="color: #fbbf24;">⚠ Cần cập nhật</span>';
+        else if (it.wordStatus === "SKIPPED") wordBadge = '<span style="color: #64748b;">—</span>';
+
+        return `
+          <tr>
+            <td><strong>${escapeHtml(it.dayOfWeek || "")}</strong><br><small style="color: var(--text-muted);">Tiết ${escapeHtml(String(it.periodNumber || 1))}</small></td>
+            <td><strong>${escapeHtml(it.subject || "")}</strong></td>
+            <td>
+              <div style="font-weight: 500;">${escapeHtml(it.lessonTitle || "Bài học")}</div>
+              ${it.lessonPart ? `<div style="font-size: 11px; color: var(--text-muted);">${escapeHtml(it.lessonPart)}</div>` : ""}
+            </td>
+            <td>${aiBadge}</td>
+            <td>${wordBadge}</td>
+            <td>${statusBadge}</td>
+          </tr>
+        `;
+      }).join("");
+
+      await loadWeekExportStatus();
+    } catch (err) {
+      if (tbody) {
+        tbody.innerHTML = `<tr><td colspan="6" class="text-center" style="color: #f87171;">Lỗi: ${escapeHtml(err.message)}</td></tr>`;
+      }
+    }
+  }
+
+  async function handleRenderMissingWords() {
+    if (!TeacherState.activeScheduleId) {
+      showToast("error", "Vui lòng chọn hoặc nạp một kế hoạch tuần trước.");
+      return;
+    }
+
+    const pBox = document.getElementById("week-export-progress-box");
+    const pText = document.getElementById("week-export-progress-text");
+    const pPercent = document.getElementById("week-export-progress-percent");
+    const pBar = document.getElementById("week-export-progress-bar");
+
+    if (pBox) pBox.style.display = "block";
+    if (pText) pText.textContent = "Khởi động tiến trình tạo file Word...";
+    if (pPercent) pPercent.textContent = "0%";
+    if (pBar) pBar.style.width = "0%";
+
+    try {
+      const res = await apiCall("/api/teacher/schedules/" + TeacherState.activeScheduleId + "/render-missing-docx", "POST");
+      if (res && res.jobId) {
+        await pollJobStatus(res.jobId, function (p) {
+          if (pText) pText.textContent = p.message || "Đang xử lý...";
+          if (pPercent) pPercent.textContent = (p.progress || 0) + "%";
+          if (pBar) pBar.style.width = (p.progress || 0) + "%";
+        });
+        showToast("success", "Đã hoàn tất tạo các file Word còn thiếu.");
+        await handleCheckWeekReadiness();
+      }
+    } catch (err) {
+      showToast("error", err.message);
+    } finally {
+      if (pBox) pBox.style.display = "none";
+    }
+  }
+
+  async function handleCreateWeekZip() {
+    if (!TeacherState.activeScheduleId) {
+      showToast("error", "Vui lòng chọn hoặc nạp một kế hoạch tuần trước.");
+      return;
+    }
+
+    const pBox = document.getElementById("week-export-progress-box");
+    const pText = document.getElementById("week-export-progress-text");
+    const pPercent = document.getElementById("week-export-progress-percent");
+    const pBar = document.getElementById("week-export-progress-bar");
+
+    if (pBox) pBox.style.display = "block";
+    if (pText) pText.textContent = "Khởi tạo tiến trình đóng gói giáo án tuần...";
+    if (pPercent) pPercent.textContent = "0%";
+    if (pBar) pBar.style.width = "0%";
+
+    try {
+      const res = await apiCall("/api/teacher/schedules/" + TeacherState.activeScheduleId + "/export-word-zip", "POST", {
+        allowPartial: false,
+        regenerate: true
+      });
+      if (res && res.jobId) {
+        await pollJobStatus(res.jobId, function (p) {
+          if (pText) pText.textContent = p.message || "Đang đóng gói ZIP...";
+          if (pPercent) pPercent.textContent = (p.progress || 0) + "%";
+          if (pBar) pBar.style.width = (p.progress || 0) + "%";
+        });
+        showToast("success", "Đóng gói toàn bộ giáo án tuần thành công!");
+        await handleCheckWeekReadiness();
+      }
+    } catch (err) {
+      if (err.code === "WEEK_EXPORT_BLOCKED") {
+        showToast("error", "Không thể xuất toàn bộ: còn tiết chưa sẵn sàng. Vui lòng kiểm tra danh sách.");
+        await handleCheckWeekReadiness();
+      } else {
+        showToast("error", err.message);
+      }
+    } finally {
+      if (pBox) pBox.style.display = "none";
     }
   }
 

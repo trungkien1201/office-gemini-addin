@@ -28,7 +28,8 @@ class TeacherStorage {
       temp: path.join(this.root, "temp"),
       textbooks: path.join(this.root, "textbooks"),
       schedules: path.join(this.root, "schedules"),
-      lessonPlans: path.join(this.root, "lesson-plans")
+      lessonPlans: path.join(this.root, "lesson-plans"),
+      weekExports: path.join(this.root, "week-exports")
     });
     this.ensureDirectories();
   }
@@ -167,6 +168,22 @@ class TeacherStorage {
   saveRenderedDocx(filename, buffer) {
     const safeFile = sanitizeUploadFilename(filename, [".docx"]);
     const target = path.join(this.paths.lessonPlans, safeFile);
+    fs.writeFileSync(target, buffer);
+    return {
+      relativePath: path.relative(this.root, target),
+      absolutePath: target,
+      filename: safeFile
+    };
+  }
+
+  getWeekExportPath(filename) {
+    const safeFile = sanitizeUploadFilename(filename, [".zip"]);
+    return path.join(this.paths.weekExports, safeFile);
+  }
+
+  saveWeekExportZip(filename, buffer) {
+    const safeFile = sanitizeUploadFilename(filename, [".zip"]);
+    const target = path.join(this.paths.weekExports, safeFile);
     fs.writeFileSync(target, buffer);
     return {
       relativePath: path.relative(this.root, target),

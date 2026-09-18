@@ -323,6 +323,62 @@
           </div>
         </div>
       </div>
+
+      <!-- Bảng Thẩm định & Xuất trọn bộ giáo án tuần -->
+      <div class="week-export-section" style="margin-top: 24px; background: rgba(30, 41, 59, 0.5); border: 1px solid var(--border-color); border-radius: 8px; padding: 16px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px;">
+          <div>
+            <h3 style="font-size: 15px; font-weight: 600; color: #f8fafc; margin: 0;">📦 Xuất trọn bộ giáo án tuần (Word ZIP)</h3>
+            <p style="font-size: 12px; color: var(--text-muted); margin: 4px 0 0 0;">Thẩm định chất lượng từng tiết, bổ sung file Word còn thiếu và tải toàn bộ giáo án chuẩn nộp tổ chuyên môn.</p>
+          </div>
+          <div class="action-buttons" style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button id="btn-check-week-readiness" class="btn btn-outline btn-sm">🔍 Kiểm tra giáo án tuần</button>
+            <button id="btn-render-missing-words" class="btn btn-outline btn-sm" style="border-color: #3b82f6; color: #60a5fa;">📄 Tạo các Word còn thiếu</button>
+            <button id="btn-create-week-zip" class="btn btn-primary btn-sm">📦 Tạo bộ giáo án tuần</button>
+            <button id="btn-download-week-zip" class="btn btn-success btn-sm" style="display: none;">⬇ Tải ZIP</button>
+          </div>
+        </div>
+
+        <!-- Weekly Readiness Summary Badges -->
+        <div id="week-readiness-summary-bar" style="display: flex; gap: 16px; font-size: 12px; margin-bottom: 12px; padding: 8px 12px; background: rgba(15, 23, 42, 0.6); border-radius: 6px; flex-wrap: wrap;">
+          <span>Tổng số: <strong id="readiness-total-count">0</strong> tiết</span>
+          <span style="color: #34d399;">Sẵn sàng: <strong id="readiness-ready-count">0</strong></span>
+          <span style="color: #94a3b8;">GVBM (bỏ qua): <strong id="readiness-skipped-count">0</strong></span>
+          <span style="color: #f87171;">Chưa sẵn sàng: <strong id="readiness-blocked-count">0</strong></span>
+        </div>
+
+        <!-- Progress Box for Bulk Rendering / ZIP Export -->
+        <div id="week-export-progress-box" class="progress-banner" style="display: none; margin-bottom: 12px;">
+          <div style="display: flex; justify-content: space-between; margin-bottom: 6px;">
+            <span id="week-export-progress-text" style="font-weight: 600; font-size: 12px;">Đang xử lý...</span>
+            <span id="week-export-progress-percent" style="font-size: 12px;">0%</span>
+          </div>
+          <div class="progress-bar-wrap">
+            <div id="week-export-progress-bar" class="progress-bar-fill" style="width: 0%;"></div>
+          </div>
+        </div>
+
+        <!-- Readiness Table -->
+        <div class="table-responsive" style="max-height: 320px; overflow-y: auto;">
+          <table class="app-table" id="table-week-readiness">
+            <thead>
+              <tr>
+                <th style="width: 80px;">Tiết</th>
+                <th style="width: 110px;">Môn</th>
+                <th>Bài</th>
+                <th style="width: 140px;">Nội dung AI</th>
+                <th style="width: 130px;">Word</th>
+                <th style="width: 180px;">Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-week-readiness">
+              <tr>
+                <td colspan="6" class="text-center text-muted">Nhấn "Kiểm tra giáo án tuần" để thẩm định danh sách tiết học.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </section>
   </main>
 

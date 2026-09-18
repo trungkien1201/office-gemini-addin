@@ -8,6 +8,7 @@ const { getTeacherDatabase } = require("../db");
 const { getTeacherStorage } = require("../storage");
 const { slugifyVietnamese, isPathInside } = require("../utils");
 const { isTemplateAnalysisStale } = require("../word-template/wordTemplateAnalyzer");
+const { WORD_TEMPLATE_ANALYZER_VERSION } = require("../word-template");
 const { checkGeneratedPlanFreshness } = require("../lesson-plan");
 const { editDocumentXml } = require("./ooxmlDocumentEditor");
 const { validateRenderedDocx, sha256 } = require("./wordRenderQa");
@@ -278,7 +279,7 @@ async function renderGeneratedLessonPlanDocx(scheduleItemId, options = {}) {
     templateId: template.id,
     templateName: template.name,
     templateFileHash,
-    analyzerVersion: analysis.analyzerVersion || "1.1.0",
+    analyzerVersion: analysis.analyzerVersion || WORD_TEMPLATE_ANALYZER_VERSION,
     catalogLessonId: (plan.source && plan.source.catalogLessonId) || null,
     textbookId: (plan.source && plan.source.textbookId) || null,
     textbookIndexRevision: (plan.source && plan.source.revision !== undefined) ? plan.source.revision : null,

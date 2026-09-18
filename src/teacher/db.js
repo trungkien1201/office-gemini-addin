@@ -17,7 +17,7 @@ const {
   isPathInside
 } = require("./utils");
 
-const DB_SCHEMA_VERSION = 7;
+const DB_SCHEMA_VERSION = 8;
 
 function formatTextbookPageRow(row) {
   if (!row) return row;
@@ -111,6 +111,13 @@ class TeacherDatabase {
         this.migration_6_to_7();
       });
       currentVersion = 7;
+    }
+
+    if (currentVersion < 8) {
+      this.executeAtomicMigration(8, () => {
+        this.migration_7_to_8();
+      });
+      currentVersion = 8;
     }
   }
 
@@ -711,6 +718,33 @@ class TeacherDatabase {
     if (!planCols.includes("docx_render_metadata_json")) {
       this.db.exec("ALTER TABLE generated_lesson_plans ADD COLUMN docx_render_metadata_json TEXT;");
     }
+  }
+
+  migration_7_to_8() {
+    const planCols = this.getTableColumns("generated_lesson_plans");
+    if (!planCols.includes("qa_review_approved_at")) {
+      this.db.exec("ALTER TABLE generated_lesson_plans ADD COLUMN qa_review_approved_at TEXT;");
+    }
+    if (!planCols.includes("qa_review_notes")) {
+      this.db.exec("ALTER TABLE generated_lesson_plans ADD COLUMN qa_review_notes TEXT;");
+    }
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS teaching_schedule_exports (
+        id TEXT PRIMARY KEY,
+        schedule_id TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL,
+        zip_artifact_path TEXT,
+        manifest_json TEXT,
+        zip_sha256 TEXT,
+        schedule_snapshot_hash TEXT,
+        error_json TEXT,
+        created_at TEXT,
+        updated_at TEXT,
+        FOREIGN KEY(schedule_id) REFERENCES teaching_schedules(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_tse_schedule_id ON teaching_schedule_exports(schedule_id);
+    `);
   }
 
   getTableColumns(tableName) {
@@ -2205,6 +2239,8 @@ class TeacherDatabase {
           plan_json = excluded.plan_json,
           qa_status = excluded.qa_status,
           qa_warnings_json = excluded.qa_warnings_json,
+          qa_review_approved_at = NULL,
+          qa_review_notes = NULL,
           docx_artifact_path = CASE WHEN excluded.docx_artifact_path != '' THEN excluded.docx_artifact_path ELSE generated_lesson_plans.docx_artifact_path END,
           docx_render_metadata_json = CASE WHEN excluded.docx_render_metadata_json IS NOT NULL THEN excluded.docx_render_metadata_json ELSE generated_lesson_plans.docx_render_metadata_json END,
           updated_at = excluded.updated_at
@@ -2233,6 +2269,8 @@ class TeacherDatabase {
           plan_json = excluded.plan_json,
           qa_status = excluded.qa_status,
           qa_warnings_json = excluded.qa_warnings_json,
+          qa_review_approved_at = NULL,
+          qa_review_notes = NULL,
           docx_artifact_path = CASE WHEN excluded.docx_artifact_path != '' THEN excluded.docx_artifact_path ELSE generated_lesson_plans.docx_artifact_path END,
           docx_render_metadata_json = CASE WHEN excluded.docx_render_metadata_json IS NOT NULL THEN excluded.docx_render_metadata_json ELSE generated_lesson_plans.docx_render_metadata_json END,
           updated_at = excluded.updated_at
@@ -2275,6 +2313,16 @@ class TeacherDatabase {
     `).run(docxArtifactPath || null, metaStr, idOrScheduleItemId, idOrScheduleItemId);
   }
 
+  approveGeneratedLessonPlanQaReview(idOrScheduleItemId, notes = null) {
+    const now = new Date().toISOString();
+    return this.db.prepare(`
+      UPDATE generated_lesson_plans
+      SET qa_review_approved_at = ?,
+          qa_review_notes = ?
+      WHERE id = ? OR schedule_item_id = ?
+    `).run(now, notes, idOrScheduleItemId, idOrScheduleItemId);
+  }
+
   getGeneratedLessonPlan(id) {
     const row = this.db.prepare("SELECT * FROM generated_lesson_plans WHERE id = ?").get(id);
     if (!row) return null;
@@ -2284,7 +2332,15 @@ class TeacherDatabase {
     try { if (row.plan_json) plan = JSON.parse(row.plan_json); } catch (_) {}
     try { if (row.qa_warnings_json) qaWarnings = JSON.parse(row.qa_warnings_json); } catch (_) {}
     try { if (row.docx_render_metadata_json) renderMetadata = JSON.parse(row.docx_render_metadata_json); } catch (_) {}
-    return { ...row, plan, qaWarnings, renderMetadata };
+    return {
+      ...row,
+      plan,
+      qaWarnings,
+      renderMetadata,
+      qaReviewApprovedAt: row.qa_review_approved_at || null,
+      qaReviewNotes: row.qa_review_notes || null,
+      approvedQaReview: Boolean(row.qa_review_approved_at)
+    };
   }
 
   getGeneratedLessonPlanByScheduleItem(scheduleItemId) {
@@ -2296,7 +2352,15 @@ class TeacherDatabase {
     try { if (row.plan_json) plan = JSON.parse(row.plan_json); } catch (_) {}
     try { if (row.qa_warnings_json) qaWarnings = JSON.parse(row.qa_warnings_json); } catch (_) {}
     try { if (row.docx_render_metadata_json) renderMetadata = JSON.parse(row.docx_render_metadata_json); } catch (_) {}
-    return { ...row, plan, qaWarnings, renderMetadata };
+    return {
+      ...row,
+      plan,
+      qaWarnings,
+      renderMetadata,
+      qaReviewApprovedAt: row.qa_review_approved_at || null,
+      qaReviewNotes: row.qa_review_notes || null,
+      approvedQaReview: Boolean(row.qa_review_approved_at)
+    };
   }
 
   getGeneratedLessonPlansBySchedule(scheduleId) {
@@ -2313,8 +2377,63 @@ class TeacherDatabase {
       try { if (r.plan_json) plan = JSON.parse(r.plan_json); } catch (_) {}
       try { if (r.qa_warnings_json) qaWarnings = JSON.parse(r.qa_warnings_json); } catch (_) {}
       try { if (r.docx_render_metadata_json) renderMetadata = JSON.parse(r.docx_render_metadata_json); } catch (_) {}
-      return { ...r, plan, qaWarnings, renderMetadata };
+      return {
+        ...r,
+        plan,
+        qaWarnings,
+        renderMetadata,
+        qaReviewApprovedAt: r.qa_review_approved_at || null,
+        qaReviewNotes: r.qa_review_notes || null,
+        approvedQaReview: Boolean(r.qa_review_approved_at)
+      };
     });
+  }
+
+  // --- Teaching Schedule Export CRUD ---
+  saveScheduleExport(data = {}) {
+    const id = data.id || crypto.randomUUID();
+    const now = new Date().toISOString();
+    const scheduleId = data.schedule_id || data.scheduleId;
+    const status = data.status || "completed";
+    const zipPath = data.zip_artifact_path || data.zipArtifactPath || null;
+    const manifestJson = data.manifest_json || (data.manifest ? JSON.stringify(data.manifest) : null);
+    const zipSha256 = data.zip_sha256 || data.zipSha256 || null;
+    const scheduleSnapshotHash = data.schedule_snapshot_hash || data.scheduleSnapshotHash || null;
+    const errorJson = data.error_json || (data.error ? JSON.stringify(data.error) : null);
+
+    this.db.prepare(`
+      INSERT INTO teaching_schedule_exports (
+        id, schedule_id, status, zip_artifact_path, manifest_json, zip_sha256,
+        schedule_snapshot_hash, error_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(schedule_id) DO UPDATE SET
+        status = excluded.status,
+        zip_artifact_path = excluded.zip_artifact_path,
+        manifest_json = excluded.manifest_json,
+        zip_sha256 = excluded.zip_sha256,
+        schedule_snapshot_hash = excluded.schedule_snapshot_hash,
+        error_json = excluded.error_json,
+        updated_at = excluded.updated_at
+    `).run(
+      id, scheduleId, status, zipPath, manifestJson, zipSha256,
+      scheduleSnapshotHash, errorJson, now, now
+    );
+
+    return this.getScheduleExport(scheduleId);
+  }
+
+  getScheduleExport(scheduleId) {
+    const row = this.db.prepare("SELECT * FROM teaching_schedule_exports WHERE schedule_id = ?").get(scheduleId);
+    if (!row) return null;
+    let manifest = null;
+    let error = null;
+    try { if (row.manifest_json) manifest = JSON.parse(row.manifest_json); } catch (_) {}
+    try { if (row.error_json) error = JSON.parse(row.error_json); } catch (_) {}
+    return { ...row, manifest, error };
+  }
+
+  deleteScheduleExport(scheduleId) {
+    return this.db.prepare("DELETE FROM teaching_schedule_exports WHERE schedule_id = ?").run(scheduleId);
   }
 }
 

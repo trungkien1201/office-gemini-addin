@@ -14,7 +14,14 @@ const { TextbookIndexer, activeIndexingLocks } = require("./textbooks");
 const reservedIndexJobs = new Set();
 const activeCatalogBuildLocks = new Set();
 const reservedBatchScheduleJobs = new Set();
+const reservedWeekExportJobs = new Set();
 const activePlanItemLocks = new Set();
+const {
+  buildWeekExportReadiness,
+  checkWeekExportFreshness,
+  renderMissingScheduleDocx,
+  exportWeekWordZip
+} = require("./week-export");
 const {
   sanitizeUploadFilename,
   validateFileSignature,
@@ -1402,6 +1409,198 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             throw err;
           }
         }
+      } else if (subResource === "export-readiness") {
+        if (req.method === "GET") {
+          try {
+            const readiness = await buildWeekExportReadiness(id, db, storage);
+            const safeItems = (readiness.items || []).map(it => {
+              const { docxArtifactPath, ...rest } = it;
+              return rest;
+            });
+            return sendJson(res, 200, {
+              success: true,
+              scheduleId: readiness.scheduleId,
+              readyForExport: readiness.readyForExport,
+              summary: readiness.summary,
+              items: safeItems
+            });
+          } catch (err) {
+            const statusCode = err.code === "SCHEDULE_NOT_FOUND" ? 404 : 500;
+            return sendJson(res, statusCode, { error: err.message, code: err.code || "READINESS_ERROR" });
+          }
+        }
+      } else if (subResource === "render-missing-docx") {
+        if (req.method === "POST") {
+          const sch = db.getSchedule(id);
+          if (!sch) return sendJson(res, 404, { error: "Không tìm thấy kế hoạch tuần.", code: "SCHEDULE_NOT_FOUND" });
+
+          if (reservedWeekExportJobs.has(id)) {
+            return sendJson(res, 409, {
+              error: "Đang có tác vụ xuất file hoặc tạo Word hàng loạt cho thời khóa biểu này.",
+              code: "WEEK_EXPORT_ALREADY_RUNNING"
+            });
+          }
+          reservedWeekExportJobs.add(id);
+
+          try {
+            const job = db.createJob(id, "render_missing_docx");
+            const runPromise = queue.runJob(job.id, "render_missing_docx", async (progress) => {
+              try {
+                return await renderMissingScheduleDocx(id, {
+                  db,
+                  storage,
+                  progressCb: (pct, msg) => progress(pct, msg)
+                });
+              } finally {
+                reservedWeekExportJobs.delete(id);
+              }
+            });
+
+            Promise.resolve(runPromise).finally(() => {
+              reservedWeekExportJobs.delete(id);
+            });
+
+            return sendJson(res, 202, {
+              ok: true,
+              success: true,
+              jobId: job.id,
+              status: "pending",
+              message: "Đã đưa tác vụ tạo file Word còn thiếu vào hàng đợi."
+            });
+          } catch (err) {
+            reservedWeekExportJobs.delete(id);
+            throw err;
+          }
+        }
+      } else if (subResource === "export-word-zip") {
+        if (req.method === "POST") {
+          const sch = db.getSchedule(id);
+          if (!sch) return sendJson(res, 404, { error: "Không tìm thấy kế hoạch tuần.", code: "SCHEDULE_NOT_FOUND" });
+
+          if (reservedWeekExportJobs.has(id)) {
+            return sendJson(res, 409, {
+              error: "Đang có tác vụ xuất file hoặc tạo Word hàng loạt cho thời khóa biểu này.",
+              code: "WEEK_EXPORT_ALREADY_RUNNING"
+            });
+          }
+          reservedWeekExportJobs.add(id);
+
+          try {
+            const body = req.body || {};
+            const allowPartial = body.allowPartial === true;
+            const regenerate = body.regenerate === true;
+
+            const job = db.createJob(id, "export_word_zip");
+            const runPromise = queue.runJob(job.id, "export_word_zip", async (progress) => {
+              try {
+                const exportResult = await exportWeekWordZip(id, {
+                  db,
+                  storage,
+                  allowPartial,
+                  regenerate,
+                  progressCb: (pct, msg) => progress(pct, msg)
+                });
+                const { zipArtifactPath, ...safeResult } = exportResult;
+                return safeResult;
+              } finally {
+                reservedWeekExportJobs.delete(id);
+              }
+            });
+
+            Promise.resolve(runPromise).finally(() => {
+              reservedWeekExportJobs.delete(id);
+            });
+
+            return sendJson(res, 202, {
+              ok: true,
+              success: true,
+              jobId: job.id,
+              status: "pending",
+              message: "Đã đưa tác vụ đóng gói giáo án tuần vào hàng đợi."
+            });
+          } catch (err) {
+            reservedWeekExportJobs.delete(id);
+            throw err;
+          }
+        }
+      } else if (subResource === "word-export") {
+        if (req.method === "GET") {
+          if (subId === "download") {
+            const exp = db.getScheduleExport(id);
+            if (!exp || !exp.zip_artifact_path) {
+              return sendJson(res, 404, { error: "Chưa có file ZIP đã xuất cho kế hoạch tuần này.", code: "WEEK_EXPORT_NOT_FOUND" });
+            }
+
+            if (!isPathInside(storage.paths.weekExports, exp.zip_artifact_path)) {
+              return sendJson(res, 403, { error: "Đường dẫn file ZIP không hợp lệ hoặc nằm ngoài thư mục lưu trữ.", code: "FORBIDDEN" });
+            }
+
+            if (!fs.existsSync(exp.zip_artifact_path)) {
+              return sendJson(res, 404, { error: "Chưa có file ZIP đã xuất cho kế hoạch tuần này.", code: "WEEK_EXPORT_NOT_FOUND" });
+            }
+
+            const freshness = await checkWeekExportFreshness(id, db, storage);
+            if (freshness.isStale) {
+              return sendJson(res, 409, {
+                error: `Tệp ZIP xuất tuần đã cũ (${freshness.reason}). Vui lòng tạo lại trước khi tải xuống.`,
+                code: "WEEK_EXPORT_STALE",
+                reason: freshness.reason
+              });
+            }
+
+            const filename = path.basename(exp.zip_artifact_path);
+            res.writeHead(200, {
+              "Content-Type": "application/zip",
+              "Content-Disposition": `attachment; filename="${encodeURIComponent(filename)}"`,
+              "Cache-Control": "no-store"
+            });
+            const stream = fs.createReadStream(exp.zip_artifact_path);
+            stream.pipe(res);
+            return;
+          } else {
+            const freshness = await checkWeekExportFreshness(id, db, storage);
+            const exp = freshness.exportRecord || db.getScheduleExport(id);
+            const isInside = Boolean(exp && exp.zip_artifact_path && isPathInside(storage.paths.weekExports, exp.zip_artifact_path));
+            const hasFile = Boolean(exp && exp.zip_artifact_path && isInside && fs.existsSync(exp.zip_artifact_path));
+            const isStale = freshness.isStale || !isInside;
+            const reason = (!isInside && exp && exp.zip_artifact_path)
+              ? "WEEK_EXPORT_FILE_OUTSIDE_STORAGE"
+              : (freshness.reason || null);
+
+            let safeManifest = null;
+            if (exp && exp.manifest) {
+              safeManifest = {
+                schemaVersion: exp.manifest.schemaVersion,
+                exportVersion: exp.manifest.exportVersion,
+                weekNumber: exp.manifest.weekNumber,
+                createdAt: exp.manifest.createdAt,
+                isPartial: exp.manifest.isPartial,
+                summary: exp.manifest.summary,
+                items: (exp.manifest.items || []).map(i => ({
+                  scheduleItemId: i.scheduleItemId,
+                  subject: i.subject,
+                  lessonTitle: i.lessonTitle,
+                  lessonPart: i.lessonPart,
+                  date: i.date,
+                  periodNumber: i.periodNumber,
+                  zipEntryName: i.zipEntryName
+                }))
+              };
+            }
+
+            return sendJson(res, 200, {
+              success: true,
+              exists: !isStale && hasFile,
+              isStale,
+              reason,
+              summary: exp && exp.manifest ? exp.manifest.summary : null,
+              manifest: safeManifest,
+              downloadUrl: (!isStale && hasFile)
+                ? `/api/teacher/schedules/${id}/word-export/download`
+                : null
+            });
+          }
+        }
       }
     }
   }
@@ -1659,7 +1858,11 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           qaStatus: planRecord.qa_status,
           qaWarnings: planRecord.qaWarnings,
           freshness,
-          hasRenderedDocx: Boolean(planRecord.docx_artifact_path && fs.existsSync(planRecord.docx_artifact_path)),
+          hasRenderedDocx: Boolean(
+            planRecord.docx_artifact_path &&
+            isPathInside(storage.paths.lessonPlans, planRecord.docx_artifact_path) &&
+            fs.existsSync(planRecord.docx_artifact_path)
+          ),
           createdAt: planRecord.created_at,
           updatedAt: planRecord.updated_at
         });
@@ -1774,6 +1977,34 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         }
       }
     }
+    if (id && subResource === "approve-qa-review") {
+      if (req.method === "POST") {
+        const item = db.getScheduleItem(id);
+        if (!item) return sendJson(res, 404, { error: "Không tìm thấy tiết dạy.", code: "SCHEDULE_ITEM_NOT_FOUND" });
+        const body = req.body || {};
+        db.approveGeneratedLessonPlanQaReview(id, body.notes);
+        return sendJson(res, 200, {
+          success: true,
+          message: "Đã phê duyệt đánh giá chất lượng giáo án cho tiết dạy."
+        });
+      }
+    }
+  }
+
+  // 11.4 Generated Lesson Plans QA Approval
+  if (resource === "generated-lesson-plans") {
+    if (id && subResource === "approve-qa-review") {
+      if (req.method === "POST") {
+        const plan = db.getGeneratedLessonPlan(id);
+        if (!plan) return sendJson(res, 404, { error: "Không tìm thấy giáo án.", code: "LESSON_PLAN_NOT_FOUND" });
+        const body = req.body || {};
+        db.approveGeneratedLessonPlanQaReview(id, body.notes);
+        return sendJson(res, 200, {
+          success: true,
+          message: "Đã phê duyệt đánh giá chất lượng giáo án."
+        });
+      }
+    }
   }
 
   // 12. Quick Overview Stats
@@ -1802,5 +2033,6 @@ module.exports = {
   reservedIndexJobs,
   activeCatalogBuildLocks,
   reservedBatchScheduleJobs,
+  reservedWeekExportJobs,
   activePlanItemLocks
 };
