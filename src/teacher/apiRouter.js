@@ -2075,7 +2075,10 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             const existingRecord = db.getGeneratedLessonPlanByScheduleItem(id);
             if (existingRecord && existingRecord.plan) {
               const item = db.getScheduleItem(id);
-              const freshness = checkGeneratedPlanFreshness(db, existingRecord.plan, item, { totalDurationMinutes });
+              const freshness = checkGeneratedPlanFreshness(db, existingRecord.plan, item, {
+                totalDurationMinutes,
+                approvedVisualReview
+              });
               if (!freshness.isStale) {
                 return sendJson(res, 200, {
                   success: true,

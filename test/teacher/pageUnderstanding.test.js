@@ -2879,3 +2879,724 @@ test("Regression 25: Bulk generation does not increment skippedFresh when PageUn
   }
 });
 
+// Regression 26: Partial status blocks fresh-plan reuse in generate-plan with TEXTBOOK_UNDERSTANDING_PARTIAL and 0 AI calls
+test("Regression 26: Partial status blocks fresh-plan reuse in generate-plan with TEXTBOOK_UNDERSTANDING_PARTIAL and 0 AI calls", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+
+  try {
+    db.updateTeachingProfile({
+      defaultGrade: 3,
+      defaultBookSeriesId: "ket-noi-tri-thuc"
+    });
+
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Toán",
+      title: "Toán 3",
+      index_status: "indexed",
+      understanding_status: "partial",
+      page_count: 1
+    });
+
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textContent: "Bài 1: Ôn tập"
+    });
+
+    db.upsertPageUnderstanding({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textbookIndexRevision: 0,
+      understanding: {
+        schemaVersion: "v1",
+        pageNumber: 1,
+        headings: [{ text: "Ôn tập", level: 1, sectionType: "lesson_title" }],
+        contentBlocks: [{ id: "b1", type: "paragraph", text: "Nội dung" }],
+        exercises: [],
+        visualElements: []
+      }
+    });
+
+    const lessonId = db.addCatalogLesson({
+      textbook_id: tb.id,
+      lesson_number: 1,
+      title: "Bài 1",
+      start_page: 1,
+      end_page: 1,
+      status: "confirmed"
+    });
+
+    const sch = db.createSchedule({ weekNumber: 1 });
+    const itemId = db.addScheduleItem(sch.id, {
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      matched_lesson_id: lessonId,
+      status: "confirmed",
+      teacher_type: "homeroom"
+    });
+
+    const pack = buildLessonEvidencePack(db, {
+      textbookId: tb.id,
+      catalogLessonId: lessonId,
+      canonicalSubject: "Toán",
+      subject: "Toán",
+      grade: 3,
+      bookSeriesId: "ket-noi-tri-thuc",
+      title: "Bài 1",
+      startPage: 1,
+      endPage: 1,
+      requireUnderstandingReady: true,
+      allowLegacyTextGrounding: false
+    });
+
+    const plan = {
+      schemaVersion: "lesson-plan-v1",
+      identity: {
+        subject: "Toán",
+        grade: 3,
+        bookSeriesId: "ket-noi-tri-thuc",
+        lessonTitle: "Bài 1",
+        totalDurationMinutes: 35
+      },
+      source: {
+        textbookId: tb.id,
+        catalogLessonId: lessonId,
+        startPage: 1,
+        endPage: 1,
+        revision: 0
+      },
+      metadata: {
+        evidenceCorpusHash: pack.corpusHash,
+        textbookIndexRevision: 0
+      },
+      requirements: { competencies: [], qualities: [] },
+      materials: { teacher: [], students: [] },
+      activities: []
+    };
+
+    db.saveGeneratedLessonPlan({
+      schedule_item_id: itemId,
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      plan,
+      qa_status: "passed",
+      qa_warnings: []
+    });
+
+    // Check direct checkGeneratedPlanFreshness
+    const item = db.getScheduleItem(itemId);
+    const directFresh = checkGeneratedPlanFreshness(db, plan, item);
+    assert.equal(directFresh.isStale, true);
+    assert.equal(directFresh.reason, "TEXTBOOK_UNDERSTANDING_PARTIAL");
+
+    let aiCallCount = 0;
+    const mockAiResponse = () => {
+      aiCallCount++;
+      return "{}";
+    };
+
+    let status = 0;
+    let data = null;
+    const res = {
+      writeHead(s) { status = s; },
+      end(d) { data = JSON.parse(d); }
+    };
+    await handleTeacherApi(
+      { method: "POST", body: { regenerate: false } },
+      res,
+      `/api/teacher/schedule-items/${itemId}/generate-plan`,
+      {},
+      { db, storage, mockAiResponse }
+    );
+
+    assert.notEqual(status, 200);
+    assert.notEqual(data?.reason, "PLAN_ALREADY_FRESH");
+    assert.equal(data?.code, "TEXTBOOK_UNDERSTANDING_PARTIAL");
+    assert.equal(aiCallCount, 0, "AI call count must remain 0");
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Regression 27: Availability defensive repair to partial causes generate-plan to block with 0 AI calls
+test("Regression 27: Availability defensive repair to partial causes generate-plan to block with 0 AI calls", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+
+  try {
+    db.updateTeachingProfile({
+      defaultGrade: 3,
+      defaultBookSeriesId: "ket-noi-tri-thuc"
+    });
+
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Toán",
+      title: "Toán 3",
+      index_status: "indexed",
+      understanding_status: "completed",
+      page_count: 2
+    });
+
+    for (let p = 1; p <= 2; p++) {
+      db.addTextbookPage({
+        textbookId: tb.id,
+        pageNumber: p,
+        textContent: `Trang ${p}`
+      });
+      db.upsertPageUnderstanding({
+        textbookId: tb.id,
+        pageNumber: p,
+        textbookIndexRevision: 0,
+        understanding: {
+          schemaVersion: "v1",
+          pageNumber: p,
+          headings: [{ text: `Trang ${p}`, level: 1, sectionType: "lesson_title" }],
+          contentBlocks: [{ id: `b${p}`, type: "paragraph", text: `Nội dung ${p}` }],
+          exercises: [],
+          visualElements: []
+        }
+      });
+    }
+
+    const lessonId = db.addCatalogLesson({
+      textbook_id: tb.id,
+      lesson_number: 1,
+      title: "Bài 1",
+      start_page: 1,
+      end_page: 1,
+      status: "confirmed"
+    });
+
+    const sch = db.createSchedule({ weekNumber: 1 });
+    const itemId = db.addScheduleItem(sch.id, {
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      matched_lesson_id: lessonId,
+      status: "confirmed",
+      teacher_type: "homeroom"
+    });
+
+    const pack = buildLessonEvidencePack(db, {
+      textbookId: tb.id,
+      catalogLessonId: lessonId,
+      canonicalSubject: "Toán",
+      subject: "Toán",
+      grade: 3,
+      bookSeriesId: "ket-noi-tri-thuc",
+      title: "Bài 1",
+      startPage: 1,
+      endPage: 1,
+      requireUnderstandingReady: true,
+      allowLegacyTextGrounding: false
+    });
+
+    const plan = {
+      schemaVersion: "lesson-plan-v1",
+      identity: {
+        subject: "Toán",
+        grade: 3,
+        bookSeriesId: "ket-noi-tri-thuc",
+        lessonTitle: "Bài 1",
+        totalDurationMinutes: 35
+      },
+      source: {
+        textbookId: tb.id,
+        catalogLessonId: lessonId,
+        startPage: 1,
+        endPage: 1,
+        revision: 0
+      },
+      metadata: {
+        evidenceCorpusHash: pack.corpusHash,
+        textbookIndexRevision: 0
+      },
+      requirements: { competencies: [], qualities: [] },
+      materials: { teacher: [], students: [] },
+      activities: []
+    };
+
+    db.saveGeneratedLessonPlan({
+      schedule_item_id: itemId,
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      plan,
+      qa_status: "passed",
+      qa_warnings: []
+    });
+
+    // Delete one PageUnderstanding (page 2)
+    db.db.prepare("DELETE FROM textbook_page_understandings WHERE textbook_id = ? AND page_number = 2").run(tb.id);
+
+    // Call availability -> triggers defensive repair to partial
+    let availStatus = 0;
+    let availData = null;
+    const availRes = {
+      writeHead(s) { availStatus = s; },
+      end(d) { availData = JSON.parse(d); }
+    };
+    await handleTeacherApi({ method: "GET" }, availRes, `/api/teacher/schedules/${sch.id}/availability`, {}, { db, storage });
+    assert.equal(availStatus, 200);
+    assert.equal(availData.items[0].textbook.understandingStatus, "partial");
+
+    // Call generate-plan -> must NOT return PLAN_ALREADY_FRESH, must block with 0 AI calls
+    let aiCallCount = 0;
+    const mockAiResponse = () => {
+      aiCallCount++;
+      return "{}";
+    };
+
+    let planStatus = 0;
+    let planData = null;
+    const planRes = {
+      writeHead(s) { planStatus = s; },
+      end(d) { planData = JSON.parse(d); }
+    };
+    await handleTeacherApi(
+      { method: "POST", body: { regenerate: false } },
+      planRes,
+      `/api/teacher/schedule-items/${itemId}/generate-plan`,
+      {},
+      { db, storage, mockAiResponse }
+    );
+
+    assert.notEqual(planStatus, 200);
+    assert.notEqual(planData?.reason, "PLAN_ALREADY_FRESH");
+    assert.equal(planData?.code, "TEXTBOOK_UNDERSTANDING_PARTIAL");
+    assert.equal(aiCallCount, 0, "AI call count must remain 0");
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Regression 28: Review status without approvedVisualReview blocks fresh-plan reuse with 0 AI calls
+test("Regression 28: Review status without approvedVisualReview blocks fresh-plan reuse with 0 AI calls", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+
+  try {
+    db.updateTeachingProfile({
+      defaultGrade: 3,
+      defaultBookSeriesId: "ket-noi-tri-thuc"
+    });
+
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Toán",
+      title: "Toán 3",
+      index_status: "indexed",
+      understanding_status: "review",
+      page_count: 1
+    });
+
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textContent: "Bài 1: Ôn tập"
+    });
+
+    db.upsertPageUnderstanding({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textbookIndexRevision: 0,
+      understanding: {
+        schemaVersion: "v1",
+        pageNumber: 1,
+        headings: [{ text: "Ôn tập", level: 1, sectionType: "lesson_title" }],
+        contentBlocks: [{ id: "b1", type: "paragraph", text: "Nội dung" }],
+        exercises: [],
+        visualElements: []
+      }
+    });
+
+    const lessonId = db.addCatalogLesson({
+      textbook_id: tb.id,
+      lesson_number: 1,
+      title: "Bài 1",
+      start_page: 1,
+      end_page: 1,
+      status: "confirmed"
+    });
+
+    const sch = db.createSchedule({ weekNumber: 1 });
+    const itemId = db.addScheduleItem(sch.id, {
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      matched_lesson_id: lessonId,
+      status: "confirmed",
+      teacher_type: "homeroom"
+    });
+
+    const pack = buildLessonEvidencePack(db, {
+      textbookId: tb.id,
+      catalogLessonId: lessonId,
+      canonicalSubject: "Toán",
+      subject: "Toán",
+      grade: 3,
+      bookSeriesId: "ket-noi-tri-thuc",
+      title: "Bài 1",
+      startPage: 1,
+      endPage: 1,
+      requireUnderstandingReady: true,
+      allowLegacyTextGrounding: false
+    });
+
+    const plan = {
+      schemaVersion: "lesson-plan-v1",
+      identity: {
+        subject: "Toán",
+        grade: 3,
+        bookSeriesId: "ket-noi-tri-thuc",
+        lessonTitle: "Bài 1",
+        totalDurationMinutes: 35
+      },
+      source: {
+        textbookId: tb.id,
+        catalogLessonId: lessonId,
+        startPage: 1,
+        endPage: 1,
+        revision: 0
+      },
+      metadata: {
+        evidenceCorpusHash: pack.corpusHash,
+        textbookIndexRevision: 0
+      },
+      requirements: { competencies: [], qualities: [] },
+      materials: { teacher: [], students: [] },
+      activities: []
+    };
+
+    db.saveGeneratedLessonPlan({
+      schedule_item_id: itemId,
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      plan,
+      qa_status: "passed",
+      qa_warnings: []
+    });
+
+    // 1. Direct freshness check without approval
+    const item = db.getScheduleItem(itemId);
+    const directFresh = checkGeneratedPlanFreshness(db, plan, item);
+    assert.equal(directFresh.isStale, true);
+    assert.equal(directFresh.reason, "TEXTBOOK_UNDERSTANDING_REVIEW");
+
+    // 2. API call with approvedVisualReview omitted
+    let aiCallCount = 0;
+    const mockAiResponse = () => {
+      aiCallCount++;
+      return "{}";
+    };
+
+    let status1 = 0;
+    let data1 = null;
+    const res1 = {
+      writeHead(s) { status1 = s; },
+      end(d) { data1 = JSON.parse(d); }
+    };
+    await handleTeacherApi(
+      { method: "POST", body: { regenerate: false } },
+      res1,
+      `/api/teacher/schedule-items/${itemId}/generate-plan`,
+      {},
+      { db, storage, mockAiResponse }
+    );
+    assert.notEqual(status1, 200);
+    assert.notEqual(data1?.reason, "PLAN_ALREADY_FRESH");
+    assert.equal(data1?.code, "TEXTBOOK_UNDERSTANDING_REVIEW");
+    assert.equal(aiCallCount, 0, "AI call count must remain 0");
+
+    // 3. API call with approvedVisualReview: false
+    let status2 = 0;
+    let data2 = null;
+    const res2 = {
+      writeHead(s) { status2 = s; },
+      end(d) { data2 = JSON.parse(d); }
+    };
+    await handleTeacherApi(
+      { method: "POST", body: { regenerate: false, approvedVisualReview: false } },
+      res2,
+      `/api/teacher/schedule-items/${itemId}/generate-plan`,
+      {},
+      { db, storage, mockAiResponse }
+    );
+    assert.notEqual(status2, 200);
+    assert.equal(data2?.code, "TEXTBOOK_UNDERSTANDING_REVIEW");
+    assert.equal(aiCallCount, 0, "AI call count must remain 0");
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Regression 29: Review status with approvedVisualReview=true allows fresh-plan reuse
+test("Regression 29: Review status with approvedVisualReview=true allows fresh-plan reuse", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+
+  try {
+    db.updateTeachingProfile({
+      defaultGrade: 3,
+      defaultBookSeriesId: "ket-noi-tri-thuc"
+    });
+
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Toán",
+      title: "Toán 3",
+      index_status: "indexed",
+      understanding_status: "review",
+      page_count: 1
+    });
+
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textContent: "Bài 1: Ôn tập"
+    });
+
+    db.upsertPageUnderstanding({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textbookIndexRevision: 0,
+      understanding: {
+        schemaVersion: "v1",
+        pageNumber: 1,
+        headings: [{ text: "Ôn tập", level: 1, sectionType: "lesson_title" }],
+        contentBlocks: [{ id: "b1", type: "paragraph", text: "Nội dung" }],
+        exercises: [],
+        visualElements: []
+      }
+    });
+
+    const lessonId = db.addCatalogLesson({
+      textbook_id: tb.id,
+      lesson_number: 1,
+      title: "Bài 1",
+      start_page: 1,
+      end_page: 1,
+      status: "confirmed"
+    });
+
+    const sch = db.createSchedule({ weekNumber: 1 });
+    const itemId = db.addScheduleItem(sch.id, {
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      matched_lesson_id: lessonId,
+      status: "confirmed",
+      teacher_type: "homeroom"
+    });
+
+    const pack = buildLessonEvidencePack(db, {
+      textbookId: tb.id,
+      catalogLessonId: lessonId,
+      canonicalSubject: "Toán",
+      subject: "Toán",
+      grade: 3,
+      bookSeriesId: "ket-noi-tri-thuc",
+      title: "Bài 1",
+      startPage: 1,
+      endPage: 1,
+      requireUnderstandingReady: true,
+      allowLegacyTextGrounding: false
+    });
+
+    const plan = {
+      schemaVersion: "lesson-plan-v1",
+      identity: {
+        subject: "Toán",
+        grade: 3,
+        bookSeriesId: "ket-noi-tri-thuc",
+        lessonTitle: "Bài 1",
+        totalDurationMinutes: 35
+      },
+      source: {
+        textbookId: tb.id,
+        catalogLessonId: lessonId,
+        startPage: 1,
+        endPage: 1,
+        revision: 0
+      },
+      metadata: {
+        evidenceCorpusHash: pack.corpusHash,
+        textbookIndexRevision: 0
+      },
+      requirements: { competencies: [], qualities: [] },
+      materials: { teacher: [], students: [] },
+      activities: []
+    };
+
+    db.saveGeneratedLessonPlan({
+      schedule_item_id: itemId,
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      plan,
+      qa_status: "passed",
+      qa_warnings: []
+    });
+
+    // Direct check with approvedVisualReview: true
+    const item = db.getScheduleItem(itemId);
+    const directFresh = checkGeneratedPlanFreshness(db, plan, item, { approvedVisualReview: true });
+    assert.equal(directFresh.isStale, false);
+
+    let aiCallCount = 0;
+    const mockAiResponse = () => {
+      aiCallCount++;
+      return "{}";
+    };
+
+    let status = 0;
+    let data = null;
+    const res = {
+      writeHead(s) { status = s; },
+      end(d) { data = JSON.parse(d); }
+    };
+    await handleTeacherApi(
+      { method: "POST", body: { regenerate: false, approvedVisualReview: true } },
+      res,
+      `/api/teacher/schedule-items/${itemId}/generate-plan`,
+      {},
+      { db, storage, mockAiResponse }
+    );
+
+    assert.equal(status, 200);
+    assert.equal(data.skipped, true);
+    assert.equal(data.reason, "PLAN_ALREADY_FRESH");
+    assert.equal(aiCallCount, 0, "AI call count must remain 0");
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Regression 30: Bulk generation honors partial and review understanding statuses
+test("Regression 30: Bulk generation honors partial and review understanding statuses", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+
+  try {
+    db.updateTeachingProfile({
+      defaultGrade: 3,
+      defaultBookSeriesId: "ket-noi-tri-thuc"
+    });
+
+    // 1. Partial textbook
+    const tbPartial = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Toán",
+      title: "Toán 3",
+      index_status: "indexed",
+      understanding_status: "partial",
+      page_count: 1
+    });
+
+    db.addTextbookPage({
+      textbookId: tbPartial.id,
+      pageNumber: 1,
+      textContent: "Bài 1: Ôn tập"
+    });
+
+    db.upsertPageUnderstanding({
+      textbookId: tbPartial.id,
+      pageNumber: 1,
+      textbookIndexRevision: 0,
+      understanding: {
+        schemaVersion: "v1",
+        pageNumber: 1,
+        headings: [{ text: "Ôn tập", level: 1, sectionType: "lesson_title" }],
+        contentBlocks: [{ id: "b1", type: "paragraph", text: "Nội dung" }],
+        exercises: [],
+        visualElements: []
+      }
+    });
+
+    const lesson1Id = db.addCatalogLesson({
+      textbook_id: tbPartial.id,
+      lesson_number: 1,
+      title: "Bài 1",
+      start_page: 1,
+      end_page: 1,
+      status: "confirmed"
+    });
+
+    const sch1 = db.createSchedule({ weekNumber: 1 });
+    const item1Id = db.addScheduleItem(sch1.id, {
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      matched_lesson_id: lesson1Id,
+      status: "confirmed",
+      teacher_type: "homeroom"
+    });
+
+    const pack1 = buildLessonEvidencePack(db, {
+      textbookId: tbPartial.id,
+      catalogLessonId: lesson1Id,
+      canonicalSubject: "Toán",
+      subject: "Toán",
+      grade: 3,
+      bookSeriesId: "ket-noi-tri-thuc",
+      title: "Bài 1",
+      startPage: 1,
+      endPage: 1,
+      requireUnderstandingReady: true,
+      allowLegacyTextGrounding: false
+    });
+
+    db.saveGeneratedLessonPlan({
+      schedule_item_id: item1Id,
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      plan: {
+        schemaVersion: "lesson-plan-v1",
+        identity: { subject: "Toán", grade: 3, bookSeriesId: "ket-noi-tri-thuc", lessonTitle: "Bài 1", totalDurationMinutes: 35 },
+        source: { textbookId: tbPartial.id, catalogLessonId: lesson1Id, startPage: 1, endPage: 1, revision: 0 },
+        metadata: { evidenceCorpusHash: pack1.corpusHash, textbookIndexRevision: 0 },
+        requirements: { competencies: [], qualities: [] },
+        materials: { teacher: [], students: [] },
+        activities: []
+      },
+      qa_status: "passed",
+      qa_warnings: []
+    });
+
+    // Bulk run on partial textbook -> skippedFresh must remain 0
+    const bulkPartial = await generateLessonPlansForSchedule(db, sch1.id);
+    assert.equal(bulkPartial.skippedFresh, 0, "Partial textbook must not increment skippedFresh");
+    assert.equal(bulkPartial.failedCount, 1);
+    assert.equal(bulkPartial.results[0].code, "TEXTBOOK_UNDERSTANDING_PARTIAL");
+
+    // 2. Review textbook
+    db.updateTextbookUnderstandingStatus(tbPartial.id, "review");
+
+    // Bulk run on review textbook without approval -> skippedFresh must remain 0
+    const bulkReviewNoApproval = await generateLessonPlansForSchedule(db, sch1.id, { approvedVisualReview: false });
+    assert.equal(bulkReviewNoApproval.skippedFresh, 0, "Review textbook without approval must not increment skippedFresh");
+    assert.equal(bulkReviewNoApproval.failedCount, 1);
+    assert.equal(bulkReviewNoApproval.results[0].code, "TEXTBOOK_UNDERSTANDING_REVIEW");
+
+    // Bulk run on review textbook WITH approval -> skippedFresh increments to 1
+    const bulkReviewWithApproval = await generateLessonPlansForSchedule(db, sch1.id, { approvedVisualReview: true });
+    assert.equal(bulkReviewWithApproval.skippedFresh, 1, "Review textbook with approval must increment skippedFresh");
+    assert.equal(bulkReviewWithApproval.failedCount, 0);
+    assert.equal(bulkReviewWithApproval.results[0].skipped, true);
+    assert.equal(bulkReviewWithApproval.results[0].reason, "PLAN_ALREADY_FRESH");
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

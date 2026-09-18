@@ -179,12 +179,52 @@ function checkGeneratedPlanFreshness(db, plan, scheduleItem, options = {}) {
     if (grounding.textbook && grounding.lesson) {
       const planHash = (plan.metadata && plan.metadata.evidenceCorpusHash) || undefined;
       const allowLegacy = Boolean(options && options.allowLegacyTextGrounding);
-      const isMultimodalTextbook = Boolean(
-        grounding.textbook.understanding_status === "completed" ||
-        grounding.textbook.understanding_status === "review"
+      const uSt = grounding.textbook.understanding_status || "pending";
+      const isMultimodalContext = Boolean(
+        planHash ||
+        uSt === "completed" ||
+        uSt === "review" ||
+        uSt === "partial" ||
+        uSt === "understanding"
       );
 
-      if (!allowLegacy && isMultimodalTextbook) {
+      if (!allowLegacy && isMultimodalContext) {
+        if (uSt === "pending") {
+          return {
+            isStale: true,
+            reason: "TEXTBOOK_UNDERSTANDING_PENDING",
+            message: "Sách giáo khoa chưa hoàn tất phân tích bóc tách (Page Understanding); giáo án cần được kiểm tra hoặc soạn lại."
+          };
+        }
+        if (uSt === "understanding") {
+          return {
+            isStale: true,
+            reason: "TEXTBOOK_UNDERSTANDING_RUNNING",
+            message: "Sách giáo khoa đang trong tiến trình phân tích bóc tách (Page Understanding); giáo án cần được kiểm tra hoặc soạn lại."
+          };
+        }
+        if (uSt === "partial") {
+          return {
+            isStale: true,
+            reason: "TEXTBOOK_UNDERSTANDING_PARTIAL",
+            message: "Sách giáo khoa mới chỉ được phân tích một phần, chưa sẵn sàng soạn giáo án; giáo án cần được kiểm tra hoặc soạn lại."
+          };
+        }
+        if (uSt === "review" && (!options || options.approvedVisualReview !== true)) {
+          return {
+            isStale: true,
+            reason: "TEXTBOOK_UNDERSTANDING_REVIEW",
+            message: "Sách giáo khoa có trang cần giáo viên kiểm tra (review). Cần xác nhận phê duyệt (approvedVisualReview) để sử dụng giáo án."
+          };
+        }
+        if (uSt === "error") {
+          return {
+            isStale: true,
+            reason: "TEXTBOOK_UNDERSTANDING_ERROR",
+            message: "Sách giáo khoa gặp lỗi trong quá trình phân tích bóc tách; giáo án cần được kiểm tra hoặc soạn lại."
+          };
+        }
+
         if (!planHash) {
           return {
             isStale: true,
@@ -251,7 +291,7 @@ function checkGeneratedPlanFreshness(db, plan, scheduleItem, options = {}) {
             message: "Ngữ liệu hiểu SGK hiện tại không đầy đủ; giáo án cần được kiểm tra hoặc soạn lại."
           };
         }
-      } else if (planHash) {
+      } else if (allowLegacy && planHash) {
         try {
           const currentEvidencePack = buildLessonEvidencePack(db, {
             textbookId: grounding.textbook.id,
@@ -265,7 +305,7 @@ function checkGeneratedPlanFreshness(db, plan, scheduleItem, options = {}) {
             startPage: grounding.lesson.start_page,
             endPage: grounding.lesson.end_page,
             requireUnderstandingReady: false,
-            allowLegacyTextGrounding: allowLegacy
+            allowLegacyTextGrounding: true
           });
 
           if (currentEvidencePack && currentEvidencePack.corpusHash) {
