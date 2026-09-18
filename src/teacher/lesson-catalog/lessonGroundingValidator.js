@@ -92,7 +92,14 @@ function resolveTargetGrade({ scheduleItem, schedule, profile, explicitGrade } =
     return null;
   }
 
-  const g = Number(raw);
+  let g = Number(raw);
+  if ((isNaN(g) || !Number.isInteger(g) || g < 1 || g > 12) && typeof raw === "string") {
+    const match = raw.match(/\d+/);
+    if (match) {
+      g = Number(match[0]);
+    }
+  }
+
   if (!Number.isInteger(g) || g < 1 || g > 12) {
     return null;
   }

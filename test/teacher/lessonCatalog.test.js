@@ -512,9 +512,13 @@ test("Phase 4 - Bulk Resolution & API Contracts: đầy đủ các endpoint cata
   const bulkRes = resResolve.json();
   assert.strictEqual(bulkRes.success, true);
   assert.strictEqual(bulkRes.summary.total, 3);
+  assert.strictEqual(bulkRes.summary.eligible, 2);
   assert.strictEqual(bulkRes.summary.matchedCount, 1);
   assert.strictEqual(bulkRes.summary.specialistSkippedCount, 1);
   assert.strictEqual(bulkRes.summary.unmatchedCount, 1);
+  assert.ok(bulkRes.summary.reasonCounts);
+  assert.strictEqual(bulkRes.summary.reasonCounts.SCHEDULE_ITEM_SKIPPED, 1);
+  assert.strictEqual(bulkRes.summary.reasonCounts.BELOW_REVIEW_THRESHOLD, 1);
 
   // 8. API: POST /api/teacher/schedule-items/:id/lesson-match (khớp thủ công)
   const reqManualMatch = mockRequest("POST", { lessonId: newLessonId }, `/api/teacher/schedule-items/${it3}/lesson-match`);

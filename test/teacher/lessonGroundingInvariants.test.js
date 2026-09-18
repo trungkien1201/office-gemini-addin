@@ -572,5 +572,333 @@ test("Phase 5 Preflight 0.2: Fatal catalog QA blocks auto-matching and marks cat
     profile: { defaultGrade: 3, defaultBookSeriesId: "ket-noi-tri-thuc" }
   });
   assert.strictEqual(res.matched, false, "Resolver must not auto-match from textbook with fatal catalog QA");
+  assert.strictEqual(res.reason, "CATALOG_QA_FAILED");
 });
+
+test("Phase 5.1 Fixture A: Grade 3, Kết nối tri thức, Toán exact catalog title -> auto match", () => {
+  const db = new TeacherDatabase(":memory:");
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    title: "Toán 3 Tập 1",
+    indexStatus: "indexed"
+  });
+  db.addCatalogLesson({
+    textbookId: tb.id,
+    lessonNumber: 1,
+    title: "Bài 1: Ôn tập các số đến 1000",
+    startPage: 6,
+    endPage: 9,
+    status: "confirmed"
+  });
+
+  const res = resolveLesson(db, {
+    subject: "Toán",
+    lesson_title: "Bài 1: Ôn tập các số đến 1000"
+  }, {
+    profile: { defaultGrade: 3, defaultBookSeriesId: "ket-noi-tri-thuc" }
+  });
+
+  assert.strictEqual(res.matched, true);
+  assert.strictEqual(res.reason, "AUTO_MATCHED");
+  assert.ok(res.confidence >= 0.90);
+  assert.strictEqual(res.matchMethod, "auto");
+  assert.strictEqual(res.lessonTitle, "Bài 1: Ôn tập các số đến 1000");
+});
+
+test("Phase 5.1 Fixture B: Tiếng Việt with T1 suffix -> auto match", () => {
+  const db = new TeacherDatabase(":memory:");
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Tiếng Việt",
+    title: "Tiếng Việt 3 Tập 1",
+    indexStatus: "indexed"
+  });
+  db.addCatalogLesson({
+    textbookId: tb.id,
+    lessonNumber: 1,
+    title: "Bài 1: Ngày gặp lại",
+    periodLabel: "Tiết 1, 2",
+    startPage: 10,
+    endPage: 12,
+    status: "confirmed"
+  });
+
+  const res = resolveLesson(db, {
+    subject: "Tiếng Việt",
+    lesson_title: "Bài 1: Ngày gặp lại - T1",
+    lesson_part: "T1"
+  }, {
+    profile: { defaultGrade: 3, defaultBookSeriesId: "ket-noi-tri-thuc" }
+  });
+
+  assert.strictEqual(res.matched, true);
+  assert.ok(res.confidence >= 0.90);
+  assert.strictEqual(res.matchMethod, "auto");
+});
+
+test("Phase 5.1 Fixture C: subject normalization aliases find correct textbook", () => {
+  const db = new TeacherDatabase(":memory:");
+  const tbTnxh = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Tự nhiên và Xã hội",
+    title: "Tự nhiên và Xã hội 3",
+    indexStatus: "indexed"
+  });
+  db.addCatalogLesson({
+    textbookId: tbTnxh.id,
+    lessonNumber: 1,
+    title: "Bài 1: Họ hàng và những ngày kỉ niệm của gia đình",
+    startPage: 6,
+    endPage: 10,
+    status: "confirmed"
+  });
+
+  // Schedule query uses alias "TNXH"
+  const res = resolveLesson(db, {
+    subject: "TNXH",
+    lesson_title: "Bài 1: Họ hàng và những ngày kỉ niệm của gia đình"
+  }, {
+    profile: { defaultGrade: 3, defaultBookSeriesId: "ket-noi-tri-thuc" }
+  });
+
+  assert.strictEqual(res.matched, true);
+  assert.strictEqual(res.textbook.id, tbTnxh.id);
+  assert.strictEqual(res.canonicalSubject, "Tự nhiên và Xã hội");
+});
+
+test("Phase 5.1 Fixture D: uploaded but not indexed textbook returns NO_INDEXED_TEXTBOOK", () => {
+  const db = new TeacherDatabase(":memory:");
+  db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    title: "Toán 3",
+    indexStatus: "uploaded" // NOT indexed
+  });
+
+  const res = resolveLesson(db, {
+    subject: "Toán",
+    lesson_title: "Bài 1: Ôn tập các số đến 1000"
+  }, {
+    profile: { defaultGrade: 3, defaultBookSeriesId: "ket-noi-tri-thuc" }
+  });
+
+  assert.strictEqual(res.matched, false);
+  assert.strictEqual(res.reason, "NO_INDEXED_TEXTBOOK");
+});
+
+test("Phase 5.1 Fixture E: indexed textbook with empty catalog returns NO_CATALOG_LESSONS", () => {
+  const db = new TeacherDatabase(":memory:");
+  db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    title: "Toán 3",
+    indexStatus: "indexed"
+  });
+
+  const res = resolveLesson(db, {
+    subject: "Toán",
+    lesson_title: "Bài 1: Ôn tập các số đến 1000"
+  }, {
+    profile: { defaultGrade: 3, defaultBookSeriesId: "ket-noi-tri-thuc" }
+  });
+
+  assert.strictEqual(res.matched, false);
+  assert.strictEqual(res.reason, "NO_CATALOG_LESSONS");
+  assert.ok(res.catalogDiagnostics);
+  assert.strictEqual(res.catalogDiagnostics.totalCatalogLessons, 0);
+});
+
+test("Phase 5.1 Fixture F: stale catalog revision returns CATALOG_STALE", () => {
+  const db = new TeacherDatabase(":memory:");
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    title: "Toán 3",
+    indexStatus: "indexed"
+  });
+  // Simulate reindex by incrementing revision to 2
+  db.updateTextbook(tb.id, { index_revision: 2 });
+  // Add lesson with index_revision 1
+  db.addCatalogLesson({
+    textbookId: tb.id,
+    lessonNumber: 1,
+    title: "Bài 1: Ôn tập",
+    textbookIndexRevision: 1,
+    startPage: 5,
+    endPage: 8,
+    status: "confirmed"
+  });
+
+  const res = resolveLesson(db, {
+    subject: "Toán",
+    lesson_title: "Bài 1: Ôn tập"
+  }, {
+    profile: { defaultGrade: 3, defaultBookSeriesId: "ket-noi-tri-thuc" }
+  });
+
+  assert.strictEqual(res.matched, false);
+  assert.strictEqual(res.reason, "CATALOG_STALE");
+});
+
+test("Phase 5.1 Fixture G: catalog fatal QA returns explicit CATALOG_QA_FAILED diagnostic", () => {
+  const db = new TeacherDatabase(":memory:");
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    title: "Toán 3",
+    indexStatus: "indexed",
+    pageCount: 20
+  });
+  db.addCatalogLesson({
+    textbookId: tb.id,
+    lessonNumber: 1,
+    title: "Bài 1: Phép cộng",
+    startPage: 30, // Out of bounds > 20
+    endPage: 35,
+    status: "confirmed"
+  });
+
+  const res = resolveLesson(db, {
+    subject: "Toán",
+    lesson_title: "Bài 1: Phép cộng"
+  }, {
+    profile: { defaultGrade: 3, defaultBookSeriesId: "ket-noi-tri-thuc" }
+  });
+
+  assert.strictEqual(res.matched, false);
+  assert.strictEqual(res.reason, "CATALOG_QA_FAILED");
+  assert.ok(Array.isArray(res.qaErrors));
+  assert.ok(res.qaErrors.length > 0);
+});
+
+test("Phase 5.1 Fixture H: missing book series returns BOOK_SERIES_NOT_CONFIGURED", () => {
+  const db = new TeacherDatabase(":memory:");
+  const res = resolveLesson(db, {
+    subject: "Toán",
+    lesson_title: "Bài 1: Ôn tập"
+  }, {
+    profile: { defaultGrade: 3, defaultBookSeriesId: null, subjectOverrides: {} }
+  });
+
+  assert.strictEqual(res.matched, false);
+  assert.strictEqual(res.reason, "BOOK_SERIES_NOT_CONFIGURED");
+});
+
+test("Phase 5.1 Fixture I: missing grade returns GRADE_NOT_CONFIGURED; string 'Lớp 3' resolves to numeric 3", () => {
+  const db = new TeacherDatabase(":memory:");
+  // Case I1: Missing grade completely
+  const resMissing = resolveLesson(db, {
+    subject: "Toán",
+    lesson_title: "Bài 1: Ôn tập"
+  }, {
+    profile: { defaultGrade: null, defaultBookSeriesId: "ket-noi-tri-thuc" }
+  });
+  assert.strictEqual(resMissing.matched, false);
+  assert.strictEqual(resMissing.reason, "GRADE_NOT_CONFIGURED");
+
+  // Case I2: String "Lớp 3" parses to numeric 3 and finds textbook
+  const tb = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    title: "Toán 3",
+    indexStatus: "indexed"
+  });
+  db.addCatalogLesson({
+    textbookId: tb.id,
+    lessonNumber: 1,
+    title: "Bài 1: Ôn tập các số đến 1000",
+    startPage: 5,
+    endPage: 8,
+    status: "confirmed"
+  });
+
+  const resStringGrade = resolveLesson(db, {
+    subject: "Toán",
+    lesson_title: "Bài 1: Ôn tập các số đến 1000"
+  }, {
+    grade: "Lớp 3",
+    profile: { defaultBookSeriesId: "ket-noi-tri-thuc" }
+  });
+  assert.strictEqual(resStringGrade.matched, true);
+  assert.strictEqual(resStringGrade.reason, "AUTO_MATCHED");
+});
+
+test("Phase 5.1 Fixture J: specialist lesson is skipped, not unmatched", () => {
+  const db = new TeacherDatabase(":memory:");
+  const resSpecialist = resolveLesson(db, {
+    subject: "Tiếng Anh",
+    lesson_title: "GVBM dạy",
+    teacher_type: "specialist",
+    should_generate: false
+  }, {
+    profile: { defaultGrade: 3, defaultBookSeriesId: "ket-noi-tri-thuc" }
+  });
+
+  assert.strictEqual(resSpecialist.matched, false);
+  assert.strictEqual(resSpecialist.isSkipped, true);
+  assert.strictEqual(resSpecialist.reason, "SCHEDULE_ITEM_SKIPPED");
+});
+
+test("Phase 5.1: resolveScheduleLessons calculates accurate reasonCounts and denominator", () => {
+  const db = new TeacherDatabase(":memory:");
+  db.updateTeachingProfile({
+    defaultGrade: 3,
+    defaultBookSeriesId: "ket-noi-tri-thuc"
+  });
+
+  const tbToan = db.createTextbook({
+    bookSeriesId: "ket-noi-tri-thuc",
+    grade: 3,
+    subject: "Toán",
+    title: "Toán 3",
+    indexStatus: "indexed"
+  });
+  db.addCatalogLesson({
+    textbookId: tbToan.id,
+    lessonNumber: 1,
+    title: "Bài 1: Ôn tập",
+    startPage: 5,
+    endPage: 8,
+    status: "confirmed"
+  });
+
+  // Create a schedule with 4 items:
+  // 1 auto match (Toan)
+  // 1 specialist skip (Tieng Anh)
+  // 1 non-indexed (Tieng Viet)
+  // 1 below review threshold (Toan with completely unrelated title)
+  const sch = db.createSchedule({ weekNumber: 1 });
+  db.saveParsedScheduleItems(sch.id, {
+    items: [
+      { day_of_week: "Thứ Hai", period_number: 1, subject: "Toán", lesson_title: "Bài 1: Ôn tập", should_generate: true },
+      { day_of_week: "Thứ Hai", period_number: 2, subject: "Tiếng Anh", lesson_title: "GVBM", teacher_type: "specialist", should_generate: false },
+      { day_of_week: "Thứ Hai", period_number: 3, subject: "Tiếng Việt", lesson_title: "Bài 1: Ngày gặp lại", should_generate: true },
+      { day_of_week: "Thứ Hai", period_number: 4, subject: "Toán", lesson_title: "Chủ đề hoàn toàn không liên quan gì xyz", should_generate: true }
+    ]
+  });
+
+  const res = resolveScheduleLessons(db, sch.id);
+  assert.strictEqual(res.total, 4);
+  assert.strictEqual(res.skipped, 1);
+  assert.strictEqual(res.eligible, 3);
+  assert.strictEqual(res.matchedCount, 1);
+  assert.strictEqual(res.reviewCount, 0);
+  assert.strictEqual(res.unmatchedCount, 2);
+  assert.strictEqual(res.specialistSkippedCount, 1);
+
+  assert.ok(res.reasonCounts);
+  assert.strictEqual(res.reasonCounts.SCHEDULE_ITEM_SKIPPED, 1);
+  assert.strictEqual(res.reasonCounts.NO_INDEXED_TEXTBOOK, 1); // Tieng Viet not indexed
+  assert.strictEqual(res.reasonCounts.BELOW_REVIEW_THRESHOLD, 1); // Unrelated title
+});
+
 

@@ -116,15 +116,35 @@ function resolveLesson(db, scheduleItem = {}, context = {}) {
   const lessonPart = scheduleItem.lesson_part || scheduleItem.lessonPart || scheduleItem.period_label || scheduleItem.periodLabel || extracted.lessonPart || "";
   const lessonNum = scheduleItem.lesson_number || scheduleItem.lessonNumber;
 
+  let totalCatalogLessonCount = 0;
+  let currentRevisionLessonCount = 0;
+  let staleRevisionLessonCount = 0;
+  let rejectedLessonCount = 0;
+  let qaFailedTextbookCount = 0;
+  const fatalQaErrors = [];
+
   for (const tb of textbooks) {
-    const lessons = db.getCatalogLessons(tb.id);
+    const lessons = db.getCatalogLessons(tb.id) || [];
     const tbRev = tb.index_revision || 0;
+    totalCatalogLessonCount += lessons.length;
+
+    const currentUsable = lessons.filter(l => Number(l.textbook_index_revision || 0) === tbRev && l.status !== "rejected");
+    const staleList = lessons.filter(l => tbRev > 0 && Number(l.textbook_index_revision || 0) !== tbRev && l.status !== "rejected");
+    const rejectedList = lessons.filter(l => l.status === "rejected");
+
+    currentRevisionLessonCount += currentUsable.length;
+    staleRevisionLessonCount += staleList.length;
+    rejectedLessonCount += rejectedList.length;
 
     // Preflight 0.2: Do not auto-match lessons if current catalog fails fatal QA
-    const currentUsable = lessons.filter(l => Number(l.textbook_index_revision || 0) === tbRev && l.status !== "rejected");
     if (currentUsable.length > 0) {
       const catQa = validateLessonCatalog(currentUsable, tb.page_count || 100);
       if (!catQa.isValid) {
+        qaFailedTextbookCount++;
+        const qaErrs = catQa.fatalErrors || catQa.errors || [];
+        if (qaErrs.length > 0) {
+          fatalQaErrors.push(...qaErrs);
+        }
         continue;
       }
     }
@@ -179,7 +199,15 @@ function resolveLesson(db, scheduleItem = {}, context = {}) {
       reason: "CATALOG_STALE",
       matchMethod: "stale_catalog",
       requiresConfirmation: true,
+      subject,
+      canonicalSubject,
       textbook: topStale.textbook,
+      catalogDiagnostics: {
+        totalCatalogLessons: totalCatalogLessonCount,
+        currentRevisionLessons: currentRevisionLessonCount,
+        staleRevisionLessons: staleRevisionLessonCount,
+        rejectedLessons: rejectedLessonCount
+      },
       candidates: staleCandidates.slice(0, 5).map(c => ({
         lessonId: c.lesson.id,
         title: c.lesson.title,
@@ -195,13 +223,22 @@ function resolveLesson(db, scheduleItem = {}, context = {}) {
   }
 
   if (currentRevisionCandidates.length === 0) {
+    const isQaFailure = qaFailedTextbookCount > 0 && currentRevisionLessonCount > 0;
     return {
       matched: false,
-      reason: "NO_CATALOG_LESSONS",
-      matchMethod: "none",
+      reason: isQaFailure ? "CATALOG_QA_FAILED" : "NO_CATALOG_LESSONS",
+      matchMethod: isQaFailure ? "qa_failed" : "none",
       requiresConfirmation: true,
       subject,
       canonicalSubject,
+      qaErrors: isQaFailure ? fatalQaErrors.map(e => typeof e === "string" ? e : (e.code || e.message || "CATALOG_QA_ERROR")) : undefined,
+      catalogDiagnostics: {
+        totalCatalogLessons: totalCatalogLessonCount,
+        currentRevisionLessons: currentRevisionLessonCount,
+        staleRevisionLessons: staleRevisionLessonCount,
+        rejectedLessons: rejectedLessonCount,
+        qaFailedTextbooks: qaFailedTextbookCount
+      },
       candidates: []
     };
   }
@@ -218,19 +255,35 @@ function resolveLesson(db, scheduleItem = {}, context = {}) {
   let matched = false;
   let requiresConfirmation = true;
   let matchMethod = "none";
+  let reason = "BELOW_REVIEW_THRESHOLD";
 
   if (isScoreHigh && !isAmbiguous) {
     matched = true;
     requiresConfirmation = false;
     matchMethod = "auto";
+    reason = "AUTO_MATCHED";
+  } else if (isAmbiguous) {
+    matched = false;
+    requiresConfirmation = true;
+    matchMethod = "ambiguous_high";
+    reason = "AMBIGUOUS_MATCH";
   } else if (top1.score >= REVIEW_THRESHOLD) {
     matched = false;
     requiresConfirmation = true;
-    matchMethod = isScoreHigh ? "ambiguous_high" : "fuzzy_review";
+    matchMethod = "fuzzy_review";
+    reason = "REVIEW_REQUIRED";
+  } else {
+    matched = false;
+    requiresConfirmation = true;
+    matchMethod = "none";
+    reason = "BELOW_REVIEW_THRESHOLD";
   }
 
   return {
     matched,
+    reason,
+    subject,
+    canonicalSubject,
     lessonId: matched ? top1.lesson.id : null,
     lessonTitle: top1.lesson.title,
     confidence: top1.score,
@@ -238,6 +291,15 @@ function resolveLesson(db, scheduleItem = {}, context = {}) {
     requiresConfirmation,
     isAmbiguous,
     textbook: top1.textbook,
+    topCandidate: {
+      title: top1.lesson.title,
+      score: top1.score,
+      components: top1.components
+    },
+    ambiguousWith: (isAmbiguous && top2) ? {
+      title: top2.lesson.title,
+      score: top2.score
+    } : null,
     pages: {
       start: top1.lesson.start_page,
       end: top1.lesson.end_page,
@@ -271,9 +333,17 @@ function resolveScheduleLessons(db, scheduleId, options = {}) {
   const schedule = db.getSchedule(scheduleId);
   const profile = (typeof db.getTeachingProfile === "function" ? db.getTeachingProfile() : (typeof db.getActiveProfile === "function" ? db.getActiveProfile() : null));
 
-  const contextGrade = options.grade !== undefined && options.grade !== null && options.grade !== ""
-    ? Number(options.grade)
-    : null;
+  let contextGrade = null;
+  if (options.grade !== undefined && options.grade !== null && options.grade !== "") {
+    let parsedOpt = Number(options.grade);
+    if ((isNaN(parsedOpt) || !Number.isInteger(parsedOpt)) && typeof options.grade === "string") {
+      const match = options.grade.match(/\d+/);
+      if (match) parsedOpt = Number(match[0]);
+    }
+    if (Number.isInteger(parsedOpt) && parsedOpt >= 1 && parsedOpt <= 12) {
+      contextGrade = parsedOpt;
+    }
+  }
 
   const context = {
     seriesId: options.seriesId || null,
@@ -329,6 +399,7 @@ function resolveScheduleLessons(db, scheduleId, options = {}) {
         results.push({
           itemId: item.id,
           matched: true,
+          reason: "MANUAL_CONFIRMED",
           lessonId: item.matched_lesson_id,
           lessonTitle: grounding.lesson.title,
           confidence: 1.0,
@@ -389,6 +460,29 @@ function resolveScheduleLessons(db, scheduleId, options = {}) {
     }
   }
 
+  const reasonCounts = {
+    BOOK_SERIES_NOT_CONFIGURED: 0,
+    GRADE_NOT_CONFIGURED: 0,
+    NO_INDEXED_TEXTBOOK: 0,
+    NO_CATALOG_LESSONS: 0,
+    CATALOG_STALE: 0,
+    CATALOG_QA_FAILED: 0,
+    BELOW_REVIEW_THRESHOLD: 0,
+    AMBIGUOUS_MATCH: 0,
+    SCHEDULE_ITEM_SKIPPED: 0
+  };
+
+  for (const r of results) {
+    const k = r.reason;
+    if (k) {
+      if (reasonCounts[k] !== undefined) {
+        reasonCounts[k]++;
+      } else {
+        reasonCounts[k] = 1;
+      }
+    }
+  }
+
   const total = items.length;
   const skipped = skippedCount;
   const eligible = total - skipped;
@@ -407,6 +501,7 @@ function resolveScheduleLessons(db, scheduleId, options = {}) {
     reviewCount: reviewRequired,
     unmatchedCount: unresolved,
     specialistSkippedCount: skipped,
+    reasonCounts,
     results
   };
 }

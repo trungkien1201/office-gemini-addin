@@ -1513,8 +1513,54 @@ document.addEventListener("DOMContentLoaded", function () {
         btnResolveLessons.disabled = true;
         btnResolveLessons.textContent = "⏳ Đang khớp SGK...";
         showToast("info", "Đang đối chiếu các tiết dạy với thư viện SGK...");
-        const res = await apiCall(`/api/teacher/schedules/${TeacherState.activeSchedule.id}/resolve-lessons`, "POST");
-        showToast("success", `Khớp tự động: ${res.summary.matchedCount}/${res.summary.total} bài. Cần xem lại: ${res.summary.reviewCount} bài.`);
+        const payload = {};
+        if (TeacherState.profile) {
+          if (TeacherState.profile.defaultGrade) payload.grade = Number(TeacherState.profile.defaultGrade);
+          if (TeacherState.profile.defaultBookSeriesId) payload.seriesId = TeacherState.profile.defaultBookSeriesId;
+        }
+
+        const res = await apiCall(`/api/teacher/schedules/${TeacherState.activeSchedule.id}/resolve-lessons`, "POST", payload);
+        const s = (res && res.summary) || {};
+        const eligible = s.eligible !== undefined ? s.eligible : (s.total - (s.specialistSkippedCount || 0));
+        const matched = s.matchedCount || 0;
+        const review = s.reviewCount || 0;
+        const skipped = s.specialistSkippedCount || 0;
+
+        let toastMsg = `Khớp tự động: ${matched}/${eligible} bài đủ điều kiện.`;
+        if (review > 0) {
+          toastMsg += ` Cần xem lại: ${review} bài.`;
+        }
+        if (skipped > 0) {
+          toastMsg += ` GVBM bỏ qua: ${skipped}.`;
+        }
+
+        if (matched === 0 && s.reasonCounts) {
+          const reasonLabels = {
+            NO_INDEXED_TEXTBOOK: "Chưa có SGK đã index",
+            NO_CATALOG_LESSONS: "Chưa có danh mục bài học SGK",
+            CATALOG_STALE: "Danh mục SGK cũ",
+            CATALOG_QA_FAILED: "Danh mục SGK lỗi kiểm định",
+            BOOK_SERIES_NOT_CONFIGURED: "Chưa chọn bộ sách",
+            GRADE_NOT_CONFIGURED: "Chưa cấu hình khối lớp",
+            BELOW_REVIEW_THRESHOLD: "Độ tương đồng tiêu đề thấp",
+            AMBIGUOUS_MATCH: "Nhiều bài có độ khớp tương đương"
+          };
+
+          const activeReasons = Object.entries(s.reasonCounts)
+            .filter(([k, v]) => v > 0 && k !== "SCHEDULE_ITEM_SKIPPED" && k !== "AUTO_MATCHED" && k !== "MANUAL_CONFIRMED")
+            .sort((a, b) => b[1] - a[1]);
+
+          if (activeReasons.length > 0) {
+            const topReasonsStr = activeReasons
+              .slice(0, 2)
+              .map(([k, v]) => `${reasonLabels[k] || k}: ${v}`)
+              .join(". ");
+            toastMsg += ` (${topReasonsStr})`;
+          }
+        }
+
+        const toastType = matched > 0 ? "success" : (review > 0 ? "warning" : "info");
+        showToast(toastType, toastMsg);
         await loadSchedule(TeacherState.activeSchedule.id);
       } catch (err) {
         showToast("error", "Lỗi khớp bài: " + err.message);

@@ -1270,10 +1270,12 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
               scheduleId: id,
               summary: {
                 total: result.total,
+                eligible: result.eligible,
                 matchedCount: result.matchedCount,
                 reviewCount: result.reviewCount,
                 unmatchedCount: result.unmatchedCount,
-                specialistSkippedCount: result.specialistSkippedCount
+                specialistSkippedCount: result.specialistSkippedCount,
+                reasonCounts: result.reasonCounts
               },
               results: result.results
             });
