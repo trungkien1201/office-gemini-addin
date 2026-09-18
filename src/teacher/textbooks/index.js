@@ -6,6 +6,7 @@ const { shouldUseOcr, ocrPage, setOcrProvider, getOcrProvider, hasOcrProvider } 
 const { renderPageToImage } = require("./textbookPageRenderer");
 const { TextbookIndexQA, DEFAULT_QA_THRESHOLDS } = require("./textbookIndexQa");
 const { TextbookIndexer, INDEXER_VERSION, activeIndexingLocks } = require("./textbookIndexer");
+const { GeminiVisionOcrProvider, getProductionTextbookOcrProvider } = require("./providers/geminiVisionOcrProvider");
 
 module.exports = {
   TextbookIndexStatus,
@@ -24,5 +25,7 @@ module.exports = {
   DEFAULT_QA_THRESHOLDS,
   TextbookIndexer,
   INDEXER_VERSION,
-  activeIndexingLocks
+  activeIndexingLocks,
+  GeminiVisionOcrProvider,
+  getProductionTextbookOcrProvider
 };

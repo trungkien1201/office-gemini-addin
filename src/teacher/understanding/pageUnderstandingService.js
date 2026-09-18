@@ -1,6 +1,8 @@
 "use strict";
 
 const fs = require("fs");
+const path = require("path");
+const os = require("os");
 const {
   PageUnderstandingV1Schema,
   validatePageUnderstanding,
@@ -8,6 +10,8 @@ const {
 } = require("./pageUnderstandingSchema");
 const { evaluateVisualRouting } = require("./visualRouter");
 const { getTeacherAiService } = require("../aiService");
+const { validatePdf, destroyPdfDoc } = require("../textbooks/textbookPdfExtractor");
+const { renderPageToImage } = require("../textbooks/textbookPageRenderer");
 
 /**
  * Extracts structured headings, content blocks, and exercises from raw text
@@ -52,7 +56,8 @@ function extractStructuredText(rawText = "", pageNumber = 1, options = {}) {
         label: `Bài ${exMatch[1]}`,
         prompt: exMatch[2] || line,
         subQuestions: [],
-        visualDependency: false
+        visualDependency: false,
+        visualRefs: []
       });
       continue;
     }
@@ -83,9 +88,17 @@ function extractStructuredText(rawText = "", pageNumber = 1, options = {}) {
     schemaVersion: "v1",
     pageNumber: Number(pageNumber),
     printedPageNumber: options.printedPageNumber !== undefined ? options.printedPageNumber : null,
+    textbookId: options.textbookId || undefined,
+    textbookIndexRevision: options.textbookIndexRevision !== undefined ? Number(options.textbookIndexRevision) : undefined,
     extractionMethod: options.extractionMethod || "native",
     hasVisualTriggers: Boolean(options.hasVisualTriggers),
     visualRoutingReason: options.visualRoutingReason || "text_extracted",
+    nativeTextAvailable: text.length > 0,
+    ocrUsed: Boolean(options.ocrUsed),
+    visionUsed: false,
+    model: options.model || null,
+    needsReview: Boolean(options.needsReview),
+    warnings: options.warnings || [],
     headings,
     contentBlocks,
     exercises,
@@ -109,6 +122,7 @@ function parseAiJson(rawText) {
 
 /**
  * Generates comprehensive PageUnderstandingV1 using text extraction + optional Vision AI.
+ * If page image is missing but routing indicates Vision is needed, renders on-demand from PDF.
  * 
  * @param {object} params - Input parameters.
  * @returns {Promise<object>} Validated PageUnderstandingV1 object.
@@ -117,35 +131,59 @@ async function generatePageUnderstanding(params = {}) {
   const pageNumber = Number(params.pageNumber || 1);
   const printedPageNumber = params.printedPageNumber !== undefined ? params.printedPageNumber : null;
   const rawText = (params.rawText || params.text || "").trim();
-  const imagePath = params.imagePath || "";
+  let imagePath = params.imagePath || "";
+  const pdfPath = params.pdfPath || "";
   const mode = params.mode || "fast";
 
+  const imageExists = Boolean(imagePath && fs.existsSync(imagePath));
   const routing = params.routing || evaluateVisualRouting(rawText, {
     pageNumber,
     mode,
-    hasImages: Boolean(imagePath && fs.existsSync(imagePath))
+    hasImages: imageExists || Boolean(pdfPath && fs.existsSync(pdfPath)),
+    imageAvailable: imageExists || Boolean(pdfPath && fs.existsSync(pdfPath))
   });
 
   const baseOptions = {
     printedPageNumber,
+    textbookId: params.textbookId,
+    textbookIndexRevision: params.textbookIndexRevision,
     hasVisualTriggers: routing.useVision,
     visualRoutingReason: routing.reason,
-    extractionMethod: params.extractionMethod || "native"
+    extractionMethod: params.extractionMethod || "native",
+    ocrUsed: Boolean(params.ocrUsed)
   };
 
-  // If vision not required or image not available -> fast text-based understanding
-  const canUseVision = routing.useVision && mode !== "text_only" && (
-    (imagePath && fs.existsSync(imagePath)) ||
-    params.mockAiResponse ||
-    params.pageImageBase64
-  );
-
-  if (!canUseVision) {
+  // If vision not required or mode is text_only -> fast text-based understanding
+  if (!routing.useVision || mode === "text_only") {
     return extractStructuredText(rawText, pageNumber, baseOptions);
   }
 
-  // Multimodal Vision understanding
-  const prompt = `
+  // Handle on-demand rendering if imagePath does not exist on disk
+  let tempImagePath = null;
+  let pdfDocInstance = null;
+
+  try {
+    if (!imageExists && !params.pageImageBase64 && !params.mockAiResponse && pdfPath && fs.existsSync(pdfPath)) {
+      tempImagePath = path.join(os.tmpdir(), `vision_render_${pageNumber}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.png`);
+      const val = await validatePdf(pdfPath);
+      pdfDocInstance = val.pdfDoc;
+      const pageObj = await pdfDocInstance.getPage(pageNumber);
+      const rendered = await renderPageToImage(pageObj, tempImagePath);
+      if (rendered) {
+        imagePath = tempImagePath;
+      }
+    }
+
+    const hasImageSource = (imagePath && fs.existsSync(imagePath)) || params.pageImageBase64 || params.mockAiResponse;
+    if (!hasImageSource) {
+      return extractStructuredText(rawText, pageNumber, {
+        ...baseOptions,
+        visualRoutingReason: `${routing.reason}+no_image_source`
+      });
+    }
+
+    // Multimodal Vision understanding prompt
+    const prompt = `
 Hãy phân tích hình ảnh và văn bản của trang sách giáo khoa số ${pageNumber} (Tiểu học GDPT 2018 Việt Nam).
 Trích xuất toàn diện cấu trúc nội dung và các yếu tố thị giác thành JSON theo cấu trúc PageUnderstandingV1.
 
@@ -157,58 +195,83 @@ ${rawText}
 YÊU CẦU TRÍCH XUẤT:
 1. headings: Danh sách các tiêu đề (tên bài, tên mục, hoạt động).
 2. contentBlocks: Các đoạn văn bản bài học, bài đọc, ghi nhớ, quy tắc (type: "paragraph" | "reading_passage" | "rule_box" | "dialogue" | "poem" | "table" | "instructions").
-3. exercises: Các câu hỏi, bài tập kèm nhãn (Bài 1, Bài 2...), yêu cầu bài và subQuestions. Đánh dấu visualDependency: true nếu bài tập dựa vào hình ảnh/sơ đồ.
-4. visualElements: Toàn bộ tranh minh họa, sơ đồ, biểu đồ, bản đồ trong trang. Mô tả chi tiết nội dung tranh và các nhãn (labels) gắn kèm để phục vụ soạn giáo án chính xác.
+3. exercises: Các câu hỏi, bài tập kèm nhãn (Bài 1, Bài 2...), yêu cầu bài, subQuestions, visualDependency: true/false.
+   ĐẶC BIỆT: Bắt buộc liệt kê "visualRefs": mảng các ID của visualElements trực tiếp thuộc bài tập đó hoặc hình ảnh minh họa tương ứng dưới bài tập (ví dụ: ["vis_1", "vis_2"]). Nếu không chắc chắn, đặt visualRefs: [] và needsReview: true.
+4. visualElements: Toàn bộ tranh minh họa, sơ đồ, biểu đồ, bản đồ trong trang. Mô tả chi tiết nội dung tranh (description), các nhãn chữ gắn kèm trong hình (labels), vai trò sư phạm (pedagogicalRole: "primary_source" | "supporting_context" | "exercise_target" | "decorative").
 
 Chỉ trả về JSON thuần túy trong khối codeblock json.
 `;
 
-  const systemInstruction = "Bạn là chuyên gia phân tích bố cục SGK tiểu học Việt Nam. Luôn xuất JSON chính xác theo chuẩn PageUnderstandingV1, không bịa đặt nội dung không có trên trang sách.";
+    const systemInstruction = "Bạn là chuyên gia phân tích bố cục SGK tiểu học Việt Nam. Luôn xuất JSON chính xác theo chuẩn PageUnderstandingV1, liên kết chính xác bài tập với hình ảnh (visualRefs), không bịa đặt nội dung không có trên trang sách.";
 
-  let rawAiText = "";
-  if (params.mockAiResponse) {
-    rawAiText = typeof params.mockAiResponse === "function"
-      ? await params.mockAiResponse(prompt, rawText)
-      : params.mockAiResponse;
-  } else {
-    let attachments = [];
-    if (params.pageImageBase64) {
-      attachments.push({ base64: params.pageImageBase64, mime: "image/png" });
-    } else if (imagePath && fs.existsSync(imagePath)) {
-      attachments.push({ base64: fs.readFileSync(imagePath).toString("base64"), mime: "image/png" });
+    let rawAiText = "";
+    if (params.mockAiResponse) {
+      rawAiText = typeof params.mockAiResponse === "function"
+        ? await params.mockAiResponse(prompt, rawText)
+        : params.mockAiResponse;
+    } else {
+      const attachments = [];
+      if (params.pageImageBase64) {
+        attachments.push({ base64: params.pageImageBase64, mime: "image/png" });
+      } else if (imagePath && fs.existsSync(imagePath)) {
+        attachments.push({ base64: fs.readFileSync(imagePath).toString("base64"), mime: "image/png" });
+      }
+
+      const aiClient = params.aiClient || getTeacherAiService();
+      rawAiText = await aiClient.callAi(prompt, systemInstruction, {
+        ...params,
+        attachments
+      });
     }
 
-    const aiClient = params.aiClient || getTeacherAiService();
-    rawAiText = await aiClient.callAi(prompt, systemInstruction, {
-      ...params,
-      attachments
+    const parsed = parseAiJson(rawAiText);
+    if (parsed && typeof parsed === "object") {
+      parsed.schemaVersion = "v1";
+      parsed.pageNumber = pageNumber;
+      parsed.printedPageNumber = printedPageNumber;
+      parsed.textbookId = params.textbookId || undefined;
+      parsed.textbookIndexRevision = params.textbookIndexRevision !== undefined ? Number(params.textbookIndexRevision) : undefined;
+      parsed.extractionMethod = "vision";
+      parsed.hasVisualTriggers = true;
+      parsed.visualRoutingReason = routing.reason;
+      parsed.nativeTextAvailable = rawText.length > 0;
+      parsed.ocrUsed = Boolean(params.ocrUsed);
+      parsed.visionUsed = true;
+      parsed.model = params.model || "ag/gemini-3.8-flash-high";
+      parsed.needsReview = Boolean(parsed.needsReview);
+      parsed.warnings = Array.isArray(parsed.warnings) ? parsed.warnings : [];
+
+      // Normalize exercises visualRefs
+      if (Array.isArray(parsed.exercises)) {
+        parsed.exercises = parsed.exercises.map(ex => ({
+          ...ex,
+          visualRefs: Array.isArray(ex.visualRefs) ? ex.visualRefs : []
+        }));
+      }
+
+      const validation = validatePageUnderstanding(parsed);
+      if (validation.success) {
+        return validation.data;
+      }
+    }
+
+    // Graceful fallback if vision AI output was malformed
+    return extractStructuredText(rawText, pageNumber, {
+      ...baseOptions,
+      visualRoutingReason: `${routing.reason}+vision_fallback`
     });
-  }
-
-  const parsed = parseAiJson(rawAiText);
-  if (parsed && typeof parsed === "object") {
-    parsed.schemaVersion = "v1";
-    parsed.pageNumber = pageNumber;
-    parsed.printedPageNumber = printedPageNumber;
-    parsed.extractionMethod = "vision";
-    parsed.hasVisualTriggers = true;
-    parsed.visualRoutingReason = routing.reason;
-
-    const validation = validatePageUnderstanding(parsed);
-    if (validation.success) {
-      return validation.data;
+  } finally {
+    if (pdfDocInstance) {
+      destroyPdfDoc(pdfDocInstance);
+    }
+    if (tempImagePath && fs.existsSync(tempImagePath)) {
+      try { fs.unlinkSync(tempImagePath); } catch (_) {}
     }
   }
-
-  // Graceful fallback if vision AI output was malformed
-  const fallback = extractStructuredText(rawText, pageNumber, {
-    ...baseOptions,
-    visualRoutingReason: `${routing.reason}+vision_fallback`
-  });
-  return fallback;
 }
 
 module.exports = {
   extractStructuredText,
-  generatePageUnderstanding
+  generatePageUnderstanding,
+  createFallbackPageUnderstanding
 };

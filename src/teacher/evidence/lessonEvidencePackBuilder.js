@@ -5,14 +5,17 @@ const {
   computeCorpusHash
 } = require("./evidenceSchema");
 const {
-  extractStructuredText,
-  createFallbackPageUnderstanding
+  extractStructuredText
 } = require("../understanding/pageUnderstandingService");
+const {
+  createFallbackPageUnderstanding
+} = require("../understanding/pageUnderstandingSchema");
 
 /**
  * Builds a validated LessonEvidencePackV1 from textbook pages and understandings.
  * Guarantees 100% backward compatibility: if textbook_page_understandings records
  * are not found, synthesizes a structured pack from existing textbook_pages text.
+ * Refuses stale understandings from older textbook index revisions.
  * 
  * @param {object} db - TeacherDatabase instance.
  * @param {object} lessonInfo - Information about the lesson and page range.
@@ -24,21 +27,47 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
   }
 
   const textbookId = lessonInfo.textbookId || (lessonInfo.textbook && lessonInfo.textbook.id);
-  const catalogLessonId = lessonInfo.catalogLessonId || (lessonInfo.catalogLesson && lessonInfo.catalogLesson.id) || "catalog_unassigned";
-  const subject = lessonInfo.canonicalSubject || lessonInfo.subject || "Chưa xác định";
+  if (!textbookId) {
+    const error = new Error("textbookId là bắt buộc để xây dựng LessonEvidencePack.");
+    error.code = "EVIDENCE_TEXTBOOK_ID_MISSING";
+    throw error;
+  }
+
+  const catalogLessonId = lessonInfo.catalogLessonId || (lessonInfo.catalogLesson && lessonInfo.catalogLesson.id);
+  if (!catalogLessonId) {
+    const error = new Error("catalogLessonId là bắt buộc để xây dựng LessonEvidencePack.");
+    error.code = "EVIDENCE_CATALOG_LESSON_ID_MISSING";
+    throw error;
+  }
+
+  const subject = lessonInfo.canonicalSubject || lessonInfo.subject;
+  if (!subject || !String(subject).trim()) {
+    const error = new Error("Môn học (subject) là bắt buộc để xây dựng LessonEvidencePack.");
+    error.code = "EVIDENCE_SUBJECT_MISSING";
+    throw error;
+  }
+
+  const title = lessonInfo.title || (lessonInfo.catalogLesson && lessonInfo.catalogLesson.title);
+  if (!title || !String(title).trim()) {
+    const error = new Error("Tên bài học (title) là bắt buộc để xây dựng LessonEvidencePack.");
+    error.code = "EVIDENCE_TITLE_MISSING";
+    throw error;
+  }
 
   let tb = null;
-  if (textbookId && typeof db.getTextbook === "function") {
+  if (typeof db.getTextbook === "function") {
     tb = db.getTextbook(textbookId);
   }
 
-  let grade = Number(lessonInfo.grade);
+  const rawGrade = lessonInfo.grade !== undefined ? lessonInfo.grade : (tb ? tb.grade : undefined);
+  const grade = Number(rawGrade);
   if (!Number.isInteger(grade) || grade < 1 || grade > 12) {
-    grade = (tb && tb.grade) ? Number(tb.grade) : 1;
+    const error = new Error(`Khối lớp không hợp lệ hoặc bị thiếu (${rawGrade}). Không thể tự ý gán lớp 1 cho bài học.`);
+    error.code = "EVIDENCE_GRADE_MISSING";
+    throw error;
   }
 
   const bookSeriesId = lessonInfo.bookSeriesId || (tb && tb.book_series_id) || "";
-  const title = lessonInfo.title || (lessonInfo.catalogLesson && lessonInfo.catalogLesson.title) || "Bài học";
   const lessonPart = lessonInfo.lessonPart || null;
 
   const startPage = Number(lessonInfo.startPage || 1);
@@ -48,14 +77,29 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
     throw new Error(`Khoảng trang không hợp lệ: startPage=${startPage} > endPage=${endPage}`);
   }
 
-  // 1. Fetch understandings from DB
+  const currentRevision = (tb && typeof tb.index_revision === "number") ? tb.index_revision : 0;
+
+  // 1. Fetch understandings from DB (only current revision)
   let storedUnderstandings = [];
   if (typeof db.getPageUnderstandings === "function") {
-    storedUnderstandings = db.getPageUnderstandings(textbookId, startPage, endPage);
+    storedUnderstandings = db.getPageUnderstandings(textbookId, startPage, endPage, {
+      revision: currentRevision
+    });
   }
+
   const understandingByPage = new Map();
+  const packWarnings = [];
+
   for (const row of storedUnderstandings) {
     const pNum = Number(row.page_number);
+    const rowRev = Number(row.textbook_index_revision || 0);
+
+    // Refuse stale understandings from older index revisions
+    if (currentRevision > 0 && rowRev !== currentRevision) {
+      packWarnings.push(`UNDERSTANDING_STALE_PAGE_${pNum}`);
+      continue;
+    }
+
     understandingByPage.set(pNum, row.understanding || row);
   }
 
@@ -80,16 +124,21 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
     const rawP = rawPageByNumber.get(pNum);
     const printedPage = rawP ? (rawP.printed_page_number !== undefined ? rawP.printed_page_number : rawP.printedPageNumber) : null;
     const pageText = rawP ? (rawP.searchable_text || rawP.text_content || rawP.raw_text || "") : "";
+    const pageWarnings = [];
 
     if (!understanding || !understanding.contentBlocks) {
       if (pageText.trim().length > 0) {
         understanding = extractStructuredText(pageText, pNum, {
           printedPageNumber: printedPage,
+          textbookId,
+          textbookIndexRevision: currentRevision,
           extractionMethod: (rawP && rawP.extraction_method) || "native"
         });
       } else {
         understanding = createFallbackPageUnderstanding(pNum, {
           printedPageNumber: printedPage,
+          textbookId,
+          textbookIndexRevision: currentRevision,
           text: ""
         });
       }
@@ -108,7 +157,8 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
       printedPageNumber: printedPage,
       understandingVersion: understanding.schemaVersion || "v1",
       headings: headingsList,
-      textSummary: textSnippet
+      textSummary: textSnippet,
+      warnings: pageWarnings
     });
 
     // Collate exercises
@@ -121,7 +171,8 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
           label: ex.label || "Bài tập",
           prompt: ex.prompt || "",
           subQuestions: Array.isArray(ex.subQuestions) ? ex.subQuestions : [],
-          hasVisual: Boolean(ex.visualDependency)
+          hasVisual: Boolean(ex.visualDependency),
+          visualRefs: Array.isArray(ex.visualRefs) ? ex.visualRefs : []
         });
       }
     }
@@ -149,7 +200,9 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
           type: vis.type || "illustration",
           description: vis.description,
           pedagogicalRole: vis.pedagogicalRole || "supporting_context",
-          labels: Array.isArray(vis.labels) ? vis.labels : []
+          labels: Array.isArray(vis.labels) ? vis.labels : [],
+          bbox: vis.bbox || undefined,
+          confidence: vis.confidence !== undefined ? vis.confidence : undefined
         });
       }
     }
@@ -158,7 +211,7 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
   const rawPack = {
     schemaVersion: "evidence-v1",
     lessonIdentity: {
-      textbookId: String(textbookId || "unassigned"),
+      textbookId: String(textbookId),
       catalogLessonId: String(catalogLessonId),
       subject,
       grade,
@@ -174,6 +227,7 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
     verifiedExercises,
     verifiedReadings,
     verifiedVisuals,
+    warnings: packWarnings,
     corpusHash: "pending"
   };
 

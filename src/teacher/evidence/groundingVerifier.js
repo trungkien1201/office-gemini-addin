@@ -1,69 +1,81 @@
 "use strict";
 
+const { z } = require("zod");
 const { getTeacherAiService } = require("../aiService");
 
+const LlmGroundingVerificationSchema = z.object({
+  isGrounded: z.boolean(),
+  confidence: z.number().min(0).max(1).default(1.0),
+  hallucinations: z.array(z.object({
+    activityId: z.string().optional(),
+    claim: z.string().optional(),
+    reason: z.string().optional()
+  })).default([]),
+  recommendation: z.enum(["ACCEPT", "REVISE", "REJECT"])
+});
+
 /**
- * Normalizes text for evidence matching:
- * lowercase, collapses whitespace, removes soft hyphens and standardizes quotes.
+ * Normalizes text for lenient whitespace/punctuation matching.
  */
-function normalizeForMatching(str) {
-  if (!str || typeof str !== "string") return "";
-  return str
+function normalizeForMatching(text) {
+  if (!text || typeof text !== "string") return "";
+  return text
     .toLowerCase()
-    .replace(/[\u00AD\u200B\u200C\u200D\uFEFF]/g, "")
-    .replace(/[“”"„]/g, "\"")
-    .replace(/[‘’'`]/g, "'")
+    .replace(/[.,\/#!$%\^&\*;:{}=\-_`~()?"'“”‘’]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
 /**
- * Deterministically checks that a lesson plan strictly references evidence
- * present in the LessonEvidencePack.
+ * Deterministically checks that every non-AI activity in the lesson plan references
+ * verifiable text, exercises, or visuals present in the LessonEvidencePack.
+ * Supports sourceType: "text" | "exercise" | "visual" and evidenceId verification.
  * 
- * @param {object} plan - Candidate lesson plan.
+ * @param {object} plan - Generated or draft lesson plan.
  * @param {object} evidencePack - Validated LessonEvidencePackV1.
- * @returns {{ isValid: boolean, fatalErrors: Array<{code: string, message: string}>, warnings: Array<{code: string, message: string}> }}
+ * @returns {{ isValid: boolean, fatalErrors: Array<object>, warnings: Array<object> }}
  */
 function verifyDeterministicGrounding(plan, evidencePack) {
   const fatalErrors = [];
   const warnings = [];
 
-  if (!plan || typeof plan !== "object") {
-    return {
-      isValid: false,
-      fatalErrors: [{ code: "INVALID_PLAN", message: "Giáo án không hợp lệ." }],
-      warnings: []
-    };
+  if (!plan || !plan.activities || !Array.isArray(plan.activities)) {
+    fatalErrors.push({
+      code: "PLAN_ACTIVITIES_MISSING",
+      message: "Kế hoạch bài dạy không chứa danh sách hoạt động hợp lệ."
+    });
+    return { isValid: false, fatalErrors, warnings };
   }
 
   if (!evidencePack || !evidencePack.pageRange) {
-    return {
-      isValid: false,
-      fatalErrors: [{ code: "INVALID_EVIDENCE_PACK", message: "Tập hợp chứng cứ SGK không hợp lệ." }],
-      warnings: []
-    };
+    fatalErrors.push({
+      code: "EVIDENCE_PACK_INVALID",
+      message: "Tập hợp chứng cứ SGK (LessonEvidencePack) không hợp lệ hoặc thiếu thông tin trang."
+    });
+    return { isValid: false, fatalErrors, warnings };
   }
 
   const { startPage, endPage } = evidencePack.pageRange;
-  const activities = Array.isArray(plan.activities) ? plan.activities : [];
 
-  // Build searchable text indices from evidence pack
   const normalizedReadings = (evidencePack.verifiedReadings || []).map(r => ({
+    id: r.id,
     page: r.pageNumber,
     norm: normalizeForMatching(r.text)
   }));
 
   const normalizedExercises = (evidencePack.verifiedExercises || []).map(e => ({
+    id: e.id,
     page: e.pageNumber,
     norm: normalizeForMatching(`${e.label} ${e.prompt} ${(e.subQuestions || []).join(" ")}`)
   }));
 
   const normalizedVisuals = (evidencePack.verifiedVisuals || []).map(v => ({
+    id: v.id,
     page: v.pageNumber,
     norm: normalizeForMatching(`${v.description} ${(v.labels || []).join(" ")}`)
   }));
 
+  const activities = plan.activities;
   let coreGroundedCount = 0;
 
   for (let i = 0; i < activities.length; i++) {
@@ -96,29 +108,69 @@ function verifyDeterministicGrounding(plan, evidencePack) {
           continue;
         }
 
+        const sourceType = ref.sourceType || "text";
+        const evidenceId = ref.evidenceId || null;
         const evidence = ref.evidence || ref.quote || "";
-        const normEvidence = normalizeForMatching(evidence);
 
-        if (!normEvidence || normEvidence.length < 2) {
-          fatalErrors.push({
-            code: "EMPTY_EVIDENCE",
-            message: `Hoạt động '${act.name || actId}' trích dẫn trang ${pPage} có nội dung bằng chứng rỗng.`
-          });
-          continue;
-        }
+        if (sourceType === "visual" || (evidenceId && String(evidenceId).startsWith("vis_"))) {
+          let matchedVisual = null;
+          if (evidenceId) {
+            matchedVisual = (evidencePack.verifiedVisuals || []).find(v => v.id === evidenceId && v.pageNumber === pPage);
+          }
+          if (!matchedVisual && evidence) {
+            const normEvidence = normalizeForMatching(evidence);
+            matchedVisual = normalizedVisuals.find(v => v.page === pPage && v.norm.includes(normEvidence));
+          }
 
-        // Match against readings, exercises, or visuals on that page
-        const matchReading = normalizedReadings.some(r => r.page === pPage && r.norm.includes(normEvidence));
-        const matchExercise = normalizedExercises.some(e => e.page === pPage && e.norm.includes(normEvidence));
-        const matchVisual = normalizedVisuals.some(v => v.page === pPage && v.norm.includes(normEvidence));
+          if (matchedVisual) {
+            actHasValidRef = true;
+          } else {
+            fatalErrors.push({
+              code: "VISUAL_EVIDENCE_NOT_FOUND",
+              message: `Yếu tố trực quan '${evidenceId || evidence}' không tìm thấy trong danh mục hình ảnh đã xác thực ở trang ${pPage}.`
+            });
+          }
+        } else if (sourceType === "exercise" || (evidenceId && String(evidenceId).startsWith("ex_"))) {
+          let matchedEx = null;
+          if (evidenceId) {
+            matchedEx = (evidencePack.verifiedExercises || []).find(e => e.id === evidenceId && e.pageNumber === pPage);
+          }
+          if (!matchedEx && evidence) {
+            const normEvidence = normalizeForMatching(evidence);
+            matchedEx = normalizedExercises.find(e => e.page === pPage && e.norm.includes(normEvidence));
+          }
 
-        if (matchReading || matchExercise || matchVisual) {
-          actHasValidRef = true;
+          if (matchedEx) {
+            actHasValidRef = true;
+          } else {
+            fatalErrors.push({
+              code: "EXERCISE_EVIDENCE_NOT_FOUND",
+              message: `Bài tập '${evidenceId || evidence}' không tìm thấy trong danh mục bài tập đã xác thực ở trang ${pPage}.`
+            });
+          }
         } else {
-          fatalErrors.push({
-            code: "EVIDENCE_NOT_FOUND_IN_PAGE",
-            message: `Trích dẫn "${evidence}" ở trang ${pPage} không tìm thấy trong ngữ liệu SGK đã bóc tách.`
-          });
+          const normEvidence = normalizeForMatching(evidence);
+
+          if (!normEvidence || normEvidence.length < 2) {
+            fatalErrors.push({
+              code: "EMPTY_EVIDENCE",
+              message: `Hoạt động '${act.name || actId}' trích dẫn trang ${pPage} có nội dung bằng chứng rỗng.`
+            });
+            continue;
+          }
+
+          const matchReading = normalizedReadings.some(r => r.page === pPage && r.norm.includes(normEvidence));
+          const matchExercise = normalizedExercises.some(e => e.page === pPage && e.norm.includes(normEvidence));
+          const matchVisual = normalizedVisuals.some(v => v.page === pPage && v.norm.includes(normEvidence));
+
+          if (matchReading || matchExercise || matchVisual) {
+            actHasValidRef = true;
+          } else {
+            fatalErrors.push({
+              code: "EVIDENCE_NOT_FOUND_IN_PAGE",
+              message: `Trích dẫn "${evidence}" ở trang ${pPage} không tìm thấy trong ngữ liệu SGK đã bóc tách.`
+            });
+          }
         }
       }
 
@@ -144,11 +196,12 @@ function verifyDeterministicGrounding(plan, evidencePack) {
 
 /**
  * Performs an LLM verification pass checking for hallucinations not present in LessonEvidencePack.
+ * Strict fail-closed: malformed or schema-violating outputs return verificationFailed: true and REVIEW.
  * 
  * @param {object} plan - Candidate lesson plan.
  * @param {object} evidencePack - Validated LessonEvidencePackV1.
  * @param {object} options - AI call options or mocks.
- * @returns {Promise<{ isGrounded: boolean, hallucinations: Array<object>, recommendation: string }>}
+ * @returns {Promise<{ isGrounded: boolean, confidence: number, hallucinations: Array<object>, recommendation: string, verificationFailed?: boolean, code?: string }>}
  */
 async function verifyLlmGrounding(plan, evidencePack, options = {}) {
   const prompt = `
@@ -170,7 +223,7 @@ ${JSON.stringify(plan.activities, null, 2)}
 
 YÊU CẦU:
 Kiểm tra xem giáo án có tự bịa ra bài tập không có trong SGK, bịa thêm thơ/văn bản không có trong SGK hay không.
-Trả về kết quả định dạng JSON:
+Trích xuất kết quả dưới dạng JSON:
 {
   "isGrounded": true | false,
   "confidence": number (0.0 đến 1.0),
@@ -184,39 +237,60 @@ Trả về kết quả định dạng JSON:
   const systemInstruction = "Bạn là kiểm định viên đối chiếu SGK GDPT 2018. Luôn xuất JSON chính xác.";
 
   let rawAiText = "";
-  if (options.mockAiResponse) {
-    rawAiText = typeof options.mockAiResponse === "function"
-      ? await options.mockAiResponse(prompt, plan, evidencePack)
-      : options.mockAiResponse;
-  } else {
-    const aiClient = options.aiClient || getTeacherAiService();
-    rawAiText = await aiClient.callAi(prompt, systemInstruction, options);
+  try {
+    if (options.mockAiResponse) {
+      rawAiText = typeof options.mockAiResponse === "function"
+        ? await options.mockAiResponse(prompt, plan, evidencePack)
+        : options.mockAiResponse;
+    } else {
+      const aiClient = options.aiClient || getTeacherAiService();
+      rawAiText = await aiClient.callAi(prompt, systemInstruction, options);
+    }
+  } catch (callErr) {
+    return {
+      isGrounded: false,
+      confidence: 0,
+      verificationFailed: true,
+      code: "GROUNDING_VERIFIER_CALL_FAILED",
+      hallucinations: [{ claim: "AI Call", reason: callErr.message }],
+      recommendation: "REVIEW"
+    };
   }
 
   let parsed = null;
   try {
-    const clean = rawAiText.replace(/```(?:json)?/gi, "").trim();
+    const clean = String(rawAiText || "").replace(/```(?:json)?/gi, "").trim();
     parsed = JSON.parse(clean);
   } catch (_) {
     parsed = null;
   }
 
-  if (parsed && typeof parsed === "object" && typeof parsed.isGrounded === "boolean") {
-    return {
-      isGrounded: parsed.isGrounded,
-      hallucinations: Array.isArray(parsed.hallucinations) ? parsed.hallucinations : [],
-      recommendation: parsed.recommendation || (parsed.isGrounded ? "ACCEPT" : "REJECT")
-    };
+  if (parsed && typeof parsed === "object") {
+    const validation = LlmGroundingVerificationSchema.safeParse(parsed);
+    if (validation.success) {
+      return {
+        isGrounded: validation.data.isGrounded,
+        confidence: validation.data.confidence,
+        hallucinations: validation.data.hallucinations,
+        recommendation: validation.data.recommendation,
+        verificationFailed: false
+      };
+    }
   }
 
+  // Strict Fail-closed: Never approve when verifier response is malformed or invalid
   return {
-    isGrounded: true,
-    hallucinations: [],
-    recommendation: "ACCEPT"
+    isGrounded: false,
+    confidence: 0,
+    verificationFailed: true,
+    code: "GROUNDING_VERIFIER_INVALID_RESPONSE",
+    hallucinations: [{ claim: "Verifier Output", reason: "Phản hồi JSON của AI kiểm định viên không hợp lệ hoặc sai cấu trúc." }],
+    recommendation: "REVIEW"
   };
 }
 
 module.exports = {
+  LlmGroundingVerificationSchema,
   normalizeForMatching,
   verifyDeterministicGrounding,
   verifyLlmGrounding

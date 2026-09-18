@@ -123,6 +123,25 @@ class JobQueue extends EventEmitter {
       this.cancelledJobs.delete(jobId);
     }
   }
+
+  /**
+   * Helper to await completion, failure, or cancellation of a queued job.
+   * @param {string} jobId
+   * @param {number} timeoutMs
+   * @returns {Promise<object>} Finished job record from database
+   */
+  async waitForJob(jobId, timeoutMs = 15000) {
+    const db = this.getDb();
+    const startTime = Date.now();
+    while (Date.now() - startTime < timeoutMs) {
+      const job = db.getJob(jobId);
+      if (job && (job.status === "completed" || job.status === "failed" || job.status === "cancelled")) {
+        return job;
+      }
+      await new Promise(r => setTimeout(r, 50));
+    }
+    throw new Error(`Timed out waiting for job ${jobId} after ${timeoutMs}ms`);
+  }
 }
 
 let defaultQueue = null;

@@ -25,7 +25,8 @@ const EvidencePageItemSchema = z.object({
   printedPageNumber: z.number().int().nullable().optional(),
   understandingVersion: z.string().default("v1"),
   headings: z.array(z.string()).default([]),
-  textSummary: z.string().default("")
+  textSummary: z.string().default(""),
+  warnings: z.array(z.string()).default([])
 });
 
 const VerifiedExerciseSchema = z.object({
@@ -34,7 +35,8 @@ const VerifiedExerciseSchema = z.object({
   label: z.string().min(1),
   prompt: z.string().min(1),
   subQuestions: z.array(z.string()).default([]),
-  hasVisual: z.boolean().default(false)
+  hasVisual: z.boolean().default(false),
+  visualRefs: z.array(z.string()).default([])
 });
 
 const VerifiedReadingSchema = z.object({
@@ -50,7 +52,14 @@ const VerifiedVisualSchema = z.object({
   type: z.string().default("illustration"),
   description: z.string().min(1),
   pedagogicalRole: z.string().default("supporting_context"),
-  labels: z.array(z.string()).default([])
+  labels: z.array(z.string()).default([]),
+  bbox: z.object({
+    x: z.number(),
+    y: z.number(),
+    width: z.number(),
+    height: z.number()
+  }).optional(),
+  confidence: z.number().min(0).max(1).optional()
 });
 
 const LessonEvidencePackV1Schema = z.object({
@@ -61,6 +70,7 @@ const LessonEvidencePackV1Schema = z.object({
   verifiedExercises: z.array(VerifiedExerciseSchema).default([]),
   verifiedReadings: z.array(VerifiedReadingSchema).default([]),
   verifiedVisuals: z.array(VerifiedVisualSchema).default([]),
+  warnings: z.array(z.string()).default([]),
   corpusHash: z.string().min(1, { message: "Mã băm ngữ liệu (corpusHash) không được để trống" })
 });
 

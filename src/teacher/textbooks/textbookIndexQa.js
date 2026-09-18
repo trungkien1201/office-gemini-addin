@@ -104,6 +104,18 @@ class TextbookIndexQA {
         code: "NO_USABLE_TEXT",
         message: `Không trích xuất được văn bản usable từ SGK (không trang nào đạt tối thiểu ${minChars} ký tự).`
       });
+
+      const hasOcrUnavailable = pages.some(p => {
+        let meta = {};
+        try { meta = typeof p.metadata_json === "string" ? JSON.parse(p.metadata_json) : (p.metadata_json || {}); } catch (_) {}
+        return (meta.warnings || []).includes("OCR_UNAVAILABLE");
+      });
+      if (hasOcrUnavailable) {
+        fatalErrors.push({
+          code: "SCANNED_PDF_OCR_UNAVAILABLE",
+          message: "SGK này là PDF scan/ảnh và cần OCR để đọc chữ, nhưng dịch vụ OCR hiện chưa khả dụng."
+        });
+      }
     } else if (pages.length > 0 && (emptyCount / pages.length) > (options.maxEmptyPageRatio || DEFAULT_QA_THRESHOLDS.maxEmptyPageRatioForWarning)) {
       // Section IV: Quality threshold warning
       warnings.push({
@@ -172,6 +184,17 @@ class TextbookIndexQA {
         code: "NO_USABLE_TEXT",
         message: `Không trích xuất được văn bản usable từ SGK (không trang nào đạt tối thiểu ${minChars} ký tự).`
       });
+
+      const hasOcrUnavailable = stagedPages.some(p => {
+        const meta = p.metadata || {};
+        return (meta.warnings || []).includes("OCR_UNAVAILABLE");
+      });
+      if (hasOcrUnavailable) {
+        fatalErrors.push({
+          code: "SCANNED_PDF_OCR_UNAVAILABLE",
+          message: "SGK này là PDF scan/ảnh và cần OCR để đọc chữ, nhưng dịch vụ OCR hiện chưa khả dụng."
+        });
+      }
     }
 
     return {

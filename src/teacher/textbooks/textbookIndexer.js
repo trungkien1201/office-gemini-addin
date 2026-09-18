@@ -328,8 +328,14 @@ class TextbookIndexer {
         index_completed_at: completedAt,
         indexer_version: INDEXER_VERSION,
         index_revision: nextRev,
+        understanding_status: "pending",
         index_error: null
       });
+
+      // Invalidate previous understanding records on successful reindex
+      if (typeof this.db.deletePageUnderstandings === "function") {
+        this.db.deletePageUnderstandings(textbookId);
+      }
 
       progressCallback(100, `Hoàn thành index ${pageCount} trang SGK.`);
 

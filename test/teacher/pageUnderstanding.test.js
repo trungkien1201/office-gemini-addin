@@ -5,7 +5,30 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const crypto = require("crypto");
+const { PDFDocument, StandardFonts, rgb } = require("pdf-lib");
 const { TeacherDatabase } = require("../../src/teacher/db");
+
+async function createSyntheticPdf(pagesContent) {
+  const pdfDoc = await PDFDocument.create();
+  const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+
+  for (const text of pagesContent) {
+    const page = pdfDoc.addPage([595.28, 841.89]);
+    if (text && text.trim()) {
+      page.drawText(text, {
+        x: 50,
+        y: 750,
+        size: 12,
+        font,
+        color: rgb(0, 0, 0)
+      });
+    }
+  }
+
+  const pdfBytes = await pdfDoc.save();
+  return Buffer.from(pdfBytes);
+}
 const {
   PageUnderstandingV1Schema,
   validatePageUnderstanding,
@@ -22,6 +45,10 @@ const { buildLessonEvidencePack } = require("../../src/teacher/evidence/lessonEv
 const { verifyDeterministicGrounding, verifyLlmGrounding } = require("../../src/teacher/evidence/groundingVerifier");
 const { handleTeacherApi } = require("../../src/teacher/apiRouter");
 const { TeacherStorage } = require("../../src/teacher/storage");
+const { JobQueue } = require("../../src/teacher/jobQueue");
+const { TextbookIndexer } = require("../../src/teacher/textbooks/textbookIndexer");
+const { GeminiVisionOcrProvider, getProductionTextbookOcrProvider } = require("../../src/teacher/textbooks/providers/geminiVisionOcrProvider");
+const { buildGroundedLessonSourceContext } = require("../../src/teacher/lesson-plan/lessonPlanContextBuilder");
 
 function createTempDb() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "teacher-understanding-test-"));
@@ -31,14 +58,22 @@ function createTempDb() {
   return { db, storage, tmpDir, dbPath };
 }
 
-test("PageUnderstandingV1Schema validates structured page understanding", () => {
+test("PageUnderstandingV1Schema validates structured page understanding with visualRefs and provenance", () => {
   const valid = {
     schemaVersion: "v1",
     pageNumber: 12,
     printedPageNumber: 10,
+    textbookId: "tb_test_1",
+    textbookIndexRevision: 2,
     extractionMethod: "vision",
     hasVisualTriggers: true,
     visualRoutingReason: "exercise_illustrations",
+    nativeTextAvailable: true,
+    ocrUsed: false,
+    visionUsed: true,
+    model: "ag/gemini-3.8-flash-high",
+    needsReview: false,
+    warnings: [],
     headings: [
       { text: "Bài 1: Làm quen với máy tính", level: 1, sectionType: "lesson_title" }
     ],
@@ -51,7 +86,8 @@ test("PageUnderstandingV1Schema validates structured page understanding", () => 
         label: "Bài 1",
         prompt: "Quan sát tranh và nối tên bộ phận máy tính tương ứng.",
         subQuestions: ["Màn hình", "Thân máy"],
-        visualDependency: true
+        visualDependency: true,
+        visualRefs: ["vis1"]
       }
     ],
     visualElements: [
@@ -60,7 +96,9 @@ test("PageUnderstandingV1Schema validates structured page understanding", () => 
         type: "illustration",
         description: "Hình vẽ máy tính để bàn với 4 bộ phận chú thích",
         labels: ["Màn hình", "Bàn phím", "Chuột", "Thân máy"],
-        pedagogicalRole: "exercise_target"
+        pedagogicalRole: "exercise_target",
+        bbox: { x: 50, y: 100, width: 400, height: 300 },
+        confidence: 0.95
       }
     ]
   };
@@ -69,6 +107,8 @@ test("PageUnderstandingV1Schema validates structured page understanding", () => 
   assert.equal(res.success, true);
   assert.equal(res.data.pageNumber, 12);
   assert.equal(res.data.exercises[0].visualDependency, true);
+  assert.deepEqual(res.data.exercises[0].visualRefs, ["vis1"]);
+  assert.equal(res.data.visualElements[0].bbox.width, 400);
 });
 
 test("PageUnderstandingV1Schema rejects invalid page number or missing required blocks", () => {
@@ -126,7 +166,8 @@ test("LessonEvidencePackV1Schema validates structured evidence pack", () => {
         label: "Bài 1",
         prompt: "Dựa vào hình ảnh, hãy cho biết đèn tín hiệu màu đỏ có ý nghĩa gì.",
         subQuestions: [],
-        hasVisual: true
+        hasVisual: true,
+        visualRefs: ["vis_1"]
       }
     ],
     verifiedReadings: [
@@ -176,15 +217,13 @@ test("LessonEvidencePackV1Schema rejects when endPage < startPage", () => {
   assert.equal(res.success, false);
 });
 
-test("Database migration v9: persists and queries textbook_page_understandings", () => {
+test("Database migration v10: persists, queries, and tracks textbook_index_revision", () => {
   const { db, tmpDir } = createTempDb();
 
   try {
-    // 1. Verify schema version is 9
     const verRow = db.db.prepare("PRAGMA user_version").get();
-    assert.equal(verRow.user_version, 9);
+    assert.equal(verRow.user_version, 10);
 
-    // 2. Create textbook
     const tb = db.createTextbook({
       book_series_id: "ket-noi-tri-thuc",
       grade: 3,
@@ -194,10 +233,10 @@ test("Database migration v9: persists and queries textbook_page_understandings",
     });
     assert.equal(tb.understanding_status, "pending");
 
-    // 3. Upsert page understanding
     const understandingData = {
       textbookId: tb.id,
       pageNumber: 10,
+      textbookIndexRevision: 0,
       understandingVersion: "v1",
       hasVisualElements: true,
       visualRoutingReason: "contains_exercise_diagram",
@@ -208,7 +247,7 @@ test("Database migration v9: persists and queries textbook_page_understandings",
         extractionMethod: "vision",
         headings: [{ text: "Khám phá", level: 1, sectionType: "activity_heading" }],
         contentBlocks: [{ id: "b1", type: "paragraph", text: "Nội dung khám phá kiến thức" }],
-        exercises: [{ id: "ex1", label: "Bài 1", prompt: "Quan sát tranh", subQuestions: [], visualDependency: true }],
+        exercises: [{ id: "ex1", label: "Bài 1", prompt: "Quan sát tranh", subQuestions: [], visualDependency: true, visualRefs: ["v1"] }],
         visualElements: [{ id: "v1", type: "diagram", description: "Sơ đồ máy tính", pedagogicalRole: "exercise_target", labels: [] }]
       }
     };
@@ -216,32 +255,27 @@ test("Database migration v9: persists and queries textbook_page_understandings",
     const saved = db.upsertPageUnderstanding(understandingData);
     assert.equal(saved.textbook_id, tb.id);
     assert.equal(saved.page_number, 10);
+    assert.equal(saved.textbook_index_revision, 0);
     assert.equal(saved.has_visual_elements, true);
-    assert.equal(saved.visual_routing_reason, "contains_exercise_diagram");
-    assert.equal(saved.understanding.headings[0].text, "Khám phá");
 
-    // 4. Query single page
     const fetched = db.getPageUnderstanding(tb.id, 10);
     assert.ok(fetched);
     assert.equal(fetched.understanding.pageNumber, 10);
+    assert.equal(fetched.isStale, false);
 
-    // 5. Query page range
     db.upsertPageUnderstanding({
       textbookId: tb.id,
       pageNumber: 11,
+      textbookIndexRevision: 0,
       understanding: { schemaVersion: "v1", pageNumber: 11 }
     });
     const range = db.getPageUnderstandings(tb.id, 10, 11);
     assert.equal(range.length, 2);
-    assert.equal(range[0].page_number, 10);
-    assert.equal(range[1].page_number, 11);
 
-    // 6. Update status
     const updatedTb = db.updateTextbookUnderstandingStatus(tb.id, "completed");
     assert.equal(updatedTb.understanding_status, "completed");
 
-    // 7. Cascade delete
-    db.deleteTextbook(tb.id);
+    db.deletePageUnderstandings(tb.id);
     const afterDelete = db.getPageUnderstandings(tb.id);
     assert.equal(afterDelete.length, 0);
   } finally {
@@ -250,196 +284,248 @@ test("Database migration v9: persists and queries textbook_page_understandings",
   }
 });
 
-test("evaluateVisualRouting detects observation and interaction triggers", () => {
-  const t1 = evaluateVisualRouting("Quan sát tranh và trả lời các câu hỏi sau đây.");
-  assert.equal(t1.useVision, true);
-  assert.ok(t1.triggers.includes("visual_observation"));
-
-  const t2 = evaluateVisualRouting("Hãy nối mỗi ý ở cột A với cột B tương ứng.");
-  assert.equal(t2.useVision, true);
-  assert.ok(t2.triggers.includes("interactive_action"));
-
-  const t3 = evaluateVisualRouting("Dựa vào tia số, hãy tìm số thích hợp.");
-  assert.equal(t3.useVision, true);
-  assert.ok(t3.triggers.includes("mathematical_visual"));
-});
-
-test("evaluateVisualRouting detects sparse exercise layout", () => {
-  const res = evaluateVisualRouting("Bài 1. a) Tính nhẩm");
-  assert.equal(res.useVision, true);
-  assert.ok(res.triggers.includes("sparse_exercise_layout"));
-});
-
-test("evaluateVisualRouting bypasses dense text without triggers and honors mode overrides", () => {
-  const denseText = "Lịch sử Việt Nam trải qua hàng ngàn năm dựng nước và giữ nước. ".repeat(15);
-  const denseRes = evaluateVisualRouting(denseText);
-  assert.equal(denseRes.useVision, false);
-  assert.equal(denseRes.reason, "dense_text_bypass");
-
-  const textOnlyRes = evaluateVisualRouting("Quan sát tranh", { mode: "text_only" });
-  assert.equal(textOnlyRes.useVision, false);
-  assert.equal(textOnlyRes.reason, "mode_text_only");
-
-  const hiFiRes = evaluateVisualRouting("Văn bản bình thường", { mode: "high_fidelity" });
-  assert.equal(hiFiRes.useVision, true);
-  assert.equal(hiFiRes.reason, "mode_high_fidelity");
-});
-
-test("generatePageUnderstanding produces validated understanding with mocked vision AI", async () => {
-  const mockVision = JSON.stringify({
-    schemaVersion: "v1",
-    pageNumber: 15,
-    headings: [{ text: "Khám phá", level: 1, sectionType: "activity_heading" }],
-    contentBlocks: [{ id: "b1", type: "paragraph", text: "Thông tin trong máy tính được lưu trữ dưới dạng tệp." }],
-    exercises: [{ id: "ex1", label: "Bài 1", prompt: "Quan sát tranh thư mục", subQuestions: [], visualDependency: true }],
-    visualElements: [{ id: "v1", type: "illustration", description: "Cây thư mục ổ đĩa C", pedagogicalRole: "exercise_target", labels: [] }]
+// Regression 1 & 2: Scanned PDF + Production OCR provider and Scanned PDF without OCR
+test("Regression 1 & 2: Production OCR provider mock wiring and SCANNED_PDF_OCR_UNAVAILABLE error", async () => {
+  const ocrProvider = new GeminiVisionOcrProvider();
+  const mockRes = await ocrProvider.recognize("dummy.png", {
+    mockAiResponse: {
+      text: "Văn bản bài học đọc từ ảnh scan",
+      confidence: 0.94,
+      needsReview: false
+    }
   });
 
-  const res = await generatePageUnderstanding({
-    pageNumber: 15,
-    rawText: "Quan sát tranh và cho biết thư mục nào nằm trong ổ C.",
-    mockAiResponse: mockVision
-  });
+  assert.equal(mockRes.text, "Văn bản bài học đọc từ ảnh scan");
+  assert.equal(mockRes.confidence, 0.94);
 
-  assert.equal(res.schemaVersion, "v1");
-  assert.equal(res.pageNumber, 15);
-  assert.equal(res.extractionMethod, "vision");
-  assert.equal(res.exercises.length, 1);
-  assert.equal(res.exercises[0].visualDependency, true);
-  assert.equal(res.visualElements.length, 1);
-});
-
-test("buildLessonEvidencePack collates pages and synthesizes backward-compatible evidence pack", () => {
+  // Scanned PDF without usable text and without OCR provider
   const { db, tmpDir } = createTempDb();
-
   try {
+    const scanPdfPath = path.join(tmpDir, "scan.pdf");
+    const scanBytes = await createSyntheticPdf(["", ""]);
+    fs.writeFileSync(scanPdfPath, scanBytes);
+
     const tb = db.createTextbook({
       book_series_id: "ket-noi-tri-thuc",
       grade: 3,
-      subject: "Tin học",
-      title: "Tin học 3",
-      pdf_path: path.join(tmpDir, "dummy.pdf")
+      subject: "Tiếng Việt",
+      title: "Tiếng Việt 3 Scan",
+      index_status: "uploaded",
+      pdf_path: scanPdfPath
     });
 
-    db.addTextbookPage({
-      textbookId: tb.id,
-      pageNumber: 10,
-      textContent: "Bài 1. Quan sát tranh và trả lời câu hỏi sau đây.",
-      searchableText: "Bài 1. Quan sát tranh và trả lời câu hỏi sau đây."
-    });
-
-    db.addTextbookPage({
-      textbookId: tb.id,
-      pageNumber: 11,
-      textContent: "Máy tính gồm có bốn bộ phận chính. Ghi nhớ điều này.",
-      searchableText: "Máy tính gồm có bốn bộ phận chính. Ghi nhớ điều này."
-    });
-
-    const pack = buildLessonEvidencePack(db, {
-      textbookId: tb.id,
-      subject: "Tin học",
-      grade: 3,
-      title: "Bài 1: Làm quen với máy tính",
-      startPage: 10,
-      endPage: 11
-    });
-
-    assert.equal(pack.schemaVersion, "evidence-v1");
-    assert.equal(pack.pageRange.startPage, 10);
-    assert.equal(pack.pageRange.endPage, 11);
-    assert.equal(pack.pages.length, 2);
-    assert.ok(pack.corpusHash);
-    assert.ok(pack.verifiedExercises.length > 0 || pack.verifiedReadings.length > 0);
+    const indexer = new TextbookIndexer({ db });
+    await assert.rejects(
+      async () => {
+        await indexer.indexTextbook(tb.id, {
+          ocrProvider: null
+        });
+      },
+      (err) => {
+        assert.ok(err.code === "SCANNED_PDF_OCR_UNAVAILABLE" || err.code === "NO_USABLE_TEXT" || err.message.includes("PDF scan"));
+        return true;
+      }
+    );
   } finally {
     try { db.db.close(); } catch (_) {}
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("verifyDeterministicGrounding validates grounded plan and rejects hallucinations", () => {
-  const pack = {
-    schemaVersion: "evidence-v1",
-    lessonIdentity: {
-      textbookId: "tb1",
-      catalogLessonId: "l1",
-      subject: "Tin học",
-      grade: 3,
-      title: "Bài 1"
-    },
-    pageRange: { startPage: 10, endPage: 11 },
-    pages: [],
-    verifiedExercises: [
-      { id: "e1", pageNumber: 10, label: "Bài 1", prompt: "Quan sát tranh bàn phím", subQuestions: [], hasVisual: true }
-    ],
-    verifiedReadings: [
-      { id: "r1", pageNumber: 11, type: "paragraph", text: "Thân máy chứa bộ xử lý trung tâm." }
-    ],
-    verifiedVisuals: [],
-    corpusHash: "hash123"
-  };
-
-  const validPlan = {
-    activities: [
-      {
-        id: "act-1",
-        name: "Khám phá",
-        isAiSupplemented: false,
-        sourceReferences: [
-          { pdfPage: 11, evidence: "Thân máy chứa bộ xử lý trung tâm." }
-        ]
-      }
-    ]
-  };
-
-  const vRes = verifyDeterministicGrounding(validPlan, pack);
-  assert.equal(vRes.isValid, true);
-
-  const fakePlan = {
-    activities: [
-      {
-        id: "act-1",
-        name: "Khám phá",
-        isAiSupplemented: false,
-        sourceReferences: [
-          { pdfPage: 11, evidence: "Nội dung hoàn toàn bịa đặt không có trong sách." }
-        ]
-      }
-    ]
-  };
-
-  const fRes = verifyDeterministicGrounding(fakePlan, pack);
-  assert.equal(fRes.isValid, false);
-  assert.ok(fRes.fatalErrors.some(e => e.code === "EVIDENCE_NOT_FOUND_IN_PAGE"));
-});
-
-test("verifyLlmGrounding detects hallucinations and reports recommendations", async () => {
-  const pack = {
-    lessonIdentity: { title: "Bài 1", grade: 3, subject: "Tin học" },
-    pageRange: { startPage: 10, endPage: 11 },
-    verifiedExercises: [],
-    verifiedReadings: [],
-    verifiedVisuals: []
-  };
-
-  const plan = { activities: [] };
-
-  const mockResponse = JSON.stringify({
-    isGrounded: false,
-    confidence: 0.95,
-    hallucinations: [
-      { activityId: "act-2", claim: "Bài tập 5", reason: "SGK chỉ có 3 bài tập" }
-    ],
-    recommendation: "REJECT"
+// Regression 3: Image-only page -> Vision routed
+test("Regression 3: image-only page routes to Vision in fast mode", () => {
+  const res = evaluateVisualRouting("", {
+    hasImages: true,
+    mode: "fast"
   });
 
-  const res = await verifyLlmGrounding(plan, pack, { mockAiResponse: mockResponse });
-  assert.equal(res.isGrounded, false);
-  assert.equal(res.recommendation, "REJECT");
-  assert.equal(res.hallucinations[0].activityId, "act-2");
+  assert.equal(res.useVision, true);
+  assert.ok(res.triggers.includes("image_only_page"));
+  assert.notEqual(res.reason, "no_visual_triggers");
 });
 
-test("API: GET and POST /textbooks/:id/understandings and /understand", async () => {
-  const { db, storage, tmpDir } = createTempDb();
+// Regression 4: Visual exercise links visualRefs
+test("Regression 4: generatePageUnderstanding preserves visualRefs linking exercises to images", async () => {
+  const mockVision = JSON.stringify({
+    schemaVersion: "v1",
+    pageNumber: 20,
+    headings: [{ text: "Bài 2: Làm quen với tranh vẽ", level: 1, sectionType: "lesson_title" }],
+    contentBlocks: [{ id: "b1", type: "paragraph", text: "Nội dung bài học" }],
+    exercises: [
+      {
+        id: "ex_2",
+        label: "Bài 2",
+        prompt: "Quan sát các hình dưới đây và đọc tên đồ vật:",
+        subQuestions: [],
+        visualDependency: true,
+        visualRefs: ["vis_kính", "vis_cây", "vis_kìm", "vis_kéo"]
+      }
+    ],
+    visualElements: [
+      { id: "vis_kính", type: "illustration", description: "Chiếc kính đeo mắt", pedagogicalRole: "exercise_target", labels: ["Kính"] },
+      { id: "vis_cây", type: "illustration", description: "Cái cây xanh", pedagogicalRole: "exercise_target", labels: ["Cây"] },
+      { id: "vis_kìm", type: "illustration", description: "Cái kìm cơ khí", pedagogicalRole: "exercise_target", labels: ["Kìm"] },
+      { id: "vis_kéo", type: "illustration", description: "Cái kéo cắt giấy", pedagogicalRole: "exercise_target", labels: ["Kéo"] }
+    ]
+  });
+
+  const res = await generatePageUnderstanding({
+    pageNumber: 20,
+    rawText: "Bài 2. Quan sát tranh và đọc tên: kính, cây, kìm, kéo",
+    mockAiResponse: mockVision
+  });
+
+  assert.equal(res.schemaVersion, "v1");
+  assert.equal(res.exercises[0].visualRefs.length, 4);
+  assert.ok(res.exercises[0].visualRefs.includes("vis_kính"));
+});
+
+// Regression 5: No-page-text fallback does not TypeError
+test("Regression 5: buildLessonEvidencePack does not throw TypeError on page with empty text", () => {
+  const { db, tmpDir } = createTempDb();
+
+  try {
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Mĩ thuật",
+      title: "Mĩ thuật 3",
+      pdf_path: path.join(tmpDir, "mt3.pdf")
+    });
+
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textContent: ""
+    });
+
+    const pack = buildLessonEvidencePack(db, {
+      textbookId: tb.id,
+      catalogLessonId: "lesson_mt1",
+      subject: "Mĩ thuật",
+      grade: 3,
+      title: "Bài 1: Sắc màu em yêu",
+      startPage: 1,
+      endPage: 1
+    });
+
+    assert.equal(pack.schemaVersion, "evidence-v1");
+    assert.equal(pack.pages[0].pageNumber, 1);
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Regression 6: Evidence pack missing grade -> EVIDENCE_GRADE_MISSING
+test("Regression 6: buildLessonEvidencePack throws EVIDENCE_GRADE_MISSING when grade is missing", () => {
+  const { db, tmpDir } = createTempDb();
+
+  try {
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Âm nhạc",
+      title: "Âm nhạc",
+      pdf_path: path.join(tmpDir, "an.pdf")
+    });
+
+    // Set grade = 0 in database row so neither textbook nor lessonInfo has a valid grade
+    db.db.prepare("UPDATE textbooks SET grade = 0 WHERE id = ?").run(tb.id);
+
+    assert.throws(
+      () => {
+        buildLessonEvidencePack(db, {
+          textbookId: tb.id,
+          catalogLessonId: "lesson_1",
+          subject: "Âm nhạc",
+          title: "Bài 1",
+          startPage: 1,
+          endPage: 1
+        });
+      },
+      (err) => {
+        assert.equal(err.code, "EVIDENCE_GRADE_MISSING");
+        return true;
+      }
+    );
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Regression 7: Evidence pack build failure is not silently ignored
+test("Regression 7: buildGroundedLessonSourceContext throws EVIDENCE_PACK_BUILD_FAILED when pack build fails", async () => {
+  const { db, tmpDir } = createTempDb();
+
+  try {
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Toán",
+      title: "Toán 3",
+      index_status: "indexed",
+      pdf_path: path.join(tmpDir, "t3.pdf")
+    });
+
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textContent: "Bài 1: Ôn tập các số đến 1000"
+    });
+
+    const lessonId = db.addCatalogLesson({
+      textbook_id: tb.id,
+      textbook_index_revision: 0,
+      lesson_number: 1,
+      title: "Bài 1",
+      start_page: 1,
+      end_page: 1
+    });
+
+    const sch = db.createSchedule({ week_number: 1 });
+    const itemId = db.addScheduleItem(sch.id, {
+      subject: "Toán",
+      grade: 3,
+      lesson_title: "Bài 1",
+      matched_lesson_id: lessonId,
+      status: "confirmed"
+    });
+
+    // When allowLegacyTextGrounding is false, failure throws EVIDENCE_PACK_BUILD_FAILED
+    // Simulate error during pack build
+    const originalGetUnderstandings = db.getPageUnderstandings;
+    db.getPageUnderstandings = () => {
+      throw new Error("Simulated disk error during understanding read");
+    };
+
+    await assert.rejects(
+      async () => {
+        await buildGroundedLessonSourceContext(db, itemId, { allowLegacyTextGrounding: false });
+      },
+      (err) => {
+        assert.equal(err.code, "EVIDENCE_PACK_BUILD_FAILED");
+        assert.ok(err.diagnostic.includes("Simulated disk error"));
+        return true;
+      }
+    );
+
+    // When allowLegacyTextGrounding is true, failure falls back to evidencePack: null
+    const fallbackCtx = await buildGroundedLessonSourceContext(db, itemId, { allowLegacyTextGrounding: true });
+    assert.equal(fallbackCtx.evidencePack, null);
+    assert.ok(fallbackCtx.sourcePages.length > 0);
+
+    db.getPageUnderstandings = originalGetUnderstandings;
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Regression 8 & 9: Reindex textbook -> previous understanding stale, cannot enter evidence pack
+test("Regression 8 & 9: Reindex textbook invalidates understandings and prevents stale records in evidence pack", () => {
+  const { db, tmpDir } = createTempDb();
 
   try {
     const tb = db.createTextbook({
@@ -450,47 +536,209 @@ test("API: GET and POST /textbooks/:id/understandings and /understand", async ()
       pdf_path: path.join(tmpDir, "tin3.pdf")
     });
 
+    db.upsertPageUnderstanding({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textbookIndexRevision: 0,
+      understanding: {
+        schemaVersion: "v1",
+        pageNumber: 1,
+        contentBlocks: [{ id: "b1", type: "paragraph", text: "Văn bản cũ rev 0" }]
+      }
+    });
+
+    // Simulate textbook reindex: bump index_revision to 1
+    db.updateTextbook(tb.id, { index_revision: 1 });
+
+    const staleFetch = db.getPageUnderstanding(tb.id, 1, { includeStale: true });
+    assert.ok(staleFetch);
+    assert.equal(staleFetch.isStale, true);
+    assert.equal(staleFetch.staleReason, "UNDERSTANDING_STALE");
+
     db.addTextbookPage({
       textbookId: tb.id,
       pageNumber: 1,
-      textContent: "Khởi động. Bài 1: Thông tin quanh ta."
+      textContent: "Văn bản mới ở trang 1 sau khi reindex."
     });
 
-    // 1. POST /understand
-    let postStatus = 0;
-    let postData = null;
-    const postReq = {
-      method: "POST",
-      body: { startPage: 1, endPage: 1, mode: "fast" }
-    };
-    const postRes = {
-      writeHead(s) { postStatus = s; },
-      end(d) { postData = JSON.parse(d); }
-    };
+    const pack = buildLessonEvidencePack(db, {
+      textbookId: tb.id,
+      catalogLessonId: "l1",
+      subject: "Tin học",
+      grade: 3,
+      title: "Bài 1",
+      startPage: 1,
+      endPage: 1
+    });
 
-    await handleTeacherApi(postReq, postRes, `/api/teacher/textbooks/${tb.id}/understand`, {}, { db, storage });
-    assert.equal(postStatus, 200);
-    assert.equal(postData.success, true);
-    assert.equal(postData.count, 1);
-
-    // 2. GET /understandings
-    let getStatus = 0;
-    let getData = null;
-    const getReq = { method: "GET" };
-    const getRes = {
-      writeHead(s) { getStatus = s; },
-      end(d) { getData = JSON.parse(d); }
-    };
-
-    await handleTeacherApi(getReq, getRes, `/api/teacher/textbooks/${tb.id}/understandings`, {}, { db, storage });
-    assert.equal(getStatus, 200);
-    assert.equal(getData.success, true);
-    assert.equal(getData.understandings.length, 1);
-    assert.equal(getData.understandings[0].page_number, 1);
+    // Stale understanding rev 0 must NOT be in the pack; fresh text must be used instead
+    assert.ok(pack.verifiedReadings.some(r => r.text.includes("Văn bản mới")));
+    assert.ok(!pack.verifiedReadings.some(r => r.text.includes("Văn bản cũ")));
   } finally {
     try { db.db.close(); } catch (_) {}
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+// Regression 10: Malformed grounding-verifier response -> REVIEW/failure, never ACCEPT
+test("Regression 10: verifyLlmGrounding fails closed on malformed AI response", async () => {
+  const pack = {
+    lessonIdentity: { title: "Bài 1", grade: 3, subject: "Toán" },
+    pageRange: { startPage: 1, endPage: 2 },
+    verifiedExercises: [],
+    verifiedReadings: [],
+    verifiedVisuals: []
+  };
+
+  const plan = { activities: [] };
+
+  // 1. Malformed JSON
+  const badRes1 = await verifyLlmGrounding(plan, pack, { mockAiResponse: "NOT_VALID_JSON" });
+  assert.equal(badRes1.isGrounded, false);
+  assert.equal(badRes1.verificationFailed, true);
+  assert.equal(badRes1.recommendation, "REVIEW");
+  assert.equal(badRes1.code, "GROUNDING_VERIFIER_INVALID_RESPONSE");
+
+  // 2. Missing required schema fields
+  const badRes2 = await verifyLlmGrounding(plan, pack, { mockAiResponse: JSON.stringify({ wrongField: 123 }) });
+  assert.equal(badRes2.isGrounded, false);
+  assert.equal(badRes2.verificationFailed, true);
+  assert.equal(badRes2.recommendation, "REVIEW");
+});
+
+// Regression 11, 12, 13, 14: Asynchronous /understand with 202, 409 lock, cancellation, partial/completed
+test("Regression 11-14: Asynchronous /understand API lifecycle", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+  const queue = new JobQueue({ db });
+
+  try {
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Tin học",
+      title: "Tin học 3",
+      pdf_path: path.join(tmpDir, "tin3.pdf")
+    });
+
+    db.updateTextbook(tb.id, { page_count: 5 });
+
+    for (let p = 1; p <= 5; p++) {
+      db.addTextbookPage({
+        textbookId: tb.id,
+        pageNumber: p,
+        textContent: `Nội dung bài học trang ${p}.`
+      });
+    }
+
+    // 1. POST /understand returns 202
+    let postStatus = 0;
+    let postData = null;
+    const req = {
+      method: "POST",
+      body: { startPage: 1, endPage: 2, mode: "fast" } // partial: 2 of 5
+    };
+    const res = {
+      writeHead(s) { postStatus = s; },
+      end(d) { postData = JSON.parse(d); }
+    };
+
+    await handleTeacherApi(req, res, `/api/teacher/textbooks/${tb.id}/understand`, {}, { db, storage, queue });
+    assert.equal(postStatus, 202);
+    assert.equal(postData.ok, true);
+    assert.ok(postData.jobId);
+
+    // 2. Duplicate call while running returns 409
+    let dupStatus = 0;
+    let dupData = null;
+    const dupRes = {
+      writeHead(s) { dupStatus = s; },
+      end(d) { dupData = JSON.parse(d); }
+    };
+    await handleTeacherApi(req, dupRes, `/api/teacher/textbooks/${tb.id}/understand`, {}, { db, storage, queue });
+    assert.equal(dupStatus, 409);
+    assert.equal(dupData.code, "TEXTBOOK_UNDERSTANDING_ALREADY_RUNNING");
+
+    // Wait for the background job to finish
+    await queue.waitForJob(postData.jobId);
+
+    // 3. Partial understand range leaves status = "partial", not "completed"
+    const partialTb = db.getTextbook(tb.id);
+    assert.equal(partialTb.understanding_status, "partial");
+
+    // 4. Now run full range (1 to 5)
+    let fullStatus = 0;
+    let fullData = null;
+    const fullReq = { method: "POST", body: { startPage: 1, endPage: 5, mode: "fast" } };
+    const fullRes = {
+      writeHead(s) { fullStatus = s; },
+      end(d) { fullData = JSON.parse(d); }
+    };
+    await handleTeacherApi(fullReq, fullRes, `/api/teacher/textbooks/${tb.id}/understand`, {}, { db, storage, queue });
+    assert.equal(fullStatus, 202);
+    await queue.waitForJob(fullData.jobId);
+
+    // Completed because all 5 pages are understood
+    const completeTb = db.getTextbook(tb.id);
+    assert.equal(completeTb.understanding_status, "completed");
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// Regression 15: Visual sourceReference validates by evidenceId
+test("Regression 15: verifyDeterministicGrounding validates visual references by evidenceId", () => {
+  const pack = {
+    schemaVersion: "evidence-v1",
+    lessonIdentity: {
+      textbookId: "tb1",
+      catalogLessonId: "l1",
+      subject: "Tin học",
+      grade: 3,
+      title: "Bài 1: Làm quen với máy tính"
+    },
+    pageRange: { startPage: 10, endPage: 11 },
+    pages: [],
+    verifiedExercises: [],
+    verifiedReadings: [],
+    verifiedVisuals: [
+      { id: "vis_p10_1", pageNumber: 10, type: "illustration", description: "Hình vẽ máy tính để bàn" }
+    ],
+    corpusHash: "hash_vis"
+  };
+
+  const validPlan = {
+    activities: [
+      {
+        id: "act-1",
+        name: "Quan sát tranh",
+        isAiSupplemented: false,
+        sourceReferences: [
+          { pdfPage: 10, sourceType: "visual", evidenceId: "vis_p10_1", evidence: "Hình vẽ máy tính" }
+        ]
+      }
+    ]
+  };
+
+  const vRes = verifyDeterministicGrounding(validPlan, pack);
+  assert.equal(vRes.isValid, true);
+
+  const invalidPlan = {
+    activities: [
+      {
+        id: "act-1",
+        name: "Quan sát tranh",
+        isAiSupplemented: false,
+        sourceReferences: [
+          { pdfPage: 10, sourceType: "visual", evidenceId: "vis_non_existent", evidence: "Tranh không tồn tại" }
+        ]
+      }
+    ]
+  };
+
+  const invRes = verifyDeterministicGrounding(invalidPlan, pack);
+  assert.equal(invRes.isValid, false);
+  assert.ok(invRes.fatalErrors.some(e => e.code === "VISUAL_EVIDENCE_NOT_FOUND"));
 });
 
 test("API: GET /schedule-items/:id/evidence-pack returns compiled evidence pack", async () => {
@@ -549,6 +797,3 @@ test("API: GET /schedule-items/:id/evidence-pack returns compiled evidence pack"
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
-
-

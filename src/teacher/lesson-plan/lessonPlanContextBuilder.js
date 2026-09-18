@@ -136,8 +136,15 @@ async function buildGroundedLessonSourceContext(db, scheduleItemId, options = {}
       startPage,
       endPage
     });
-  } catch (_) {
-    evidencePack = null;
+  } catch (err) {
+    if (options.allowLegacyTextGrounding) {
+      evidencePack = null;
+    } else {
+      const error = new Error(`Không thể xây dựng LessonEvidencePack cho bài học '${catalogLesson.title}': ${err.message}`);
+      error.code = "EVIDENCE_PACK_BUILD_FAILED";
+      error.diagnostic = err.message;
+      throw error;
+    }
   }
 
   return {

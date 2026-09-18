@@ -17,7 +17,7 @@ const {
   isPathInside
 } = require("./utils");
 
-const DB_SCHEMA_VERSION = 9;
+const DB_SCHEMA_VERSION = 10;
 
 function formatPageUnderstandingRow(row) {
   if (!row) return row;
@@ -31,6 +31,7 @@ function formatPageUnderstandingRow(row) {
   }
   row.understanding = understanding;
   row.has_visual_elements = Boolean(row.has_visual_elements);
+  row.textbook_index_revision = row.textbook_index_revision !== undefined ? Number(row.textbook_index_revision) : 0;
   return row;
 }
 
@@ -140,6 +141,13 @@ class TeacherDatabase {
         this.migration_8_to_9();
       });
       currentVersion = 9;
+    }
+
+    if (currentVersion < 10) {
+      this.executeAtomicMigration(10, () => {
+        this.migration_9_to_10();
+      });
+      currentVersion = 10;
     }
   }
 
@@ -792,6 +800,17 @@ class TeacherDatabase {
       );
       CREATE INDEX IF NOT EXISTS idx_tpu_tb_page ON textbook_page_understandings(textbook_id, page_number);
     `);
+  }
+
+  migration_9_to_10() {
+    const cols = this.getTableColumns("textbook_page_understandings");
+    if (!cols.includes("textbook_index_revision")) {
+      this.db.exec("ALTER TABLE textbook_page_understandings ADD COLUMN textbook_index_revision INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!cols.includes("page_content_hash")) {
+      this.db.exec("ALTER TABLE textbook_page_understandings ADD COLUMN page_content_hash TEXT;");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_tpu_tb_rev ON textbook_page_understandings(textbook_id, page_number, textbook_index_revision);");
   }
 
   getTableColumns(tableName) {
@@ -1526,66 +1545,144 @@ class TeacherDatabase {
       : (data.has_visual_elements ? 1 : 0);
     const routingReason = data.visualRoutingReason || data.visual_routing_reason || "";
     const model = data.model || "";
+    const pageContentHash = data.page_content_hash || data.pageContentHash || null;
+
+    const tb = this.getTextbook(textbookId);
+    const revision = data.textbook_index_revision !== undefined
+      ? Number(data.textbook_index_revision)
+      : (data.textbookIndexRevision !== undefined
+        ? Number(data.textbookIndexRevision)
+        : (tb ? Number(tb.index_revision || 0) : 0));
 
     const rawUnderstanding = data.understanding !== undefined ? data.understanding : data.understanding_json;
     const understandingJson = typeof rawUnderstanding === "string"
       ? rawUnderstanding
       : JSON.stringify(rawUnderstanding || {});
 
-    const id = data.id || crypto.randomUUID();
+    const id = data.id || `tpu_${textbookId}_p${pageNumber}_rev${revision}`;
     const now = new Date().toISOString();
 
-    this.db.prepare(`
-      INSERT INTO textbook_page_understandings (
-        id, textbook_id, page_number, understanding_version, has_visual_elements,
-        visual_routing_reason, understanding_json, model, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(textbook_id, page_number) DO UPDATE SET
-        understanding_version = excluded.understanding_version,
-        has_visual_elements = excluded.has_visual_elements,
-        visual_routing_reason = excluded.visual_routing_reason,
-        understanding_json = excluded.understanding_json,
-        model = excluded.model,
-        updated_at = excluded.updated_at
-    `).run(
-      id, textbookId, pageNumber, version, hasVisual,
-      routingReason, understandingJson, model, now, now
-    );
-
-    return this.getPageUnderstanding(textbookId, pageNumber);
-  }
-
-  getPageUnderstanding(textbookId, pageNumber) {
-    const rawId = (textbookId && typeof textbookId === "object") ? textbookId.id : textbookId;
-    const row = this.db.prepare(
-      "SELECT * FROM textbook_page_understandings WHERE textbook_id = ? AND page_number = ?"
-    ).get(rawId, Number(pageNumber));
-    return formatPageUnderstandingRow(row);
-  }
-
-  getPageUnderstandings(textbookId, startPage, endPage) {
-    const rawId = (textbookId && typeof textbookId === "object") ? textbookId.id : textbookId;
-    let rows;
-    if (startPage !== undefined && endPage !== undefined) {
-      rows = this.db.prepare(`
-        SELECT * FROM textbook_page_understandings
-        WHERE textbook_id = ? AND page_number >= ? AND page_number <= ?
-        ORDER BY page_number ASC
-      `).all(rawId, Number(startPage), Number(endPage));
+    const tpuCols = this.getTableColumns("textbook_page_understandings");
+    if (tpuCols.includes("textbook_index_revision")) {
+      this.db.prepare(`
+        INSERT INTO textbook_page_understandings (
+          id, textbook_id, textbook_index_revision, page_number, page_content_hash,
+          understanding_version, has_visual_elements, visual_routing_reason,
+          understanding_json, model, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(textbook_id, page_number) DO UPDATE SET
+          textbook_index_revision = excluded.textbook_index_revision,
+          page_content_hash = excluded.page_content_hash,
+          understanding_version = excluded.understanding_version,
+          has_visual_elements = excluded.has_visual_elements,
+          visual_routing_reason = excluded.visual_routing_reason,
+          understanding_json = excluded.understanding_json,
+          model = excluded.model,
+          updated_at = excluded.updated_at
+      `).run(
+        id, textbookId, revision, pageNumber, pageContentHash,
+        version, hasVisual, routingReason, understandingJson, model, now, now
+      );
     } else {
-      rows = this.db.prepare(`
-        SELECT * FROM textbook_page_understandings
-        WHERE textbook_id = ?
-        ORDER BY page_number ASC
-      `).all(rawId);
+      this.db.prepare(`
+        INSERT INTO textbook_page_understandings (
+          id, textbook_id, page_number, understanding_version, has_visual_elements,
+          visual_routing_reason, understanding_json, model, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(textbook_id, page_number) DO UPDATE SET
+          understanding_version = excluded.understanding_version,
+          has_visual_elements = excluded.has_visual_elements,
+          visual_routing_reason = excluded.visual_routing_reason,
+          understanding_json = excluded.understanding_json,
+          model = excluded.model,
+          updated_at = excluded.updated_at
+      `).run(
+        id, textbookId, pageNumber, version, hasVisual,
+        routingReason, understandingJson, model, now, now
+      );
     }
-    return rows.map(formatPageUnderstandingRow);
+
+    return this.getPageUnderstanding(textbookId, pageNumber, { revision });
   }
 
-  deletePageUnderstandings(textbookId) {
+  getPageUnderstanding(textbookId, pageNumber, options = {}) {
     const rawId = (textbookId && typeof textbookId === "object") ? textbookId.id : textbookId;
-    this.db.prepare("DELETE FROM textbook_page_understandings WHERE textbook_id = ?").run(rawId);
-    return true;
+    const tb = this.getTextbook(rawId);
+    const expectedRev = options.revision !== undefined ? Number(options.revision) : (tb ? Number(tb.index_revision || 0) : 0);
+    const tpuCols = this.getTableColumns("textbook_page_understandings");
+
+    let row = null;
+    if (tpuCols.includes("textbook_index_revision") && !options.anyRevision) {
+      row = this.db.prepare(
+        "SELECT * FROM textbook_page_understandings WHERE textbook_id = ? AND page_number = ? AND textbook_index_revision = ?"
+      ).get(rawId, Number(pageNumber), expectedRev);
+
+      if (!row) {
+        const oldRow = this.db.prepare(
+          "SELECT * FROM textbook_page_understandings WHERE textbook_id = ? AND page_number = ? ORDER BY textbook_index_revision DESC LIMIT 1"
+        ).get(rawId, Number(pageNumber));
+        if (oldRow) {
+          const formatted = formatPageUnderstandingRow(oldRow);
+          formatted.isStale = true;
+          formatted.staleReason = "UNDERSTANDING_STALE";
+          return options.includeStale ? formatted : null;
+        }
+        return null;
+      }
+    } else {
+      row = this.db.prepare(
+        "SELECT * FROM textbook_page_understandings WHERE textbook_id = ? AND page_number = ?"
+      ).get(rawId, Number(pageNumber));
+    }
+
+    if (!row) return null;
+    const formatted = formatPageUnderstandingRow(row);
+    if (tb && tpuCols.includes("textbook_index_revision")) {
+      formatted.isStale = Number(row.textbook_index_revision || 0) !== Number(tb.index_revision || 0);
+      if (formatted.isStale) formatted.staleReason = "UNDERSTANDING_STALE";
+    }
+    return formatted;
+  }
+
+  getPageUnderstandings(textbookId, startPage, endPage, options = {}) {
+    const rawId = (textbookId && typeof textbookId === "object") ? textbookId.id : textbookId;
+    const tb = this.getTextbook(rawId);
+    const expectedRev = options.revision !== undefined ? Number(options.revision) : (tb ? Number(tb.index_revision || 0) : 0);
+    const tpuCols = this.getTableColumns("textbook_page_understandings");
+
+    let sql = "SELECT * FROM textbook_page_understandings WHERE textbook_id = ?";
+    const params = [rawId];
+    if (tpuCols.includes("textbook_index_revision") && !options.anyRevision) {
+      sql += " AND textbook_index_revision = ?";
+      params.push(expectedRev);
+    }
+    if (startPage !== undefined && endPage !== undefined) {
+      sql += " AND page_number >= ? AND page_number <= ?";
+      params.push(Number(startPage), Number(endPage));
+    } else if (startPage !== undefined) {
+      sql += " AND page_number >= ?";
+      params.push(Number(startPage));
+    }
+    sql += " ORDER BY page_number ASC";
+    const rows = this.db.prepare(sql).all(...params);
+    return rows.map(r => {
+      const formatted = formatPageUnderstandingRow(r);
+      if (tb && tpuCols.includes("textbook_index_revision")) {
+        formatted.isStale = Number(r.textbook_index_revision || 0) !== Number(tb.index_revision || 0);
+        if (formatted.isStale) formatted.staleReason = "UNDERSTANDING_STALE";
+      }
+      return formatted;
+    });
+  }
+
+  deletePageUnderstandings(textbookId, options = {}) {
+    const rawId = (textbookId && typeof textbookId === "object") ? textbookId.id : textbookId;
+    if (options.revision !== undefined) {
+      const res = this.db.prepare("DELETE FROM textbook_page_understandings WHERE textbook_id = ? AND textbook_index_revision = ?").run(rawId, Number(options.revision));
+      return res.changes;
+    }
+    const res = this.db.prepare("DELETE FROM textbook_page_understandings WHERE textbook_id = ?").run(rawId);
+    return res.changes;
   }
 
   updateTextbookUnderstandingStatus(id, status) {

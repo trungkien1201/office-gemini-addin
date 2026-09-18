@@ -10,12 +10,13 @@ const { processSourceFile } = require("./pdfProcessor");
 const { getTeacherAiService, resolveAiRuntime, setSessionKeys, getSessionKeys } = require("./aiService");
 const { exportLessonPlanDocx } = require("./docxExporter");
 const { exportSlideDeckPptx } = require("./pptxExporter");
-const { TextbookIndexer, activeIndexingLocks } = require("./textbooks");
+const { TextbookIndexer, activeIndexingLocks, getProductionTextbookOcrProvider } = require("./textbooks");
 const reservedIndexJobs = new Set();
 const activeCatalogBuildLocks = new Set();
 const reservedBatchScheduleJobs = new Set();
 const reservedWeekExportJobs = new Set();
 const activePlanItemLocks = new Set();
+const activeUnderstandingLocks = new Set();
 const {
   buildWeekExportReadiness,
   checkWeekExportFreshness,
@@ -60,6 +61,7 @@ const {
   WORD_RENDERER_VERSION
 } = require("./word-renderer");
 const { generatePageUnderstanding } = require("./understanding/pageUnderstandingService");
+const { evaluateVisualRouting } = require("./understanding/visualRouter");
 const { buildLessonEvidencePack } = require("./evidence/lessonEvidencePackBuilder");
 
 function sendJson(res, status, data) {
@@ -93,6 +95,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         if (tid) {
           reservedIndexJobs.delete(tid);
           reservedBatchScheduleJobs.delete(tid);
+          activeUnderstandingLocks.delete(tid);
         }
       } catch (_) {}
     });
@@ -608,12 +611,16 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           try {
             const job = db.createJob(id, "index_textbook");
             const indexer = dependencies.indexer || new TextbookIndexer({ db, storage });
+            const resolvedOcr = dependencies.ocrProvider || getProductionTextbookOcrProvider({
+              aiService: dependencies.aiService || getTeacherAiService(serverConfig),
+              serverConfig
+            });
 
             const runPromise = queue.runJob(job.id, "index_textbook", async (progress) => {
               try {
                 return await indexer.indexTextbook(id, {
                   renderImages: req.body && req.body.renderImages,
-                  ocrProvider: dependencies.ocrProvider,
+                  ocrProvider: resolvedOcr,
                   progressCallback: (pct, msg) => progress(pct, msg),
                   isCancelled: () => queue.isCancelled(job.id)
                 });
@@ -818,32 +825,137 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         if (req.method === "POST") {
           const tb = db.getTextbook(id);
           if (!tb) return sendJson(res, 404, { error: "Không tìm thấy sách giáo khoa.", code: "NOT_FOUND" });
+
+          // Section 21: Understanding lock - prevent duplicate understand jobs for same textbook
+          if (activeUnderstandingLocks.has(id)) {
+            return sendJson(res, 409, {
+              error: `Sách giáo khoa '${id}' đang trong tiến trình phân tích bóc tách (understanding).`,
+              code: "TEXTBOOK_UNDERSTANDING_ALREADY_RUNNING"
+            });
+          }
+
           const body = req.body || {};
           const startPage = Number(body.startPage || 1);
           const endPage = Number(body.endPage || tb.page_count || startPage);
           const mode = body.mode || "fast";
 
-          const pages = db.getTextbookPages(id, startPage, endPage);
-          const results = [];
-          for (const p of pages) {
-            const understanding = await generatePageUnderstanding({
-              pageNumber: p.page_number,
-              printedPageNumber: p.printed_page_number,
-              rawText: p.searchable_text || p.text_content || "",
-              imagePath: p.image_path,
-              mode
-            });
-            const saved = db.upsertPageUnderstanding({
-              textbookId: id,
-              pageNumber: p.page_number,
-              hasVisualElements: (understanding.visualElements || []).length > 0,
-              visualRoutingReason: understanding.visualRoutingReason,
-              understanding
-            });
-            results.push(saved);
+          activeUnderstandingLocks.add(id);
+          let job;
+          try {
+            job = db.createJob(id, "understand_textbook");
+          } catch (jobErr) {
+            activeUnderstandingLocks.delete(id);
+            throw jobErr;
           }
-          db.updateTextbookUnderstandingStatus(id, "completed");
-          return sendJson(res, 200, { success: true, count: results.length, understandings: results });
+
+          db.updateTextbookUnderstandingStatus(id, "understanding");
+
+          const runPromise = queue.runJob(job.id, "understand_textbook", async (progress) => {
+            try {
+              const currentTb = db.getTextbook(id) || tb;
+              const pages = db.getTextbookPages(id, startPage, endPage);
+              const totalPagesToProcess = pages.length;
+              let processedCount = 0;
+
+              // Section 20: Bounded concurrency (1-2)
+              const concurrency = Math.min(Math.max(Number(body.concurrency) || 2, 1), 3);
+
+              for (let i = 0; i < pages.length; i += concurrency) {
+                // Section 19: Support cancellation
+                if (queue.isCancelled(job.id)) {
+                  const cancelErr = new Error("Tác vụ hiểu SGK đã bị người dùng hủy.");
+                  cancelErr.code = "UNDERSTAND_CANCELLED";
+                  throw cancelErr;
+                }
+
+                const batch = pages.slice(i, i + concurrency);
+                await Promise.all(batch.map(async (p) => {
+                  if (queue.isCancelled(job.id)) return;
+
+                  const pNum = Number(p.page_number);
+                  const routing = evaluateVisualRouting(p.searchable_text || p.text_content || "", {
+                    pageNumber: pNum,
+                    mode,
+                    hasImages: Boolean(p.image_path && fs.existsSync(p.image_path)) || Boolean(currentTb.pdf_path && fs.existsSync(currentTb.pdf_path))
+                  });
+
+                  if (routing.useVision) {
+                    progress(
+                      Math.round((processedCount / totalPagesToProcess) * 100),
+                      `Trang ${pNum} cần Vision (Đang hiểu trang ${pNum}/${currentTb.page_count || endPage})`
+                    );
+                  } else {
+                    progress(
+                      Math.round((processedCount / totalPagesToProcess) * 100),
+                      `Đang hiểu trang ${pNum}/${currentTb.page_count || endPage}...`
+                    );
+                  }
+
+                  const understanding = await generatePageUnderstanding({
+                    pageNumber: pNum,
+                    printedPageNumber: p.printed_page_number,
+                    rawText: p.searchable_text || p.text_content || "",
+                    imagePath: p.image_path,
+                    pdfPath: currentTb.pdf_path,
+                    mode,
+                    textbookId: id,
+                    textbookIndexRevision: currentTb.index_revision,
+                    ocrUsed: Boolean(p.metadata && p.metadata.ocrUsed),
+                    mockAiResponse: body.mockAiResponse
+                  });
+
+                  db.upsertPageUnderstanding({
+                    textbookId: id,
+                    pageNumber: pNum,
+                    textbookIndexRevision: currentTb.index_revision,
+                    hasVisualElements: (understanding.visualElements || []).length > 0,
+                    visualRoutingReason: understanding.visualRoutingReason,
+                    model: understanding.model,
+                    understanding
+                  });
+
+                  processedCount++;
+                }));
+
+                const pct = Math.round((processedCount / totalPagesToProcess) * 100);
+                progress(pct, `Đã hoàn tất ${processedCount}/${totalPagesToProcess} trang.`);
+              }
+
+              // Section 23: Partial vs Complete coverage
+              const allCurrent = db.getPageUnderstandings(id, 1, currentTb.page_count, {
+                revision: currentTb.index_revision
+              });
+              const isComplete = (currentTb.page_count > 0 && allCurrent.length >= currentTb.page_count);
+              const finalStatus = isComplete ? "completed" : "partial";
+              db.updateTextbookUnderstandingStatus(id, finalStatus);
+
+              return {
+                textbookId: id,
+                status: finalStatus,
+                processedPages: processedCount,
+                totalPages: currentTb.page_count,
+                revision: currentTb.index_revision
+              };
+            } catch (err) {
+              const isCancelled = (err && err.code === "UNDERSTAND_CANCELLED");
+              db.updateTextbookUnderstandingStatus(id, isCancelled ? "pending" : "error");
+              throw err;
+            } finally {
+              activeUnderstandingLocks.delete(id);
+            }
+          });
+
+          Promise.resolve(runPromise).finally(() => {
+            activeUnderstandingLocks.delete(id);
+          });
+
+          return sendJson(res, 202, {
+            ok: true,
+            jobId: job.id,
+            textbookId: id,
+            status: "understanding",
+            message: "Đã khởi chạy tiến trình bóc tách hiểu SGK đa phương thức."
+          });
         }
       }
     }
