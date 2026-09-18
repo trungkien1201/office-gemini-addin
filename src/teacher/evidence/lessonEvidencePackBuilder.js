@@ -89,13 +89,15 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
 
   const understandingByPage = new Map();
   const packWarnings = [];
+  const stalePages = new Set();
 
   for (const row of storedUnderstandings) {
     const pNum = Number(row.page_number);
     const rowRev = Number(row.textbook_index_revision || 0);
 
     // Refuse stale understandings from older index revisions
-    if (currentRevision > 0 && rowRev !== currentRevision) {
+    if (row.isStale || (currentRevision > 0 && rowRev !== currentRevision)) {
+      stalePages.add(pNum);
       packWarnings.push(`UNDERSTANDING_STALE_PAGE_${pNum}`);
       continue;
     }
@@ -130,10 +132,15 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
     const pageWarnings = [];
 
     if (!understanding || !understanding.contentBlocks) {
-      // Requirement 4: Do not fall back to text before understanding during generation
-      if (lessonInfo.requireUnderstandingReady && !allowLegacyTextGrounding && ["pending", "understanding", "partial"].includes(uSt)) {
-        const error = new Error(`Sách giáo khoa chưa hoàn tất phân tích hiểu nội dung (trạng thái: ${uSt}). Không thể tự động chuyển sang văn bản thô.`);
-        error.code = "TEXTBOOK_UNDERSTANDING_NOT_READY";
+      // Requirement 6, 7, 8: Never silently fall back to text when understanding is required
+      if (lessonInfo.requireUnderstandingReady && !allowLegacyTextGrounding) {
+        if (stalePages.has(pNum) || packWarnings.includes(`UNDERSTANDING_STALE_PAGE_${pNum}`)) {
+          const error = new Error(`Trang ${pNum} có dữ liệu hiểu SGK từ phiên bản cũ (stale rev). Cần phân tích lại SGK.`);
+          error.code = "UNDERSTANDING_STALE";
+          throw error;
+        }
+        const error = new Error(`Thiếu dữ liệu bóc tách hiểu SGK cho trang ${pNum} ở phiên bản ${currentRevision}. Không thể tạo gói ngữ liệu.`);
+        error.code = "EVIDENCE_UNDERSTANDING_MISSING";
         throw error;
       }
 

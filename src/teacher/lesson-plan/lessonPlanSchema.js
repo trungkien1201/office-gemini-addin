@@ -88,7 +88,8 @@ const MetadataSchema = z.object({
   generatedAt: z.string().default(() => new Date().toISOString()),
   repairAttempted: z.boolean().default(false),
   promptTokens: z.number().optional(),
-  outputTokens: z.number().optional()
+  outputTokens: z.number().optional(),
+  evidenceCorpusHash: z.string().optional()
 }).strict();
 
 const LessonPlanV1Schema = z.object({

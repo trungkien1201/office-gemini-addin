@@ -44,7 +44,7 @@ function createTestDb() {
   // Create textbook
   db.db.prepare(`
     INSERT INTO textbooks (id, book_series_id, grade, subject, volume, title, edition_year, publisher, pdf_path, index_status, index_revision, page_count, understanding_status, uploaded_at)
-    VALUES ('tb-toan-3', 'ket-noi-tri-thuc', 3, 'Toán', 1, 'Toán 3 Tập 1', 2023, 'NXB Giáo dục', 'storage/toan3.pdf', 'indexed', 1, 80, 'completed', ?)
+    VALUES ('tb-toan-3', 'ket-noi-tri-thuc', 3, 'Toán', 1, 'Toán 3 Tập 1', 2023, 'NXB Giáo dục', 'storage/toan3.pdf', 'indexed', 1, 11, 'completed', ?)
   `).run(now);
 
   // Create textbook pages: page 10 and 11
@@ -57,6 +57,27 @@ function createTestDb() {
     INSERT INTO textbook_pages (id, textbook_id, page_number, printed_page_number, text_content, searchable_text, indexed_at)
     VALUES ('p-11', 'tb-toan-3', 11, 11, 'Luyện tập: Bài 1 Tính nhẩm. Bài 2 Mỗi túi có 6 quả cam.', 'Luyện tập: Bài 1 Tính nhẩm. Bài 2 Mỗi túi có 6 quả cam.', ?)
   `).run(now);
+
+  // Seed current-revision page understandings for pages 1..11
+  for (let p = 1; p <= 11; p++) {
+    const isP10 = p === 10;
+    const isP11 = p === 11;
+    const text = isP10
+      ? 'Bài 5: Bảng nhân 6. Khám phá: 6 nhân 1 bằng 6. 6 nhân 2 bằng 12.'
+      : (isP11 ? 'Luyện tập: Bài 1 Tính nhẩm. Bài 2 Mỗi túi có 6 quả cam.' : `Trang ${p}`);
+    db.upsertPageUnderstanding({
+      textbookId: 'tb-toan-3',
+      pageNumber: p,
+      textbookIndexRevision: 1,
+      understanding: {
+        schemaVersion: "v1",
+        pageNumber: p,
+        contentBlocks: [{ id: `b_${p}`, type: "paragraph", text }],
+        exercises: isP11 ? [{ id: "ex_p11_1", label: "Bài 1", prompt: "Tính nhẩm", visualDependency: false, visualRefs: [] }] : [],
+        visualElements: []
+      }
+    });
+  }
 
   // Create catalog lesson
   db.db.prepare(`

@@ -1234,10 +1234,19 @@ class TeacherDatabase {
       now
     );
 
-    const rawUnderstandingStatus = attrs.understanding_status || attrs.understandingStatus;
-    const understandingStatus = rawUnderstandingStatus !== undefined
-      ? rawUnderstandingStatus
-      : ((attrs.index_status === "indexed" || attrs.indexStatus === "indexed") ? "completed" : "pending");
+    const rawUnderstandingStatus = attrs.understanding_status !== undefined
+      ? attrs.understanding_status
+      : attrs.understandingStatus;
+    let understandingStatus = "pending";
+    if (rawUnderstandingStatus !== undefined) {
+      const allowed = ["pending", "understanding", "review", "completed", "partial", "error"];
+      if (!allowed.includes(rawUnderstandingStatus)) {
+        const err = new Error(`Trạng thái hiểu SGK không hợp lệ: ${rawUnderstandingStatus}`);
+        err.code = "INVALID_UNDERSTANDING_STATUS";
+        throw err;
+      }
+      understandingStatus = rawUnderstandingStatus;
+    }
     if (understandingStatus && understandingStatus !== "pending") {
       this.updateTextbookUnderstandingStatus(id, understandingStatus);
     }
@@ -1292,13 +1301,38 @@ class TeacherDatabase {
     const indexerVersion = updates.indexer_version !== undefined ? updates.indexer_version : (updates.indexerVersion !== undefined ? updates.indexerVersion : current.indexer_version);
     const indexRevision = updates.index_revision !== undefined ? Number(updates.index_revision) : (updates.indexRevision !== undefined ? Number(updates.indexRevision) : (current.index_revision || 0));
 
-    this.db.prepare(`
-      UPDATE textbooks SET
-        title = ?, page_count = ?, index_status = ?, pdf_path = ?,
-        index_error = ?, index_started_at = ?, index_completed_at = ?, indexer_version = ?,
-        index_revision = ?
-      WHERE id = ?
-    `).run(title, pageCount, indexStatus, pdfPath, indexError, indexStartedAt, indexCompletedAt, indexerVersion, indexRevision, rawId);
+    const rawUnderstandingStatus = updates.understanding_status !== undefined
+      ? updates.understanding_status
+      : updates.understandingStatus;
+    let understandingStatus = current.understanding_status || "pending";
+    if (rawUnderstandingStatus !== undefined) {
+      const allowed = ["pending", "understanding", "review", "completed", "partial", "error"];
+      if (!allowed.includes(rawUnderstandingStatus)) {
+        const err = new Error(`Trạng thái hiểu SGK không hợp lệ: ${rawUnderstandingStatus}`);
+        err.code = "INVALID_UNDERSTANDING_STATUS";
+        throw err;
+      }
+      understandingStatus = rawUnderstandingStatus;
+    }
+
+    const tbCols = this.getTableColumns("textbooks");
+    if (tbCols.includes("understanding_status")) {
+      this.db.prepare(`
+        UPDATE textbooks SET
+          title = ?, page_count = ?, index_status = ?, pdf_path = ?,
+          index_error = ?, index_started_at = ?, index_completed_at = ?, indexer_version = ?,
+          index_revision = ?, understanding_status = ?
+        WHERE id = ?
+      `).run(title, pageCount, indexStatus, pdfPath, indexError, indexStartedAt, indexCompletedAt, indexerVersion, indexRevision, understandingStatus, rawId);
+    } else {
+      this.db.prepare(`
+        UPDATE textbooks SET
+          title = ?, page_count = ?, index_status = ?, pdf_path = ?,
+          index_error = ?, index_started_at = ?, index_completed_at = ?, indexer_version = ?,
+          index_revision = ?
+        WHERE id = ?
+      `).run(title, pageCount, indexStatus, pdfPath, indexError, indexStartedAt, indexCompletedAt, indexerVersion, indexRevision, rawId);
+    }
     return this.getTextbook(rawId);
   }
 

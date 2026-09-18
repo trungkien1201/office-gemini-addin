@@ -1350,8 +1350,26 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
                 }
               } else {
                 if (uSt === "completed") {
-                  ready = true;
-                  reason = null;
+                  const pCount = Number(bestCandidate.page_count || 0);
+                  const rev = Number(bestCandidate.index_revision || 0);
+                  let hasFullCoverage = true;
+                  if (pCount > 0) {
+                    const understandings = db.getPageUnderstandings(bestCandidate.id, 1, pCount, { revision: rev });
+                    if (!understandings || understandings.length < pCount) {
+                      hasFullCoverage = false;
+                    }
+                  }
+                  if (hasFullCoverage) {
+                    ready = true;
+                    reason = null;
+                  } else {
+                    ready = false;
+                    reason = "TEXTBOOK_UNDERSTANDING_INCONSISTENT";
+                    try {
+                      db.updateTextbookUnderstandingStatus(bestCandidate.id, "partial");
+                      bestCandidate.understanding_status = "partial";
+                    } catch (_) {}
+                  }
                 } else if (uSt === "understanding") {
                   ready = false;
                   reason = "TEXTBOOK_UNDERSTANDING_RUNNING";

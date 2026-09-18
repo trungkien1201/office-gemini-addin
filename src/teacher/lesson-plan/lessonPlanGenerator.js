@@ -8,6 +8,7 @@ const { adjustActivityDurations } = require("./durationPlanner");
 const { getTeacherAiService, resolveAiRuntime } = require("../aiService");
 const { validateLessonGrounding } = require("../lesson-catalog/lessonGroundingValidator");
 const { verifyLlmGrounding } = require("../evidence/groundingVerifier");
+const { buildLessonEvidencePack } = require("../evidence/lessonEvidencePackBuilder");
 
 const activeItemGenerations = new Set();
 
@@ -57,7 +58,8 @@ function lockGroundedPlanMetadata(candidate, context, generationInfo = {}) {
     textbookId: context.textbook ? context.textbook.id : undefined,
     textbookIndexRevision: Number(context.currentRevision !== undefined ? context.currentRevision : (context.textbook ? context.textbook.index_revision : 0)) || 0,
     generatedAt: new Date().toISOString(),
-    repairAttempted: Boolean(generationInfo.repairAttempted)
+    repairAttempted: Boolean(generationInfo.repairAttempted),
+    evidenceCorpusHash: (context.evidencePack && context.evidencePack.corpusHash) ? context.evidencePack.corpusHash : undefined
   };
 
   // Requirement 13: NO material or quality fabrication!
@@ -171,6 +173,90 @@ function checkGeneratedPlanFreshness(db, plan, scheduleItem, options = {}) {
         reason: "LESSON_PAGES_CHANGED",
         message: "Số trang bài học trong mục lục SGK đã thay đổi."
       };
+    }
+
+    // F. Evidence Corpus Hash freshness check (Requirements 12, 13, 14, 15)
+    if (grounding.textbook && grounding.lesson) {
+      const planHash = (plan.metadata && plan.metadata.evidenceCorpusHash) || undefined;
+      const allowLegacy = Boolean(options && options.allowLegacyTextGrounding);
+      const isMultimodalTextbook = Boolean(
+        grounding.textbook.understanding_status === "completed" ||
+        grounding.textbook.understanding_status === "review"
+      );
+
+      if (!allowLegacy && isMultimodalTextbook) {
+        if (!planHash) {
+          return {
+            isStale: true,
+            reason: "PLAN_EVIDENCE_HASH_MISSING",
+            message: "Giáo án chưa có mã băm ngữ liệu SGK đa phương thức (evidenceCorpusHash); giáo án cần được soạn lại."
+          };
+        }
+
+        try {
+          const currentEvidencePack = buildLessonEvidencePack(db, {
+            textbookId: grounding.textbook.id,
+            catalogLessonId: grounding.lesson.id,
+            canonicalSubject: grounding.canonicalSubject,
+            subject: scheduleItem.subject,
+            grade: grounding.grade,
+            bookSeriesId: grounding.bookSeriesId,
+            title: grounding.lesson.title,
+            lessonPart: scheduleItem.lesson_part,
+            startPage: grounding.lesson.start_page,
+            endPage: grounding.lesson.end_page,
+            requireUnderstandingReady: false,
+            allowLegacyTextGrounding: false
+          });
+
+          if (currentEvidencePack && currentEvidencePack.corpusHash) {
+            if (planHash !== currentEvidencePack.corpusHash) {
+              return {
+                isStale: true,
+                reason: "PLAN_EVIDENCE_CHANGED",
+                planHash,
+                currentHash: currentEvidencePack.corpusHash,
+                message: "Ngữ liệu phân tích từ SGK đã thay đổi; giáo án cần được soạn lại."
+              };
+            }
+          }
+        } catch (packErr) {
+          return {
+            isStale: true,
+            reason: packErr.code || "PLAN_EVIDENCE_UNAVAILABLE",
+            message: `Không thể kiểm tra độ mới của ngữ liệu SGK: ${packErr.message}`
+          };
+        }
+      } else if (planHash) {
+        try {
+          const currentEvidencePack = buildLessonEvidencePack(db, {
+            textbookId: grounding.textbook.id,
+            catalogLessonId: grounding.lesson.id,
+            canonicalSubject: grounding.canonicalSubject,
+            subject: scheduleItem.subject,
+            grade: grounding.grade,
+            bookSeriesId: grounding.bookSeriesId,
+            title: grounding.lesson.title,
+            lessonPart: scheduleItem.lesson_part,
+            startPage: grounding.lesson.start_page,
+            endPage: grounding.lesson.end_page,
+            requireUnderstandingReady: false,
+            allowLegacyTextGrounding: allowLegacy
+          });
+
+          if (currentEvidencePack && currentEvidencePack.corpusHash) {
+            if (planHash !== currentEvidencePack.corpusHash) {
+              return {
+                isStale: true,
+                reason: "PLAN_EVIDENCE_CHANGED",
+                planHash,
+                currentHash: currentEvidencePack.corpusHash,
+                message: "Ngữ liệu phân tích từ SGK đã thay đổi; giáo án cần được soạn lại."
+              };
+            }
+          }
+        } catch (_) {}
+      }
     }
   }
 
@@ -489,7 +575,11 @@ Hãy sửa chữa toàn bộ các lỗi trên, đảm bảo:
 - Tổng thời lượng durationMinutes của các hoạt động PHẢI BẰNG CHÍNH XÁC ${totalDurationMinutes} phút.
 - Mọi hoạt động phải có đầy đủ teacherActions và studentActions (không được để trống).
 - Mọi mã mục tiêu OBJ-X phải được liên kết trong objectiveIds của ít nhất một hoạt động.
-- Trích dẫn SGK trong sourceReferences phải có pdfPage nằm trong khoảng [${context.startPage}, ${context.endPage}] và evidence là trích dẫn nguyên văn từ SGK.
+- Trích dẫn SGK trong sourceReferences phải có pdfPage nằm trong khoảng [${context.startPage}, ${context.endPage}] và tuân thủ định dạng chuẩn tương ứng:
+  + Văn bản (text): { "pdfPage": ${context.startPage}, "sourceType": "text", "evidence": "trích dẫn nguyên văn" }
+  + Bài tập (exercise): { "pdfPage": ${context.startPage}, "sourceType": "exercise", "evidenceId": "mã_bài_tập" }
+  + Trực quan (visual): { "pdfPage": ${context.startPage}, "sourceType": "visual", "evidenceId": "mã_hình_ảnh" }
+  BẮT BUỘC bảo tồn nguyên vẹn các trích dẫn visual/exercise hợp lệ đã có, tuyệt đối không xóa hoặc hạ cấp thành trích dẫn văn bản khi sửa các lỗi không liên quan.
 - Mọi hoạt động không có trích dẫn SGK phải được đánh dấu "isAiSupplemented": true.
 
 Chỉ trả về JSON hoàn chỉnh đã sửa trong khối codeblock json.

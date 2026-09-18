@@ -88,6 +88,19 @@ async function buildGroundedLessonSourceContext(db, scheduleItemId, options = {}
       error.code = "TEXTBOOK_UNDERSTANDING_PARTIAL";
       throw error;
     }
+    if (uSt === "completed" && textbook.page_count > 0) {
+      const pCount = Number(textbook.page_count);
+      const rev = Number(textbook.index_revision || 0);
+      const understandings = db.getPageUnderstandings(textbook.id, 1, pCount, { revision: rev });
+      if (!understandings || understandings.length < pCount) {
+        try {
+          db.updateTextbookUnderstandingStatus(textbook.id, "partial");
+        } catch (_) {}
+        const error = new Error(`Dữ liệu hiểu SGK không đầy đủ độ phủ (${understandings ? understandings.length : 0}/${pCount} trang ở rev ${rev}).`);
+        error.code = "TEXTBOOK_UNDERSTANDING_INCONSISTENT";
+        throw error;
+      }
+    }
     if (uSt === "review" && options.approvedVisualReview !== true) {
       const error = new Error("Sách giáo khoa có trang cần giáo viên kiểm tra (review). Cần xác nhận phê duyệt (approvedVisualReview) để tiếp tục.");
       error.code = "TEXTBOOK_UNDERSTANDING_REVIEW";

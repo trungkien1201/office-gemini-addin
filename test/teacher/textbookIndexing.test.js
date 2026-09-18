@@ -511,6 +511,21 @@ test("Phase 3 - Schedule Availability: Trước index ready: false (TEXTBOOK_NOT
 
   // Hoàn tất hiểu SGK
   db.updateTextbookUnderstandingStatus(tb.id, "completed");
+  for (let p = 1; p <= 2; p++) {
+    db.upsertPageUnderstanding({
+      textbookId: tb.id,
+      pageNumber: p,
+      textbookIndexRevision: 1,
+      understanding: {
+        schemaVersion: "v1",
+        pageNumber: p,
+        headings: [{ text: `Trang ${p}`, level: 1, sectionType: "lesson_title" }],
+        contentBlocks: [{ id: `b_${p}`, type: "paragraph", text: `Nội dung trang ${p}` }],
+        exercises: [],
+        visualElements: []
+      }
+    });
+  }
 
   // 3. Kiểm tra availability SAU KHI INDEX + HIỂU SGK: ready phải bằng true!
   const availAfterReq = mockRequest("GET", null, `/api/teacher/schedules/${sch.id}/availability`);

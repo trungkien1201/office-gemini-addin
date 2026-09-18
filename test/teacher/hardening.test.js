@@ -766,7 +766,8 @@ test("Phase 2.2 - Schedule Availability: tra cứu chính xác SGK và Mẫu cho
     grade: 3,
     subject: "Toán",
     title: "Toán 3 - Tập 1",
-    indexStatus: "indexed"
+    indexStatus: "indexed",
+    understandingStatus: "completed"
   });
 
   tmpDb.saveSubjectTemplate({
@@ -917,7 +918,8 @@ test("Phase 2.3 - Textbook Availability: đầy đủ các trạng thái pending
     grade: 3,
     subject: "Toán",
     title: "Toán 3 - Tập 1",
-    indexStatus: "indexed"
+    indexStatus: "indexed",
+    understandingStatus: "completed"
   });
 
   // Hai candidate cho Tiếng Việt: 1 uploaded và 1 indexed (candidate ranking)
@@ -933,7 +935,8 @@ test("Phase 2.3 - Textbook Availability: đầy đủ các trạng thái pending
     grade: 3,
     subject: "Tiếng Việt",
     title: "Tiếng Việt 3 Bản Đã Index",
-    indexStatus: "indexed"
+    indexStatus: "indexed",
+    understandingStatus: "completed"
   });
 
   const sch = tmpDb.createSchedule({ weekNumber: 2 });
@@ -1133,7 +1136,8 @@ test("Phase 2.3 - Canonical Subject Matching & Profile Overrides", async () => {
     grade: 3,
     subject: "Tự nhiên và Xã hội",
     title: "TNXH 3 Cánh Diều",
-    indexStatus: "indexed"
+    indexStatus: "indexed",
+    understandingStatus: "completed"
   });
   tmpDb.saveSubjectTemplate({
     subject: "Tự nhiên và Xã hội",
