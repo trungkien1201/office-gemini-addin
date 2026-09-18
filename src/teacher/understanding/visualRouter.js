@@ -35,7 +35,6 @@ function evaluateVisualRouting(pageText = "", options = {}) {
   const text = (typeof pageText === "string" ? pageText : "").trim();
   const hasImages = Boolean(
     options.hasImages ||
-    options.imageAvailable ||
     (typeof options.imageCount === "number" && options.imageCount > 0)
   );
 

@@ -9,7 +9,7 @@ const {
   createFallbackPageUnderstanding
 } = require("./pageUnderstandingSchema");
 const { evaluateVisualRouting } = require("./visualRouter");
-const { getTeacherAiService } = require("../aiService");
+const { getTeacherAiService, resolveAiRuntime } = require("../aiService");
 const { validatePdf, destroyPdfDoc } = require("../textbooks/textbookPdfExtractor");
 const { renderPageToImage } = require("../textbooks/textbookPageRenderer");
 
@@ -96,6 +96,7 @@ function extractStructuredText(rawText = "", pageNumber = 1, options = {}) {
     nativeTextAvailable: text.length > 0,
     ocrUsed: Boolean(options.ocrUsed),
     visionUsed: false,
+    provider: options.provider || null,
     model: options.model || null,
     needsReview: Boolean(options.needsReview),
     warnings: options.warnings || [],
@@ -136,11 +137,12 @@ async function generatePageUnderstanding(params = {}) {
   const mode = params.mode || "fast";
 
   const imageExists = Boolean(imagePath && fs.existsSync(imagePath));
+  const imageSourceAvailable = Boolean(imageExists || params.pageImageBase64 || (pdfPath && fs.existsSync(pdfPath)) || params.mockAiResponse);
   const routing = params.routing || evaluateVisualRouting(rawText, {
     pageNumber,
     mode,
-    hasImages: imageExists || Boolean(pdfPath && fs.existsSync(pdfPath)),
-    imageAvailable: imageExists || Boolean(pdfPath && fs.existsSync(pdfPath))
+    hasImages: Boolean(params.hasImages || (typeof params.imageCount === "number" && params.imageCount > 0)),
+    imageAvailable: imageSourceAvailable
   });
 
   const baseOptions = {
@@ -174,11 +176,20 @@ async function generatePageUnderstanding(params = {}) {
       }
     }
 
+    const aiClient = params.aiClient || getTeacherAiService(params.serverConfig);
+    const runtime = (aiClient && typeof aiClient.resolveRuntime === "function")
+      ? aiClient.resolveRuntime(params)
+      : resolveAiRuntime(params, params.serverConfig);
+
     const hasImageSource = (imagePath && fs.existsSync(imagePath)) || params.pageImageBase64 || params.mockAiResponse;
     if (!hasImageSource) {
       return extractStructuredText(rawText, pageNumber, {
         ...baseOptions,
-        visualRoutingReason: `${routing.reason}+no_image_source`
+        provider: runtime.provider,
+        model: runtime.model,
+        visualRoutingReason: `${routing.reason}+no_image_source`,
+        needsReview: true,
+        warnings: [...(baseOptions.warnings || []), "VISION_IMAGE_UNAVAILABLE"]
       });
     }
 
@@ -205,22 +216,38 @@ Chỉ trả về JSON thuần túy trong khối codeblock json.
     const systemInstruction = "Bạn là chuyên gia phân tích bố cục SGK tiểu học Việt Nam. Luôn xuất JSON chính xác theo chuẩn PageUnderstandingV1, liên kết chính xác bài tập với hình ảnh (visualRefs), không bịa đặt nội dung không có trên trang sách.";
 
     let rawAiText = "";
-    if (params.mockAiResponse) {
-      rawAiText = typeof params.mockAiResponse === "function"
-        ? await params.mockAiResponse(prompt, rawText)
-        : params.mockAiResponse;
-    } else {
-      const attachments = [];
-      if (params.pageImageBase64) {
-        attachments.push({ base64: params.pageImageBase64, mime: "image/png" });
-      } else if (imagePath && fs.existsSync(imagePath)) {
-        attachments.push({ base64: fs.readFileSync(imagePath).toString("base64"), mime: "image/png" });
-      }
+    let visionCallError = null;
 
-      const aiClient = params.aiClient || getTeacherAiService();
-      rawAiText = await aiClient.callAi(prompt, systemInstruction, {
-        ...params,
-        attachments
+    try {
+      if (params.mockAiResponse) {
+        rawAiText = typeof params.mockAiResponse === "function"
+          ? await params.mockAiResponse(prompt, rawText)
+          : params.mockAiResponse;
+      } else {
+        const attachments = [];
+        if (params.pageImageBase64) {
+          attachments.push({ base64: params.pageImageBase64, mime: "image/png" });
+        } else if (imagePath && fs.existsSync(imagePath)) {
+          attachments.push({ base64: fs.readFileSync(imagePath).toString("base64"), mime: "image/png" });
+        }
+
+        rawAiText = await aiClient.callAi(prompt, systemInstruction, {
+          ...params,
+          attachments
+        });
+      }
+    } catch (callErr) {
+      visionCallError = callErr;
+    }
+
+    if (visionCallError) {
+      return extractStructuredText(rawText, pageNumber, {
+        ...baseOptions,
+        provider: runtime.provider,
+        model: runtime.model,
+        visualRoutingReason: `${routing.reason}+vision_call_failed`,
+        needsReview: true,
+        warnings: [...(baseOptions.warnings || []), "VISION_CALL_FAILED", `VISION_CALL_ERROR: ${visionCallError.message}`]
       });
     }
 
@@ -237,16 +264,36 @@ Chỉ trả về JSON thuần túy trong khối codeblock json.
       parsed.nativeTextAvailable = rawText.length > 0;
       parsed.ocrUsed = Boolean(params.ocrUsed);
       parsed.visionUsed = true;
-      parsed.model = params.model || "ag/gemini-3.8-flash-high";
-      parsed.needsReview = Boolean(parsed.needsReview);
-      parsed.warnings = Array.isArray(parsed.warnings) ? parsed.warnings : [];
+      parsed.provider = runtime.provider;
+      parsed.model = runtime.model;
+      parsed.warnings = Array.isArray(parsed.warnings) ? [...parsed.warnings] : [];
 
-      // Normalize exercises visualRefs
+      const visualElements = Array.isArray(parsed.visualElements) ? parsed.visualElements : [];
+      const knownVisualIds = new Set(visualElements.map(v => v.id).filter(Boolean));
+
+      let hasDanglingRef = false;
       if (Array.isArray(parsed.exercises)) {
-        parsed.exercises = parsed.exercises.map(ex => ({
-          ...ex,
-          visualRefs: Array.isArray(ex.visualRefs) ? ex.visualRefs : []
-        }));
+        parsed.exercises = parsed.exercises.map(ex => {
+          const vRefs = Array.isArray(ex.visualRefs) ? ex.visualRefs : [];
+          for (const vid of vRefs) {
+            if (!knownVisualIds.has(vid)) {
+              hasDanglingRef = true;
+            }
+          }
+          return {
+            ...ex,
+            visualRefs: vRefs
+          };
+        });
+      }
+
+      if (hasDanglingRef) {
+        parsed.needsReview = true;
+        if (!parsed.warnings.includes("VISUAL_REF_NOT_FOUND")) {
+          parsed.warnings.push("VISUAL_REF_NOT_FOUND");
+        }
+      } else {
+        parsed.needsReview = Boolean(parsed.needsReview);
       }
 
       const validation = validatePageUnderstanding(parsed);
@@ -258,7 +305,11 @@ Chỉ trả về JSON thuần túy trong khối codeblock json.
     // Graceful fallback if vision AI output was malformed
     return extractStructuredText(rawText, pageNumber, {
       ...baseOptions,
-      visualRoutingReason: `${routing.reason}+vision_fallback`
+      provider: runtime.provider,
+      model: runtime.model,
+      visualRoutingReason: `${routing.reason}+vision_fallback`,
+      needsReview: true,
+      warnings: [...(baseOptions.warnings || []), "VISION_OUTPUT_INVALID"]
     });
   } finally {
     if (pdfDocInstance) {

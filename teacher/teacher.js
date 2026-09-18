@@ -45,14 +45,27 @@ function formatSafeSearchSnippet(snippet) {
 }
 
 // --- Status Presentation Mapping (uploaded !== indexed) ---
-function getTextbookStatusPresentation(status) {
+function getTextbookStatusPresentation(status, understandingStatus) {
+  if (understandingStatus === "understanding") {
+    return { label: "🖼 Đang hiểu hình ảnh", className: "badge-status badge-warning", isIndexed: true, understandingStatus };
+  }
+  if (understandingStatus === "review") {
+    return { label: "⚠️ Cần kiểm tra", className: "badge-status badge-warning", isIndexed: true, understandingStatus };
+  }
+  if (understandingStatus === "completed") {
+    return { label: "🧠 Đã hiểu SGK", className: "badge-status badge-success", isIndexed: true, understandingStatus };
+  }
+  if (understandingStatus === "partial") {
+    return { label: "🧩 Hiểu một phần", className: "badge-status badge-info", isIndexed: true, understandingStatus };
+  }
+
   switch (status) {
     case "pending":
       return { label: "⏳ Chờ xử lý", className: "badge-status badge-pending", isIndexed: false };
     case "uploaded":
       return { label: "📥 Đã tải, chưa index", className: "badge-status badge-uploaded", isIndexed: false };
     case "indexing":
-      return { label: "🔄 Đang index", className: "badge-status badge-warning", isIndexed: false };
+      return { label: "🔄 Đang đọc chữ/OCR", className: "badge-status badge-warning", isIndexed: false };
     case "indexed":
       return { label: "✅ Đã index", className: "badge-status badge-success", isIndexed: true };
     case "error":
@@ -207,7 +220,7 @@ async function loadTextbooks() {
 
     tbody.innerHTML = TeacherState.textbooks.map(tb => {
       const volText = tb.volume ? ("Tập " + escapeHtml(tb.volume)) : "-";
-      const statusInfo = getTextbookStatusPresentation(tb.index_status);
+      const statusInfo = getTextbookStatusPresentation(tb.index_status, tb.understanding_status);
       const statusBadge = `<span class="${escapeAttribute(statusInfo.className)}">${escapeHtml(statusInfo.label)}</span>`;
 
       let actionButtons = "";
@@ -218,6 +231,7 @@ async function loadTextbooks() {
       } else if (tb.index_status === "error") {
         actionButtons += `<button class="btn btn-warning btn-sm btn-index-textbook" data-id="${escapeAttribute(tb.id)}" title="Thử lại index">🔄 Thử lại</button> `;
       } else if (tb.index_status === "indexed") {
+        actionButtons += `<button class="btn btn-primary btn-sm btn-understand-textbook" data-id="${escapeAttribute(tb.id)}" title="Hiểu SGK đa phương thức">🧠 Hiểu SGK</button> `;
         actionButtons += `<button class="btn btn-outline btn-sm btn-view-catalog" data-id="${escapeAttribute(tb.id)}" data-title="${escapeAttribute(tb.title)}" title="Danh mục bài học">📑 Bài học</button> `;
         actionButtons += `<button class="btn btn-outline btn-sm btn-view-textbook-pages" data-id="${escapeAttribute(tb.id)}" data-title="${escapeAttribute(tb.title)}" title="Xem nội dung các trang">📖 Xem</button> `;
         actionButtons += `<button class="btn btn-outline btn-sm btn-index-textbook" data-id="${escapeAttribute(tb.id)}" title="Lập chỉ mục lại">🔄</button> `;
@@ -237,6 +251,12 @@ async function loadTextbooks() {
         </tr>
       `;
     }).join("");
+
+    tbody.querySelectorAll(".btn-understand-textbook").forEach(btn => {
+      btn.addEventListener("click", () => {
+        startUnderstandingTextbook(btn.getAttribute("data-id"));
+      });
+    });
 
     tbody.querySelectorAll(".btn-view-catalog").forEach(btn => {
       btn.addEventListener("click", () => {
@@ -322,6 +342,61 @@ async function pollTextbookJob(jobId, textbookId) {
       if (consecutiveErrors >= 3) {
         clearInterval(timer);
         showToast("warning", "Không kết nối được để theo dõi tiến trình. Tác vụ trên máy chủ có thể vẫn đang chạy.");
+      }
+    }
+  }, 1200);
+}
+
+async function startUnderstandingTextbook(textbookId) {
+  try {
+    showToast("info", "Đang khởi chạy tiến trình bóc tách hiểu SGK đa phương thức...");
+    const res = await apiCall(`/api/teacher/textbooks/${textbookId}/understand`, "POST");
+    showToast("success", "Đã khởi chạy tiến trình hiểu SGK.");
+    await pollUnderstandingJob(res.jobId, textbookId);
+  } catch (err) {
+    showToast("error", "Lỗi khởi chạy hiểu SGK: " + err.message);
+  }
+}
+
+async function pollUnderstandingJob(jobId, textbookId) {
+  await loadTextbooks();
+  let consecutiveErrors = 0;
+  const timer = setInterval(async () => {
+    try {
+      const jobRes = await apiCall(`/api/teacher/jobs/${jobId}`);
+      consecutiveErrors = 0;
+      const job = jobRes.job;
+      if (!job) {
+        clearInterval(timer);
+        return;
+      }
+      if (job.status === "completed") {
+        clearInterval(timer);
+        showToast("success", "Hoàn tất phân tích hiểu SGK đa phương thức!");
+        await loadTextbooks();
+      } else if (job.status === "failed") {
+        clearInterval(timer);
+        showToast("error", "Phân tích SGK thất bại: " + (job.error || job.message || "Lỗi không xác định"));
+        await loadTextbooks();
+      } else if (job.status === "cancelled") {
+        clearInterval(timer);
+        showToast("warning", "Tác vụ hiểu SGK đã bị hủy.");
+        await loadTextbooks();
+      } else {
+        const row = document.querySelector(`[data-textbook-row="${textbookId}"]`);
+        if (row) {
+          const badge = row.querySelector(".badge-status");
+          if (badge) {
+            badge.className = "badge-status badge-warning";
+            badge.textContent = `🧠 Đang hiểu ${job.progress || 0}%`;
+          }
+        }
+      }
+    } catch (_) {
+      consecutiveErrors++;
+      if (consecutiveErrors >= 3) {
+        clearInterval(timer);
+        showToast("warning", "Mất kết nối theo dõi tiến trình.");
       }
     }
   }, 1200);
@@ -2546,6 +2621,8 @@ if (typeof module !== "undefined" && module.exports) {
     formatSafeSearchSnippet,
     getTextbookStatusPresentation,
     loadSchedule,
-    loadSchedules
+    loadSchedules,
+    startUnderstandingTextbook,
+    pollUnderstandingJob
   };
 }

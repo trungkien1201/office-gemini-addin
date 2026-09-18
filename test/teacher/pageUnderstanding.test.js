@@ -49,6 +49,12 @@ const { JobQueue } = require("../../src/teacher/jobQueue");
 const { TextbookIndexer } = require("../../src/teacher/textbooks/textbookIndexer");
 const { GeminiVisionOcrProvider, getProductionTextbookOcrProvider } = require("../../src/teacher/textbooks/providers/geminiVisionOcrProvider");
 const { buildGroundedLessonSourceContext } = require("../../src/teacher/lesson-plan/lessonPlanContextBuilder");
+const { validateSourceReferences } = require("../../src/teacher/lesson-plan/sourceReferenceValidator");
+const { validateLessonPlan } = require("../../src/teacher/lesson-plan/lessonPlanQa");
+const { LessonPlanV1Schema } = require("../../src/teacher/lesson-plan/lessonPlanSchema");
+const { generateLessonPlan } = require("../../src/teacher/lesson-plan/lessonPlanGenerator");
+const { hasOcrProvider } = require("../../src/teacher/textbooks/textbookOcr");
+const { getTextbookStatusPresentation } = require("../../teacher/teacher");
 
 function createTempDb() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "teacher-understanding-test-"));
@@ -796,4 +802,474 @@ test("API: GET /schedule-items/:id/evidence-pack returns compiled evidence pack"
     try { db.db.close(); } catch (_) {}
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("Full pipeline visual source references validate through LessonPlanV1 and deterministic grounding", () => {
+  const pack = {
+    schemaVersion: "evidence-v1",
+    lessonIdentity: {
+      textbookId: "tb-1",
+      catalogLessonId: "cat-1",
+      subject: "Tiếng Việt",
+      grade: 1,
+      bookSeriesId: "ket-noi-tri-thuc",
+      title: "Bài 2: c, k"
+    },
+    pageRange: { startPage: 10, endPage: 10 },
+    pages: [{ pageNumber: 10, headings: ["Bài 2: c, k"], textSummary: "Tìm tiếng chứa c, k", warnings: [] }],
+    verifiedExercises: [
+      { id: "ex_p10_1", pageNumber: 10, label: "Bài 2", prompt: "Tìm và viết tên sự vật bắt đầu bằng c hoặc k", subQuestions: [], hasVisual: true, visualRefs: ["vis_p10_1"] }
+    ],
+    verifiedReadings: [
+      { id: "read_p10_1", pageNumber: 10, type: "paragraph", text: "Tìm và viết tên sự vật bắt đầu bằng c hoặc k trong các hình dưới đây." }
+    ],
+    verifiedVisuals: [
+      { id: "vis_p10_1", pageNumber: 10, type: "illustration", description: "Con cá bơi dưới nước", pedagogicalRole: "exercise_target", labels: ["cá"] }
+    ],
+    corpusHash: "hash_tv1"
+  };
+
+  const candidatePlan = {
+    schemaVersion: "lesson-plan-v1",
+    identity: {
+      subject: "Tiếng Việt",
+      grade: 1,
+      bookSeriesId: "ket-noi-tri-thuc",
+      lessonTitle: "Bài 2: c, k",
+      lessonPart: null,
+      totalDurationMinutes: 35
+    },
+    source: {
+      textbookId: "tb-1",
+      catalogLessonId: "cat-1",
+      startPage: 10,
+      endPage: 10,
+      revision: 0
+    },
+    requirements: {
+      competencies: [
+        { id: "OBJ-1", category: "specific", description: "Nhận biết âm c và âm k qua tranh." },
+        { id: "OBJ-2", category: "specific", description: "Tìm đúng tên sự vật bắt đầu bằng c, k." }
+      ],
+      qualities: ["Chăm chỉ học tập."]
+    },
+    materials: {
+      teacher: ["SGK Tiếng Việt 1", "Tranh minh họa"],
+      students: ["SGK, vở bài tập"]
+    },
+    activities: [
+      {
+        id: "act-1",
+        name: "Khám phá và quan sát tranh",
+        phase: "Khởi động / Khám phá",
+        durationMinutes: 15,
+        objectiveIds: ["OBJ-1"],
+        teacherActions: "Giáo viên hướng dẫn học sinh quan sát con cá trong tranh.",
+        studentActions: "Học sinh quan sát tranh con cá và nêu tên sự vật bắt đầu bằng chữ c.",
+        questions: ["Trong tranh vẽ con gì?", "Từ con cá bắt đầu bằng âm gì?"],
+        expectedProducts: "Học sinh chỉ vào tranh và nói từ con cá.",
+        assessment: "Đánh giá khả năng quan sát và phát âm.",
+        isAiSupplemented: false,
+        sourceReferences: [
+          { pdfPage: 10, sourceType: "visual", evidenceId: "vis_p10_1", note: "Hình vẽ con cá làm ngữ liệu cho bài 2" },
+          { pdfPage: 10, sourceType: "exercise", evidenceId: "ex_p10_1", note: "Yêu cầu bài 2" }
+        ]
+      },
+      {
+        id: "act-2",
+        name: "Luyện tập viết chữ",
+        phase: "Luyện tập",
+        durationMinutes: 15,
+        objectiveIds: ["OBJ-2"],
+        teacherActions: "Giáo viên hướng dẫn viết.",
+        studentActions: "Học sinh viết vào vở.",
+        questions: [],
+        expectedProducts: "Vở viết chữ c, k sạch đẹp.",
+        assessment: "",
+        isAiSupplemented: false,
+        sourceReferences: [
+          { pdfPage: 10, sourceType: "text", evidence: "Tìm và viết tên sự vật bắt đầu bằng c hoặc k" }
+        ]
+      },
+      {
+        id: "act-3",
+        name: "Vận dụng và củng cố",
+        phase: "Vận dụng",
+        durationMinutes: 5,
+        objectiveIds: ["OBJ-1"],
+        teacherActions: "Giáo viên tổng kết bài học.",
+        studentActions: "Học sinh lắng nghe và ghi nhớ.",
+        questions: [],
+        expectedProducts: "",
+        assessment: "",
+        isAiSupplemented: true,
+        sourceReferences: []
+      }
+    ]
+  };
+
+  // 1. Zod parse validates without stripping sourceType or evidenceId
+  const parsed = LessonPlanV1Schema.parse(candidatePlan);
+  assert.equal(parsed.activities[0].sourceReferences[0].sourceType, "visual");
+  assert.equal(parsed.activities[0].sourceReferences[0].evidenceId, "vis_p10_1");
+  assert.equal(parsed.activities[0].sourceReferences[1].sourceType, "exercise");
+  assert.equal(parsed.activities[0].sourceReferences[1].evidenceId, "ex_p10_1");
+
+  // 2. Source reference validator passes
+  const vRefRes = validateSourceReferences(parsed.activities, {}, {
+    startPage: 10,
+    endPage: 10,
+    evidencePack: pack
+  });
+  assert.equal(vRefRes.isValid, true);
+  assert.equal(vRefRes.invalidReferences.length, 0);
+
+  // 3. Deterministic grounding succeeds
+  const dRes = verifyDeterministicGrounding(parsed, pack);
+  assert.equal(dRes.isValid, true);
+  assert.equal(dRes.fatalErrors.length, 0);
+
+  // 4. Invalid reference (pointing to wrong visual ID) fails
+  const invalidActivities = [
+    {
+      id: "act-invalid",
+      sourceReferences: [
+        { pdfPage: 10, sourceType: "visual", evidenceId: "vis_unknown", note: "Tranh không có" }
+      ]
+    }
+  ];
+  const invalidVRefRes = validateSourceReferences(invalidActivities, {}, {
+    startPage: 10,
+    endPage: 10,
+    evidencePack: pack
+  });
+  assert.equal(invalidVRefRes.isValid, false);
+  assert.ok(invalidVRefRes.invalidReferences.some(e => e.code === "VISUAL_EVIDENCE_NOT_FOUND"));
+});
+
+test("PageUnderstanding: Dangling visualRefs trigger needsReview: true and VISUAL_REF_NOT_FOUND", async () => {
+  const mockAi = JSON.stringify({
+    headings: [{ text: "Bài 1", level: 1, sectionType: "lesson_title" }],
+    contentBlocks: [{ id: "b1", type: "paragraph", text: "Nội dung bài học" }],
+    exercises: [
+      {
+        id: "ex_1",
+        label: "Bài 1",
+        prompt: "Quan sát hình dưới đây",
+        subQuestions: [],
+        visualDependency: true,
+        visualRefs: ["vis_ghost_999"]
+      }
+    ],
+    visualElements: [
+      {
+        id: "vis_real_1",
+        type: "illustration",
+        description: "Hình vẽ quả táo",
+        labels: ["Táo"],
+        pedagogicalRole: "exercise_target"
+      }
+    ]
+  });
+
+  const res = await generatePageUnderstanding({
+    pageNumber: 1,
+    rawText: "Bài 1 Quan sát hình dưới đây",
+    mockAiResponse: mockAi,
+    routing: { useVision: true, reason: "visual_observation" }
+  });
+
+  assert.equal(res.needsReview, true);
+  assert.ok(res.warnings.includes("VISUAL_REF_NOT_FOUND"));
+});
+
+test("PageUnderstanding: Vision failure modes fail safely with needsReview: true", async () => {
+  // Mode 1: No image source available
+  const noImageRes = await generatePageUnderstanding({
+    pageNumber: 1,
+    rawText: "Bài 1 Quan sát hình",
+    routing: { useVision: true, reason: "visual_observation" }
+  });
+  assert.equal(noImageRes.needsReview, true);
+  assert.ok(noImageRes.warnings.includes("VISION_IMAGE_UNAVAILABLE"));
+
+  // Mode 2: AI call throws
+  const failingAiClient = {
+    resolveRuntime: () => ({ provider: "9router", model: "ag/gemini-3.8-flash-high" }),
+    callAi: async () => { throw new Error("Connection timed out to vision model"); }
+  };
+  const callFailedRes = await generatePageUnderstanding({
+    pageNumber: 1,
+    rawText: "Bài 1 Quan sát hình",
+    routing: { useVision: true, reason: "visual_observation" },
+    pageImageBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    aiClient: failingAiClient
+  });
+  assert.equal(callFailedRes.needsReview, true);
+  assert.ok(callFailedRes.warnings.includes("VISION_CALL_FAILED"));
+
+  // Mode 3: Malformed AI output
+  const invalidOutputClient = {
+    resolveRuntime: () => ({ provider: "9router", model: "ag/gemini-3.8-flash-high" }),
+    callAi: async () => "Xin chào, tôi là AI và tôi không trả về JSON."
+  };
+  const outputInvalidRes = await generatePageUnderstanding({
+    pageNumber: 1,
+    rawText: "Bài 1 Quan sát hình",
+    routing: { useVision: true, reason: "visual_observation" },
+    pageImageBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    aiClient: invalidOutputClient
+  });
+  assert.equal(outputInvalidRes.needsReview, true);
+  assert.ok(outputInvalidRes.warnings.includes("VISION_OUTPUT_INVALID"));
+});
+
+test("Quality-aware understanding completion status sets review when failures occur", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+  const queue = new JobQueue({ db });
+
+  try {
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 2,
+      subject: "Toán",
+      title: "Toán 2",
+      pdf_path: path.join(tmpDir, "toan2.pdf"),
+      page_count: 2
+    });
+
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textContent: "Bài 1 quan sát hình vẽ"
+    });
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 2,
+      textContent: "Bài 2 quan sát tranh"
+    });
+
+    // Run understand with mock producing invalid output on page 2
+    const req = {
+      method: "POST",
+      body: {
+        mockAiResponse: (prompt) => {
+          if (prompt.includes("trang sách giáo khoa số 2")) {
+            return "MALFORMED_OUTPUT";
+          }
+          return JSON.stringify({
+            headings: [{ text: "Bài 1", level: 1, sectionType: "lesson_title" }],
+            contentBlocks: [{ id: "b1", type: "paragraph", text: "Nội dung" }],
+            exercises: [],
+            visualElements: []
+          });
+        }
+      }
+    };
+
+    let resStatus = 0;
+    let resData = null;
+    const res = {
+      writeHead(s) { resStatus = s; },
+      end(d) { resData = JSON.parse(d); }
+    };
+
+    await handleTeacherApi(req, res, `/api/teacher/textbooks/${tb.id}/understand`, {}, { db, storage, queue });
+    assert.equal(resStatus, 202);
+
+    // Wait for understand job to finish
+    await queue.waitForJob(resData.jobId, 5000);
+
+    const updatedTb = db.getTextbook(tb.id);
+    // Quality-aware: because page 2 has VISION_OUTPUT_INVALID / needsReview, status becomes review
+    assert.equal(updatedTb.understanding_status, "review");
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Understanding cancel lock race: 409 during flight, 202 after settled", async () => {
+  const { db, storage, tmpDir } = createTempDb();
+  const queue = new JobQueue({ db });
+
+  try {
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Tin học",
+      title: "Tin học 3",
+      pdf_path: path.join(tmpDir, "tin3.pdf"),
+      page_count: 1
+    });
+
+    db.addTextbookPage({
+      textbookId: tb.id,
+      pageNumber: 1,
+      textContent: "Trang 1"
+    });
+
+    let resolveSlowAi = null;
+    const slowAiPromise = new Promise((resolve) => { resolveSlowAi = resolve; });
+
+    const req1 = {
+      method: "POST",
+      body: {
+        mockAiResponse: () => slowAiPromise
+      }
+    };
+
+    let resStatus1 = 0;
+    let resData1 = null;
+    const res1 = {
+      writeHead(s) { resStatus1 = s; },
+      end(d) { resData1 = JSON.parse(d); }
+    };
+
+    await handleTeacherApi(req1, res1, `/api/teacher/textbooks/${tb.id}/understand`, {}, { db, storage, queue });
+    assert.equal(resStatus1, 202);
+
+    // Cancel the job while in flight
+    queue.cancelJob(resData1.jobId);
+
+    // Immediate second POST while slow AI is still in flight -> must receive 409
+    let resStatus2 = 0;
+    let resData2 = null;
+    const res2 = {
+      writeHead(s) { resStatus2 = s; },
+      end(d) { resData2 = JSON.parse(d); }
+    };
+    await handleTeacherApi({ method: "POST", body: {} }, res2, `/api/teacher/textbooks/${tb.id}/understand`, {}, { db, storage, queue });
+    assert.equal(resStatus2, 409);
+    assert.equal(resData2.code, "TEXTBOOK_UNDERSTANDING_ALREADY_RUNNING");
+
+    // Let the in-flight job settle
+    resolveSlowAi("{\"headings\":[],\"contentBlocks\":[],\"exercises\":[],\"visualElements\":[]}");
+    await queue.waitForJob(resData1.jobId, 5000);
+
+    // Once settled, lock is released -> subsequent POST succeeds with 202
+    let resStatus3 = 0;
+    let resData3 = null;
+    const res3 = {
+      writeHead(s) { resStatus3 = s; },
+      end(d) { resData3 = JSON.parse(d); }
+    };
+    await handleTeacherApi({ method: "POST", body: { mockAiResponse: "{}" } }, res3, `/api/teacher/textbooks/${tb.id}/understand`, {}, { db, storage, queue });
+    assert.equal(resStatus3, 202);
+    await queue.waitForJob(resData3.jobId, 5000);
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("OCR confidence returns null and hasOcrProvider calls isAvailable()", async () => {
+  const provider = new GeminiVisionOcrProvider({
+    isAvailable: () => true
+  });
+  assert.equal(provider.isAvailable(), true);
+  assert.equal(hasOcrProvider({ ocrProvider: provider }), true);
+
+  const unavailableProvider = new GeminiVisionOcrProvider({
+    isAvailable: () => false
+  });
+  assert.equal(unavailableProvider.isAvailable(), false);
+  assert.equal(hasOcrProvider({ ocrProvider: unavailableProvider }), false);
+
+  // Recognition returns confidence: null without fabrication
+  const ocrResult = await provider.recognize("dummy.png", {
+    mockAiResponse: "Chữ nhận diện được"
+  });
+  assert.equal(ocrResult.text, "Chữ nhận diện được");
+  assert.equal(ocrResult.confidence, null);
+});
+
+test("UI Status Presentation and availability badge reflect understanding status", async () => {
+  assert.equal(getTextbookStatusPresentation("indexed", "understanding").label, "🖼 Đang hiểu hình ảnh");
+  assert.equal(getTextbookStatusPresentation("indexed", "review").label, "⚠️ Cần kiểm tra");
+  assert.equal(getTextbookStatusPresentation("indexed", "completed").label, "🧠 Đã hiểu SGK");
+  assert.equal(getTextbookStatusPresentation("indexed", "partial").label, "🧩 Hiểu một phần");
+
+  const { db, storage, tmpDir } = createTempDb();
+  try {
+    const tb = db.createTextbook({
+      book_series_id: "ket-noi-tri-thuc",
+      grade: 3,
+      subject: "Tin học",
+      title: "Tin học 3",
+      pdf_path: path.join(tmpDir, "tin3.pdf")
+    });
+    db.updateTextbookIndexStatus(tb.id, "indexed");
+    db.updateTextbookUnderstandingStatus(tb.id, "review");
+
+    const schId = crypto.randomUUID();
+    db.createSchedule({ id: schId });
+    db.addScheduleItem(schId, {
+      subject: "Tin học",
+      grade: 3,
+      lesson_title: "Bài 1"
+    });
+
+    let resStatus = 0;
+    let resData = null;
+    const req = { method: "GET" };
+    const res = {
+      writeHead(s) { resStatus = s; },
+      end(d) { resData = JSON.parse(d); }
+    };
+
+    await handleTeacherApi(req, res, `/api/teacher/schedules/${schId}/availability`, {}, { db, storage });
+    assert.equal(resStatus, 200);
+    assert.equal(resData.items[0].textbook.understandingStatus, "review");
+  } finally {
+    try { db.db.close(); } catch (_) {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Visual routing does not force Vision for sparse page when images are not present", () => {
+  const result = evaluateVisualRouting("Lời nói đầu của sách giáo khoa.", {
+    hasImages: false,
+    imageAvailable: true,
+    pageNumber: 2
+  });
+  assert.equal(result.useVision, false);
+});
+
+test("Real elementary visual exercise: Bài 2 Tìm và viết tên sự vật bắt đầu bằng c hoặc k", async () => {
+  const mockAiUnderstanding = JSON.stringify({
+    headings: [
+      { text: "Bài 2: c, k", level: 1, sectionType: "lesson_title" }
+    ],
+    contentBlocks: [
+      { id: "b1", type: "paragraph", text: "Bài 2. Tìm và viết tên sự vật bắt đầu bằng c hoặc k trong các hình dưới đây:" }
+    ],
+    exercises: [
+      {
+        id: "ex_p15_2",
+        label: "Bài 2",
+        prompt: "Tìm và viết tên sự vật bắt đầu bằng c hoặc k trong các hình dưới đây",
+        subQuestions: ["Hình 1", "Hình 2", "Hình 3"],
+        visualDependency: true,
+        visualRefs: ["vis_ca", "vis_keo", "vis_kinh"]
+      }
+    ],
+    visualElements: [
+      { id: "vis_ca", type: "illustration", description: "Con cá bơi", pedagogicalRole: "exercise_target", labels: ["cá"] },
+      { id: "vis_keo", type: "illustration", description: "Cái kéo", pedagogicalRole: "exercise_target", labels: ["kéo"] },
+      { id: "vis_kinh", type: "illustration", description: "Cái kính mắt", pedagogicalRole: "exercise_target", labels: ["kính"] }
+    ]
+  });
+
+  const understanding = await generatePageUnderstanding({
+    pageNumber: 15,
+    rawText: "Bài 2. Tìm và viết tên sự vật bắt đầu bằng c hoặc k trong các hình dưới đây:",
+    mockAiResponse: mockAiUnderstanding,
+    routing: { useVision: true, reason: "visual_observation" }
+  });
+
+  assert.equal(understanding.exercises[0].visualRefs.length, 3);
+  assert.equal(understanding.visualElements.length, 3);
+  assert.equal(understanding.needsReview, false);
+  assert.equal(understanding.provider, "9router");
 });

@@ -75,7 +75,11 @@ async function ocrPage(imagePath, options = {}) {
 
 function hasOcrProvider(options = {}) {
   const provider = (options && options.ocrProvider) || globalOcrProvider;
-  return Boolean(provider && (typeof provider.recognize === "function" || typeof provider === "function"));
+  if (!provider) return false;
+  if (typeof provider.isAvailable === "function") {
+    return Boolean(provider.isAvailable());
+  }
+  return Boolean(typeof provider.recognize === "function" || typeof provider === "function");
 }
 
 module.exports = {

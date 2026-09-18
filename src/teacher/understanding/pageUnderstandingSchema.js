@@ -81,6 +81,7 @@ const PageUnderstandingV1Schema = z.object({
   nativeTextAvailable: z.boolean().default(false),
   ocrUsed: z.boolean().default(false),
   visionUsed: z.boolean().default(false),
+  provider: z.string().nullable().optional(),
   model: z.string().nullable().optional(),
   needsReview: z.boolean().default(false),
   warnings: z.array(z.string()).default([]),

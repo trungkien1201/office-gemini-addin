@@ -182,7 +182,8 @@ function validateLessonPlan(plan, context = {}) {
   if (context && context.sourcePagesMap) {
     const refCheck = validateSourceReferences(activities, context.sourcePagesMap, {
       startPage: context.startPage || (plan.source && plan.source.startPage) || 1,
-      endPage: context.endPage || (plan.source && plan.source.endPage) || 999
+      endPage: context.endPage || (plan.source && plan.source.endPage) || 999,
+      evidencePack: context.evidencePack
     });
 
     if (!refCheck.isValid) {

@@ -307,7 +307,11 @@ QUY TẮC BẮT BUỘC ĐẢM BẢO CHẤT LƯỢNG (QA CONTRACTS):
 2. TẤT CẢ các mục tiêu "OBJ-X" khai báo ở phần Yêu cầu cần đạt PHẢI được liên kết vào ít nhất một hoạt động (trong trường "objectiveIds" của hoạt động).
 3. Mỗi hoạt động BẮT BUỘC phải có đầy đủ hoạt động của giáo viên ("teacherActions") và hoạt động của học sinh ("studentActions"). Học sinh là trung tâm của hoạt động.
 4. Tổng thời lượng "durationMinutes" của tất cả các hoạt động PHẢI CHÍNH XÁC BẰNG ${totalDurationMinutes} phút. Không được lệch dù chỉ 1 phút.
-5. Trích dẫn nguồn SGK ("sourceReferences"): "pdfPage" phải nằm trong khoảng [${context.startPage}, ${context.endPage}]. "evidence" PHẢI LÀ TRÍCH DẪN NGUYÊN VĂN từ nội dung của trang đó trong ngữ liệu SGK ở trên. Tuyệt đối không bịa đặt nội dung không có trong SGK.
+5. Trích dẫn nguồn SGK ("sourceReferences"): "pdfPage" phải nằm trong khoảng [${context.startPage}, ${context.endPage}].
+- Nguồn văn bản: { "pdfPage": ${context.startPage}, "sourceType": "text", "evidence": "trích dẫn nguyên văn" }
+- Nguồn bài tập: { "pdfPage": ${context.startPage}, "sourceType": "exercise", "evidenceId": "ex_p${context.startPage}_1" }
+- Nguồn hình ảnh: { "pdfPage": ${context.startPage}, "sourceType": "visual", "evidenceId": "vis_p${context.startPage}_1" }
+TUYỆT ĐỐI KHÔNG tự bịa mô tả tranh làm trích dẫn nguyên văn ("evidence"). Dùng "sourceType": "visual" kèm "evidenceId" tương ứng trong danh mục verifiedVisuals.
 6. Mọi hoạt động không được đánh dấu "isAiSupplemented": true BẮT BUỘC phải có ít nhất 1 trích dẫn sourceReferences hợp lệ từ SGK. Giáo án phải có ít nhất 1 hoạt động cốt lõi bám sát SGK.
 7. Chỉ trả về JSON THUẦN TÚY tuân thủ cấu trúc lesson-plan-v1 dưới đây, không bọc thêm văn bản giải thích ngoài code block json:
 
@@ -352,7 +356,7 @@ QUY TẮC BẮT BUỘC ĐẢM BẢO CHẤT LƯỢNG (QA CONTRACTS):
       "expectedProducts": "...",
       "assessment": "...",
       "sourceReferences": [
-        { "pdfPage": ${context.startPage}, "evidence": "trích dẫn thật từ ngữ liệu SGK" }
+        { "pdfPage": ${context.startPage}, "sourceType": "text", "evidence": "trích dẫn thật từ ngữ liệu SGK" }
       ],
       "isAiSupplemented": false
     }
@@ -378,6 +382,18 @@ async function generateGroundedLessonPlan(db, scheduleItemId, options = {}) {
   try {
     // 1. Build and validate source context
     const context = await buildGroundedLessonSourceContext(db, scheduleItemId, options);
+
+    // Requirement 8: Guard against missing/incomplete visual evidence
+    if (context.evidencePack && Array.isArray(context.evidencePack.warnings)) {
+      if (context.evidencePack.warnings.includes("EVIDENCE_VISUAL_INCOMPLETE")) {
+        if (!options.allowIncompleteVisual && !options.approvedVisualReview) {
+          const err = new Error("Bài học có bài tập phụ thuộc yếu tố trực quan nhưng ngữ liệu hình ảnh chưa hoàn tất hoặc bị lỗi. Cần giáo viên kiểm tra trước khi soạn giáo án.");
+          err.code = "EVIDENCE_VISUAL_INCOMPLETE";
+          throw err;
+        }
+      }
+    }
+
     const totalDurationMinutes = Number(options.totalDurationMinutes) || 35;
 
     // Fresh plan guard when requested

@@ -144,6 +144,13 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
       }
     }
 
+    if (Array.isArray(understanding.warnings)) {
+      for (const w of understanding.warnings) {
+        if (!pageWarnings.includes(w)) pageWarnings.push(w);
+        if (!packWarnings.includes(w)) packWarnings.push(w);
+      }
+    }
+
     // Collect page summary
     const headingsList = Array.isArray(understanding.headings)
       ? understanding.headings.map(h => typeof h === "string" ? h : h.text).filter(Boolean)
@@ -205,6 +212,24 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
           confidence: vis.confidence !== undefined ? vis.confidence : undefined
         });
       }
+    }
+  }
+
+  // Check if any visual exercises are missing visual elements or if vision failed
+  const visualIds = new Set(verifiedVisuals.map(v => v.id));
+  const hasIncompleteVisualExercise = verifiedExercises.some(ex => {
+    if (!ex.hasVisual) return false;
+    if (!ex.visualRefs || ex.visualRefs.length === 0) return true;
+    return ex.visualRefs.some(refId => !visualIds.has(refId));
+  });
+
+  const hasVisionFailureWarning = packWarnings.some(w =>
+    ["VISION_IMAGE_UNAVAILABLE", "VISION_CALL_FAILED", "VISION_OUTPUT_INVALID", "VISUAL_REF_NOT_FOUND"].includes(w)
+  );
+
+  if (hasIncompleteVisualExercise || hasVisionFailureWarning) {
+    if (!packWarnings.includes("EVIDENCE_VISUAL_INCOMPLETE")) {
+      packWarnings.push("EVIDENCE_VISUAL_INCOMPLETE");
     }
   }
 

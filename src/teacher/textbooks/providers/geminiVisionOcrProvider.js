@@ -12,6 +12,36 @@ class GeminiVisionOcrProvider {
   constructor(options = {}) {
     this.aiService = options.aiService || getTeacherAiService(options.serverConfig);
     this.serverConfig = options.serverConfig || null;
+    this.customIsAvailable = options.isAvailable;
+  }
+
+  /**
+   * Checks if OCR provider has valid credentials/availability to perform OCR.
+   * @returns {boolean}
+   */
+  isAvailable() {
+    if (typeof this.customIsAvailable === "function") {
+      return Boolean(this.customIsAvailable());
+    }
+    if (typeof this.customIsAvailable === "boolean") {
+      return this.customIsAvailable;
+    }
+    if (this.aiService && typeof this.aiService.isAvailable === "function") {
+      return Boolean(this.aiService.isAvailable());
+    }
+    try {
+      const { getSessionKeys } = require("../../aiService");
+      const session = getSessionKeys();
+      if (session && (session.hasGoogleKey || session.hasNineRouterKey)) return true;
+    } catch (_) {}
+    try {
+      const { readSharedConfig } = require("../../../sharedConfig");
+      const shared = readSharedConfig();
+      if (shared && (shared.apiKey || shared.googleApiKey || shared.routerApiKey)) return true;
+    } catch (_) {}
+    if (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.NINE_ROUTER_API_KEY) return true;
+    if (this.serverConfig && (this.serverConfig.apiKey || this.serverConfig.routerApiKey || this.serverConfig.googleApiKey)) return true;
+    return false;
   }
 
   /**
@@ -45,7 +75,7 @@ class GeminiVisionOcrProvider {
       }
       return {
         text: String(mock || "").trim(),
-        confidence: 0.95,
+        confidence: null,
         needsReview: false,
         warnings: []
       };
@@ -92,7 +122,7 @@ Quy tắc bắt buộc:
 
       return {
         text: cleanedText,
-        confidence: cleanedText.length > 0 ? 0.92 : null,
+        confidence: null,
         needsReview,
         warnings: needsReview ? ["OCR_EMPTY_RESULT"] : []
       };

@@ -1687,6 +1687,12 @@ class TeacherDatabase {
 
   updateTextbookUnderstandingStatus(id, status) {
     const rawId = (id && typeof id === "object") ? id.id : id;
+    const allowed = ["pending", "understanding", "review", "completed", "partial", "error"];
+    if (!allowed.includes(status)) {
+      const err = new Error(`Trạng thái hiểu SGK không hợp lệ: ${status}`);
+      err.code = "INVALID_UNDERSTANDING_STATUS";
+      throw err;
+    }
     const current = this.getTextbook(rawId);
     if (!current) throw new Error("Không tìm thấy sách giáo khoa.");
     this.db.prepare("UPDATE textbooks SET understanding_status = ? WHERE id = ?").run(status, rawId);

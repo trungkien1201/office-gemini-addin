@@ -95,7 +95,6 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
         if (tid) {
           reservedIndexJobs.delete(tid);
           reservedBatchScheduleJobs.delete(tid);
-          activeUnderstandingLocks.delete(tid);
         }
       } catch (_) {}
     });
@@ -921,12 +920,27 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
                 progress(pct, `Đã hoàn tất ${processedCount}/${totalPagesToProcess} trang.`);
               }
 
-              // Section 23: Partial vs Complete coverage
+              // Section 23: Quality-aware completion status
               const allCurrent = db.getPageUnderstandings(id, 1, currentTb.page_count, {
                 revision: currentTb.index_revision
               });
               const isComplete = (currentTb.page_count > 0 && allCurrent.length >= currentTb.page_count);
-              const finalStatus = isComplete ? "completed" : "partial";
+
+              const hasReviewIssues = allCurrent.some(item => {
+                const u = item.understanding || item;
+                if (u.needsReview) return true;
+                const warnings = Array.isArray(u.warnings) ? u.warnings : [];
+                return warnings.some(w => ["VISION_CALL_FAILED", "VISION_OUTPUT_INVALID", "VISION_IMAGE_UNAVAILABLE", "VISUAL_REF_NOT_FOUND"].includes(w));
+              });
+
+              let finalStatus;
+              if (hasReviewIssues) {
+                finalStatus = "review";
+              } else if (isComplete) {
+                finalStatus = "completed";
+              } else {
+                finalStatus = "partial";
+              }
               db.updateTextbookUnderstandingStatus(id, finalStatus);
 
               return {
@@ -1297,6 +1311,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
                 exists: false,
                 ready: false,
                 status: "not_found",
+                understandingStatus: "none",
                 reason: "TEXTBOOK_NOT_FOUND",
                 textbookId: null,
                 title: null,
@@ -1325,6 +1340,7 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
                 exists: true,
                 ready,
                 status: st,
+                understandingStatus: bestCandidate.understanding_status || "pending",
                 reason,
                 textbookId: bestCandidate.id,
                 title: bestCandidate.title,

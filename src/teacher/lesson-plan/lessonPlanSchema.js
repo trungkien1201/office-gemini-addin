@@ -4,8 +4,29 @@ const { z } = require("zod");
 
 const SourceReferenceSchema = z.object({
   pdfPage: z.number().int().positive({ message: "Số trang PDF phải là số nguyên dương" }),
-  evidence: z.string().min(1, { message: "Trích dẫn bằng chứng từ SGK không được để trống" }),
+  sourceType: z.enum(["text", "exercise", "visual"]).default("text"),
+  evidenceId: z.string().optional(),
+  evidence: z.string().optional(),
   note: z.string().optional()
+}).superRefine((val, ctx) => {
+  const type = val.sourceType || "text";
+  if (type === "text") {
+    if (!val.evidence || !String(val.evidence).trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Nguồn text yêu cầu evidence là trích dẫn nguyên văn từ SGK",
+        path: ["evidence"]
+      });
+    }
+  } else if (type === "exercise" || type === "visual") {
+    if (!val.evidenceId || !String(val.evidenceId).trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Nguồn ${type} yêu cầu evidenceId hợp lệ`,
+        path: ["evidenceId"]
+      });
+    }
+  }
 });
 
 const CompetencySchema = z.object({
