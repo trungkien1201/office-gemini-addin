@@ -202,8 +202,8 @@ function setupFreshGroundedLessonPlan(db, overrides = {}) {
 
   try {
     db.db.prepare(`
-      INSERT OR REPLACE INTO textbooks (id, book_series_id, grade, subject, volume, title, edition_year, publisher, pdf_path, index_status, index_revision, page_count, uploaded_at)
-      VALUES ('sgk-toan-3-tap-2', 'ket-noi-tri-thuc', 3, 'Toán', 2, 'Toán 3 Tập 2', 2023, 'NXB Giáo dục', 'storage/toan3.pdf', 'indexed', 1, 80, ?)
+      INSERT OR REPLACE INTO textbooks (id, book_series_id, grade, subject, volume, title, edition_year, publisher, pdf_path, index_status, index_revision, page_count, understanding_status, uploaded_at)
+      VALUES ('sgk-toan-3-tap-2', 'ket-noi-tri-thuc', 3, 'Toán', 2, 'Toán 3 Tập 2', 2023, 'NXB Giáo dục', 'storage/toan3.pdf', 'indexed', 1, 80, 'completed', ?)
     `).run(now);
   } catch (_) {}
 
@@ -212,6 +212,45 @@ function setupFreshGroundedLessonPlan(db, overrides = {}) {
       INSERT OR REPLACE INTO lesson_catalog (id, textbook_id, textbook_index_revision, lesson_number, title, normalized_title, period_label, start_page, end_page, status, created_at, updated_at)
       VALUES ('bai-42', 'sgk-toan-3-tap-2', 1, 42, 'Phép cộng trong phạm vi 10 000', 'phep cong trong pham vi 10 000', 'Tiết 1', 12, 15, 'confirmed', ?, ?)
     `).run(now, now);
+  } catch (_) {}
+
+  for (let p = 12; p <= 15; p++) {
+    try {
+      db.upsertPageUnderstanding({
+        textbookId: "sgk-toan-3-tap-2",
+        pageNumber: p,
+        textbookIndexRevision: 1,
+        understanding: {
+          schemaVersion: "v1",
+          pageNumber: p,
+          contentBlocks: [{ id: `b_${p}`, type: "paragraph", text: `Nội dung SGK trang ${p}` }],
+          exercises: [],
+          visualElements: []
+        }
+      });
+    } catch (_) {}
+  }
+
+  const { buildLessonEvidencePack } = require("../../src/teacher/evidence/lessonEvidencePackBuilder");
+  let corpusHash = "mock-hash";
+  try {
+    const pack = buildLessonEvidencePack(db, {
+      textbookId: "sgk-toan-3-tap-2",
+      catalogLessonId: "bai-42",
+      canonicalSubject: "Toán",
+      subject: "Toán",
+      grade: 3,
+      bookSeriesId: "ket-noi-tri-thuc",
+      title: "Phép cộng trong phạm vi 10 000",
+      lessonPart: "Tiết 1",
+      startPage: 12,
+      endPage: 15,
+      requireUnderstandingReady: true,
+      allowLegacyTextGrounding: false
+    });
+    if (pack && pack.corpusHash) {
+      corpusHash = pack.corpusHash;
+    }
   } catch (_) {}
 
   db.createSchedule({ id: schId, week_number: 1 });
@@ -227,7 +266,15 @@ function setupFreshGroundedLessonPlan(db, overrides = {}) {
     ...(overrides.scheduleItem || {})
   });
 
-  const plan = createSamplePlan(overrides.plan || {});
+  const samplePlanOverrides = overrides.plan || {};
+  const plan = createSamplePlan({
+    ...samplePlanOverrides,
+    metadata: {
+      evidenceCorpusHash: corpusHash,
+      textbookIndexRevision: 1,
+      ...(samplePlanOverrides.metadata || {})
+    }
+  });
   db.saveGeneratedLessonPlan({
     schedule_item_id: itemId,
     subject: overrides.subject || "Toán",

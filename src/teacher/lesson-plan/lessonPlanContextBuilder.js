@@ -88,6 +88,11 @@ async function buildGroundedLessonSourceContext(db, scheduleItemId, options = {}
       error.code = "TEXTBOOK_UNDERSTANDING_PARTIAL";
       throw error;
     }
+    if (uSt === "error") {
+      const error = new Error("Sách giáo khoa gặp lỗi trong quá trình phân tích bóc tách (Page Understanding).");
+      error.code = "TEXTBOOK_UNDERSTANDING_ERROR";
+      throw error;
+    }
     if (uSt === "completed" && textbook.page_count > 0) {
       const pCount = Number(textbook.page_count);
       const rev = Number(textbook.index_revision || 0);

@@ -180,15 +180,8 @@ function checkGeneratedPlanFreshness(db, plan, scheduleItem, options = {}) {
       const planHash = (plan.metadata && plan.metadata.evidenceCorpusHash) || undefined;
       const allowLegacy = Boolean(options && options.allowLegacyTextGrounding);
       const uSt = grounding.textbook.understanding_status || "pending";
-      const isMultimodalContext = Boolean(
-        planHash ||
-        uSt === "completed" ||
-        uSt === "review" ||
-        uSt === "partial" ||
-        uSt === "understanding"
-      );
 
-      if (!allowLegacy && isMultimodalContext) {
+      if (!allowLegacy) {
         if (uSt === "pending") {
           return {
             isStale: true,

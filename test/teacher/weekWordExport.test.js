@@ -193,8 +193,8 @@ async function setupTestEnvironment() {
   // 2. Textbook & Catalog
   try {
     db.db.prepare(`
-      INSERT OR REPLACE INTO textbooks (id, book_series_id, grade, subject, volume, title, edition_year, publisher, pdf_path, index_status, index_revision, page_count, uploaded_at)
-      VALUES ('sgk-toan-3-tap-2', 'ket-noi-tri-thuc', 3, 'Toán', 2, 'Toán 3 Tập 2', 2023, 'NXB Giáo dục', 'storage/toan3.pdf', 'indexed', 1, 80, ?)
+      INSERT OR REPLACE INTO textbooks (id, book_series_id, grade, subject, volume, title, edition_year, publisher, pdf_path, index_status, index_revision, page_count, understanding_status, uploaded_at)
+      VALUES ('sgk-toan-3-tap-2', 'ket-noi-tri-thuc', 3, 'Toán', 2, 'Toán 3 Tập 2', 2023, 'NXB Giáo dục', 'storage/toan3.pdf', 'indexed', 1, 80, 'completed', ?)
     `).run(now);
   } catch (_) {}
 
@@ -204,6 +204,23 @@ async function setupTestEnvironment() {
       VALUES ('bai-42', 'sgk-toan-3-tap-2', 1, 42, 'Phép cộng trong phạm vi 10 000', 'phep cong trong pham vi 10 000', 'Tiết 1', 12, 15, 'confirmed', ?, ?)
     `).run(now, now);
   } catch (_) {}
+
+  for (let p = 12; p <= 15; p++) {
+    try {
+      db.upsertPageUnderstanding({
+        textbookId: "sgk-toan-3-tap-2",
+        pageNumber: p,
+        textbookIndexRevision: 1,
+        understanding: {
+          schemaVersion: "v1",
+          pageNumber: p,
+          contentBlocks: [{ id: `b_${p}`, type: "paragraph", text: `Nội dung SGK trang ${p}` }],
+          exercises: [],
+          visualElements: []
+        }
+      });
+    } catch (_) {}
+  }
 
   // 3. Subject Template
   const tplBuf = await createSyntheticDocx();
@@ -238,6 +255,25 @@ async function setupTestEnvironment() {
   };
 }
 
+function getTestEvidenceHash(db, lessonPart = "Tiết 1") {
+  const { buildLessonEvidencePack } = require("../../src/teacher/evidence/lessonEvidencePackBuilder");
+  const pack = buildLessonEvidencePack(db, {
+    textbookId: "sgk-toan-3-tap-2",
+    catalogLessonId: "bai-42",
+    canonicalSubject: "Toán",
+    subject: "Toán",
+    grade: 3,
+    bookSeriesId: "ket-noi-tri-thuc",
+    title: "Phép cộng trong phạm vi 10 000",
+    lessonPart: lessonPart || "Tiết 1",
+    startPage: 12,
+    endPage: 15,
+    requireUnderstandingReady: true,
+    allowLegacyTextGrounding: false
+  });
+  return pack.corpusHash;
+}
+
 async function addLessonAndDocx(env, scheduleId, options = {}) {
   const itemId = options.itemId || crypto.randomUUID();
   const subject = options.subject || "Toán";
@@ -269,6 +305,12 @@ async function addLessonAndDocx(env, scheduleId, options = {}) {
     return { itemId };
   }
 
+  let corpusHash = "mock-hash";
+  try {
+    corpusHash = getTestEvidenceHash(env.db, lessonPart);
+  } catch (_) {}
+
+  const samplePlanOverrides = options.plan || {};
   const plan = createSamplePlan({
     identity: {
       subject,
@@ -278,7 +320,12 @@ async function addLessonAndDocx(env, scheduleId, options = {}) {
       lessonPart,
       totalDurationMinutes: 35
     },
-    ...(options.plan || {})
+    metadata: {
+      evidenceCorpusHash: corpusHash,
+      textbookIndexRevision: 1,
+      ...(samplePlanOverrides.metadata || {})
+    },
+    ...samplePlanOverrides
   });
 
   const qaStatus = options.qaStatus !== undefined ? options.qaStatus : "passed";
@@ -1177,7 +1224,10 @@ test("Phase 9.1 - Scenario 23: Partial cache never satisfies strict export and f
     assert.strictEqual(freshnessStrict.reason, "EXPORT_MODE_CHANGED");
 
     // Step C: make third item ready
-    const plan = createSamplePlan({ identity: { subject: "Toán", grade: 3, lessonTitle: "Phép cộng trong phạm vi 10 000", lessonPart: "Tiết 1" } });
+    const plan = createSamplePlan({
+      identity: { subject: "Toán", grade: 3, lessonTitle: "Phép cộng trong phạm vi 10 000", lessonPart: "Tiết 1" },
+      metadata: { evidenceCorpusHash: getTestEvidenceHash(env.db, "Tiết 1"), textbookIndexRevision: 1 }
+    });
     env.db.saveGeneratedLessonPlan({
       schedule_item_id: "item-p3-blocked",
       subject: "Toán",
@@ -1217,7 +1267,9 @@ test("Phase 9.1 - Scenario 24: checkWeekExportFreshness flags EXPORT_READINESS_C
     assert.strictEqual(freshness.isStale, false);
 
     // Now resolve blocked item
-    const plan = createSamplePlan();
+    const plan = createSamplePlan({
+      metadata: { evidenceCorpusHash: getTestEvidenceHash(env.db, "Tiết 1"), textbookIndexRevision: 1 }
+    });
     env.db.saveGeneratedLessonPlan({
       schedule_item_id: "item-r2-blocked",
       subject: "Toán",
