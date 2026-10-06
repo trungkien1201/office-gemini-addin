@@ -4227,9 +4227,58 @@
     footer.appendChild(btn);
   }
 
+  function handleTeacherFrameMessage(event) {
+    if (!event || !event.data) return;
+    if (event.data.type === "close-teacher-tab") {
+      var btnTabChat = document.querySelector(".nav-tabs .tab-btn[data-tab='tab-chat']");
+      if (btnTabChat) btnTabChat.click();
+      return;
+    }
+    if (event.data.type === "insert-docx-to-word") {
+      var base64 = event.data.base64;
+      if (!base64) {
+        if (event.source) {
+          event.source.postMessage({ type: "insert-docx-result", success: false, error: "Dữ liệu file Word bị trống." }, "*");
+        }
+        return;
+      }
+      if (typeof base64 === "string" && base64.indexOf(",") !== -1) {
+        base64 = base64.split(",")[1];
+      }
+      var insertLoc = event.data.insertLocation === "end" ? "End" : "Replace";
+
+      if (typeof Word !== "undefined" && Word.run) {
+        Word.run(function (context) {
+          var body = context.document.body;
+          var locationEnum = (Word.InsertLocation && Word.InsertLocation[insertLoc.toLowerCase()]) ? Word.InsertLocation[insertLoc.toLowerCase()] : insertLoc;
+          body.insertFileFromBase64(base64, locationEnum);
+          return context.sync();
+        }).then(function () {
+          showToast("✓ Đã chèn giáo án thành công vào tài liệu Word!", "success");
+          if (event.source) {
+            event.source.postMessage({ type: "insert-docx-result", success: true }, "*");
+          }
+        }).catch(function (err) {
+          var msg = (err && err.message) || "Lỗi khi chèn file vào Word.";
+          showToast("Lỗi chèn giáo án: " + msg, "error");
+          if (event.source) {
+            event.source.postMessage({ type: "insert-docx-result", success: false, error: msg }, "*");
+          }
+        });
+      } else {
+        var errMsg = "Tính năng này chỉ hoạt động khi add-in đang mở trong Microsoft Word.";
+        showToast(errMsg, "warning");
+        if (event.source) {
+          event.source.postMessage({ type: "insert-docx-result", success: false, error: errMsg }, "*");
+        }
+      }
+    }
+  }
+
   function initApp() {
     initMermaid();
     loadSettings(); initUIEvents(); initOcrEvents();
+    window.addEventListener("message", handleTeacherFrameMessage);
     var btnClearChat = getElement("btn-clear-chat");
     if (btnClearChat) {
       btnClearChat.addEventListener("click", clearDocumentChat);

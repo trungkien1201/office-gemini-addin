@@ -416,8 +416,8 @@ function buildLessonPlanPrompt({ context, totalDurationMinutes }) {
   let evidencePackSection = "";
   if (context.evidencePack) {
     const ep = context.evidencePack;
-    const exList = (ep.verifiedExercises || []).map(e => `- [Trang ${e.pageNumber}] ${e.label}: ${e.prompt}`).join("\n");
-    const visList = (ep.verifiedVisuals || []).map(v => `- [Trang ${v.pageNumber}] [Trực quan: ${v.type}] ${v.description}`).join("\n");
+    const exList = (ep.verifiedExercises || []).map(e => `- [Mã: "${e.id}"] [Trang ${e.pageNumber}] ${e.label}: ${e.prompt}`).join("\n");
+    const visList = (ep.verifiedVisuals || []).map(v => `- [Mã: "${v.id}"] [Trang ${v.pageNumber}] [Trực quan: ${v.type}] ${v.description}`).join("\n");
     if (exList || visList) {
       evidencePackSection = `\nDANH MỤC BÀI TẬP VÀ YẾU TỐ TRỰC QUAN ĐÃ ĐỐI CHIẾU XÁC THỰC TỪ SGK (EVIDENCE PACK):\n${exList}\n${visList}\n`;
     }
@@ -620,12 +620,19 @@ async function generateGroundedLessonPlan(db, scheduleItemId, options = {}) {
       // AI Repair Pass if still failing (e.g. content errors, citations, student actions)
       if (!qaResult.isValid) {
         const errorList = qaResult.fatalErrors.map((e, idx) => `${idx + 1}. [${e.code}] ${e.message}`).join("\n");
+        const ep = context.evidencePack;
+        const validExStr = ep && Array.isArray(ep.verifiedExercises) ? ep.verifiedExercises.map(e => `"${e.id}" (Trang ${e.pageNumber})`).join(", ") : "Không có";
+        const validVisStr = ep && Array.isArray(ep.verifiedVisuals) ? ep.verifiedVisuals.map(v => `"${v.id}" (Trang ${v.pageNumber})`).join(", ") : "Không có";
         const repairPrompt = `
 Bản thảo Kế hoạch bài dạy (Giáo án) bạn vừa tạo có các lỗi vi phạm nghiêm trọng cần sửa:
 ${errorList}
 
 DỮ LIỆU BẢN THẢO HIỆN TẠI:
 ${JSON.stringify(parsedPlan, null, 2)}
+
+DANH MỤC MÃ HỢP LỆ TRONG LESSON EVIDENCE PACK:
+- Mã bài tập (exercise evidenceId): ${validExStr}
+- Mã hình ảnh (visual evidenceId): ${validVisStr}
 
 YÊU CẦU SỬA:
 Hãy sửa chữa toàn bộ các lỗi trên, đảm bảo:
@@ -634,8 +641,8 @@ Hãy sửa chữa toàn bộ các lỗi trên, đảm bảo:
 - Mọi mã mục tiêu OBJ-X phải được liên kết trong objectiveIds của ít nhất một hoạt động.
 - Trích dẫn SGK trong sourceReferences phải có pdfPage nằm trong khoảng [${context.startPage}, ${context.endPage}] và tuân thủ định dạng chuẩn tương ứng:
   + Văn bản (text): { "pdfPage": ${context.startPage}, "sourceType": "text", "evidence": "trích dẫn nguyên văn" }
-  + Bài tập (exercise): { "pdfPage": ${context.startPage}, "sourceType": "exercise", "evidenceId": "mã_bài_tập" }
-  + Trực quan (visual): { "pdfPage": ${context.startPage}, "sourceType": "visual", "evidenceId": "mã_hình_ảnh" }
+  + Bài tập (exercise): { "pdfPage": ${context.startPage}, "sourceType": "exercise", "evidenceId": "mã_bài_tập_ở_trên" }
+  + Trực quan (visual): { "pdfPage": ${context.startPage}, "sourceType": "visual", "evidenceId": "mã_hình_ảnh_ở_trên" }
   BẮT BUỘC bảo tồn nguyên vẹn các trích dẫn visual/exercise hợp lệ đã có, tuyệt đối không xóa hoặc hạ cấp thành trích dẫn văn bản khi sửa các lỗi không liên quan.
 - Mọi hoạt động không có trích dẫn SGK phải được đánh dấu "isAiSupplemented": true.
 

@@ -248,7 +248,8 @@ async function validateRenderedDocx(renderedBuffer, originalBufferOrPlan, analys
     if (!act.teacherActions || act.teacherActions.trim().length === 0) {
       errors.push(`ACTIVITY_CONTENT_MISSING: Hoạt động "${actTitle}" thiếu nội dung hoạt động của giáo viên.`);
     } else {
-      const sampleT = act.teacherActions.slice(0, 30).trim();
+      const firstLineT = act.teacherActions.split(/\r?\n/).map(s => s.trim()).filter(Boolean)[0] || "";
+      const sampleT = firstLineT.slice(0, 30).trim();
       if (sampleT && !rendDocXml.includes(sampleT) && !rendDocXml.includes(escapeXml(sampleT))) {
         errors.push(`ACTIVITY_CONTENT_MISSING: Hoạt động "${actTitle}" thiếu nội dung hoạt động của giáo viên.`);
       }
@@ -256,7 +257,8 @@ async function validateRenderedDocx(renderedBuffer, originalBufferOrPlan, analys
     if (!act.studentActions || act.studentActions.trim().length === 0) {
       errors.push(`ACTIVITY_CONTENT_MISSING: Hoạt động "${actTitle}" thiếu nội dung hoạt động của học sinh.`);
     } else {
-      const sampleS = act.studentActions.slice(0, 30).trim();
+      const firstLineS = act.studentActions.split(/\r?\n/).map(s => s.trim()).filter(Boolean)[0] || "";
+      const sampleS = firstLineS.slice(0, 30).trim();
       if (sampleS && !rendDocXml.includes(sampleS) && !rendDocXml.includes(escapeXml(sampleS))) {
         errors.push(`ACTIVITY_CONTENT_MISSING: Hoạt động "${actTitle}" thiếu nội dung hoạt động của học sinh.`);
       }

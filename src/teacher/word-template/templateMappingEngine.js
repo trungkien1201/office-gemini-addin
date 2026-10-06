@@ -512,12 +512,26 @@ function mapTemplateComponents(structure, manualOverrides = {}) {
   // 4. Activity Table Mapping
   const scoredTables = scoreTables(tables);
   const bestTable = scoredTables.find(t => t.score >= 50 && !t.isSignature);
-
   if (bestTable && bestTable.teacherColumn !== null && bestTable.studentColumn !== null) {
     const tableObj = tables.find(t => t.tableIndex === bestTable.tableIndex);
     const headerRowIdx = bestTable.headerRowIndex >= 0 ? bestTable.headerRowIndex : 0;
     const hasBodyRow = tableObj && tableObj.rowCount > headerRowIdx + 1;
-    const protoRowIdx = hasBodyRow ? headerRowIdx + 1 : null;
+    let protoRowIdx = null;
+    if (tableObj && tableObj.rows) {
+      for (let r = headerRowIdx + 1; r < tableObj.rows.length; r++) {
+        const row = tableObj.rows[r];
+        if (!row || !Array.isArray(row.cells)) continue;
+        const cellGV = row.cells.find(c => c.logicalStartColumn <= bestTable.teacherColumn && c.logicalEndColumn >= bestTable.teacherColumn);
+        const cellHS = row.cells.find(c => c.logicalStartColumn <= bestTable.studentColumn && c.logicalEndColumn >= bestTable.studentColumn);
+        if (cellGV && cellHS && cellGV !== cellHS && !cellGV.vMerge && !cellHS.vMerge) {
+          protoRowIdx = r;
+          break;
+        }
+      }
+      if (protoRowIdx === null && hasBodyRow) {
+        protoRowIdx = headerRowIdx + 1;
+      }
+    }
 
     let prototypeRow = null;
     if (protoRowIdx !== null && tableObj && tableObj.rows[protoRowIdx]) {

@@ -302,7 +302,8 @@
           <p class="section-subtitle">Kiểm tra kết quả soạn thảo của từng môn và xuất file Word DOCX theo mẫu chuẩn.</p>
         </div>
         <div class="action-buttons">
-          <button id="btn-export-current-docx" class="btn btn-primary btn-sm" disabled>📥 Xuất Word (.docx) bài này</button>
+          <button id="btn-export-current-docx" class="btn btn-outline btn-sm" disabled>📄 Xuất Word (.docx)</button>
+          <button id="btn-insert-current-word" class="btn btn-primary btn-sm" disabled style="background: #0284c7; border-color: #0284c7;" title="Chèn trực tiếp giáo án bài này vào tài liệu Word đang mở">📥 Chèn vào Word</button>
           <button id="btn-export-week-zip" class="btn btn-success btn-sm" disabled title="Sẽ được kích hoạt ở Phase Xuất Word DOCX" style="opacity: 0.6; cursor: not-allowed;">📦 Tải toàn bộ tuần (.zip) <span class="badge" style="background: rgba(255,255,255,0.2); font-size: 10px; margin-left: 4px; padding: 2px 4px; border-radius: 3px;">Sắp có</span></button>
         </div>
       </div>
@@ -647,7 +648,10 @@
         <!-- Nội dung giáo án -->
       </div>
       <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center;">
-        <button id="modal-btn-export-word" class="btn btn-primary btn-sm">📄 Xuất Word (.docx)</button>
+        <div style="display: flex; gap: 8px;">
+          <button id="modal-btn-export-word" class="btn btn-outline btn-sm">📄 Xuất Word (.docx)</button>
+          <button id="modal-btn-insert-word" class="btn btn-primary btn-sm" style="background: #0284c7; border-color: #0284c7;" title="Chèn trực tiếp giáo án vào văn bản Word đang mở">📥 Chèn vào Word đang mở</button>
+        </div>
         <button class="btn btn-outline btn-sm" onclick="closeModal('modal-view-lesson-plan')">Đóng</button>
       </div>
     </div>
@@ -716,9 +720,26 @@
     </div>
   </div>
 
+  <!-- ==================== MODAL: XÁC NHẬN (CONFIRM DIALOG) ==================== -->
+  <div id="modal-confirm-dialog" class="modal" style="display: none; z-index: 1050;">
+    <div class="modal-content" style="max-width: 420px;">
+      <div class="modal-header">
+        <h3 id="modal-confirm-title" style="margin: 0; font-size: 16px;">Xác nhận</h3>
+        <button class="btn-close" id="modal-confirm-btn-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="modal-confirm-message" style="margin: 0; font-size: 14px; line-height: 1.5; color: var(--text-color); white-space: pre-line;"></p>
+      </div>
+      <div class="modal-footer" style="display: flex; justify-content: flex-end; gap: 8px;">
+        <button class="btn btn-outline btn-sm" id="modal-confirm-cancel">Hủy</button>
+        <button class="btn btn-danger btn-sm" id="modal-confirm-ok">Đồng ý</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script src="teacher.js?v=3.0"></script>
+  <script src="teacher.js?v=3.1"></script>
 </body>
 </html>

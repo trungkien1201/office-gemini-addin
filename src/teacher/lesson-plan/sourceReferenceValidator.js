@@ -1,5 +1,27 @@
 "use strict";
 
+function extractSubQuestionText(sq) {
+  if (!sq) return "";
+  if (typeof sq === "string") {
+    const trimmed = sq.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const obj = JSON.parse(trimmed);
+        const { id, ...rest } = obj;
+        return Object.values(rest).filter(v => typeof v === "string").join(" ");
+      } catch (_) {
+        return sq;
+      }
+    }
+    return sq;
+  }
+  if (typeof sq === "object") {
+    const { id, ...rest } = sq;
+    return Object.values(rest).filter(v => typeof v === "string").join(" ");
+  }
+  return String(sq);
+}
+
 /**
  * Normalizes text for evidence matching:
  * lowercase, collapses whitespace, removes soft hyphens and standardizes quotes.
@@ -8,6 +30,11 @@ function normalizeForMatching(str) {
   if (!str || typeof str !== "string") return "";
   return str
     .toLowerCase()
+    .replace(/\\xrightarrow\{[^}]*\}/g, " ")
+    .replace(/\\[a-zA-Z]+/g, " ")
+    .replace(/\|[\s:\-]+\|/g, " ")
+    .replace(/[|*#`_~:–\\-]/g, " ")
+    .replace(/[.,\/#!$%\^&\*;:{}=\-_`~()?"'“”‘’\[\]•–—−…+?]/g, " ")
     .replace(/[\u00AD\u200B\u200C\u200D\uFEFF]/g, "") // remove zero-width chars / soft hyphens
     .replace(/[“”"„]/g, "\"")
     .replace(/[‘’'`]/g, "'")
@@ -50,6 +77,23 @@ function validateSourceReferences(activities = [], sourcePagesMap = {}, options 
       const cur = normalizedPages.get(pNum) || "";
       const add = normalizeForMatching(r.text);
       normalizedPages.set(pNum, cur ? `${cur} ${add}` : add);
+    }
+  }
+  if (pack && Array.isArray(pack.verifiedExercises)) {
+    for (const e of pack.verifiedExercises) {
+      const pNum = Number(e.pageNumber);
+      const cur = normalizedPages.get(pNum) || "";
+      const sqText = (e.subQuestions || []).map(extractSubQuestionText).join(" ");
+      const add = normalizeForMatching(`${e.label || ""} ${e.prompt || ""} ${sqText}`);
+      normalizedPages.set(pNum, cur ? `${cur} ${add}` : add);
+    }
+  }
+  if (pack && Array.isArray(pack.pages)) {
+    for (const p of pack.pages) {
+      const pNum = Number(p.pageNumber);
+      const cur = normalizedPages.get(pNum) || "";
+      const add = (p.headings || []).map(h => normalizeForMatching(h)).join(" ");
+      if (add) normalizedPages.set(pNum, cur ? `${cur} ${add}` : add);
     }
   }
 
@@ -99,7 +143,15 @@ function validateSourceReferences(activities = [], sourcePagesMap = {}, options 
         }
 
         if (pack) {
-          const matchedEx = verifiedExercises.find(e => e.id === evidenceId && e.pageNumber === pPage);
+          const pageExercises = verifiedExercises.filter(e => e.pageNumber === pPage);
+          let matchedEx = pageExercises.find(e => e.id === evidenceId || e.id.toLowerCase() === String(evidenceId).toLowerCase());
+          if (!matchedEx) {
+            const posMatch = String(evidenceId).match(/^(?:ex_p\d+_|ex_)?(\d+)$/i);
+            if (posMatch) {
+              const idx = parseInt(posMatch[1], 10) - 1;
+              if (idx >= 0 && idx < pageExercises.length) matchedEx = pageExercises[idx];
+            }
+          }
           if (!matchedEx) {
             invalidReferences.push({
               activityId: actId,
@@ -130,7 +182,15 @@ function validateSourceReferences(activities = [], sourcePagesMap = {}, options 
         }
 
         if (pack) {
-          const matchedVis = verifiedVisuals.find(v => v.id === evidenceId && v.pageNumber === pPage);
+          const pageVisuals = verifiedVisuals.filter(v => v.pageNumber === pPage);
+          let matchedVis = pageVisuals.find(v => v.id === evidenceId || v.id.toLowerCase() === String(evidenceId).toLowerCase());
+          if (!matchedVis) {
+            const posMatch = String(evidenceId).match(/^(?:vis_p\d+_|vis_)?(\d+)$/i);
+            if (posMatch) {
+              const idx = parseInt(posMatch[1], 10) - 1;
+              if (idx >= 0 && idx < pageVisuals.length) matchedVis = pageVisuals[idx];
+            }
+          }
           if (!matchedVis) {
             invalidReferences.push({
               activityId: actId,
@@ -179,8 +239,28 @@ function validateSourceReferences(activities = [], sourcePagesMap = {}, options 
         }
 
         const normEvidence = normalizeForMatching(evidence);
-        // Require exact normalized substring match
-        if (!pageText.includes(normEvidence)) {
+        // Require exact normalized substring match, or in-order fragment match if quote uses ellipsis (...)
+        let isMatched = pageText.includes(normEvidence);
+        if (!isMatched && (evidence.includes("...") || evidence.includes("…"))) {
+          const frags = evidence.split(/(?:\.\.\.|…)/).map(s => normalizeForMatching(s)).filter(s => s.length >= 3);
+          if (frags.length > 0) {
+            let lastIdx = 0;
+            let allFound = true;
+            for (const frag of frags) {
+              const pos = pageText.indexOf(frag, lastIdx);
+              if (pos === -1) { allFound = false; break; }
+              lastIdx = pos + frag.length;
+            }
+            if (allFound) isMatched = true;
+          }
+        }
+        if (!isMatched) {
+          const stripped = normEvidence.replace(/^(?:bài\s+)?\d+\s*/i, "").trim();
+          if (stripped && stripped.length >= 4 && pageText.includes(stripped)) {
+            isMatched = true;
+          }
+        }
+        if (!isMatched) {
           invalidReferences.push({
             activityId: actId,
             refIndex: rIdx,

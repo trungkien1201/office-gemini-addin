@@ -17,11 +17,39 @@ const LlmGroundingVerificationSchema = z.object({
 /**
  * Normalizes text for lenient whitespace/punctuation matching.
  */
+function extractSubQuestionText(sq) {
+  if (!sq) return "";
+  if (typeof sq === "string") {
+    const trimmed = sq.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const obj = JSON.parse(trimmed);
+        const { id, ...rest } = obj;
+        return Object.values(rest).filter(v => typeof v === "string").join(" ");
+      } catch (_) {
+        return sq;
+      }
+    }
+    return sq;
+  }
+  if (typeof sq === "object") {
+    const { id, ...rest } = sq;
+    return Object.values(rest).filter(v => typeof v === "string").join(" ");
+  }
+  return String(sq);
+}
+
+/**
+ * Normalizes text for lenient whitespace/punctuation matching.
+ */
 function normalizeForMatching(text) {
   if (!text || typeof text !== "string") return "";
   return text
     .toLowerCase()
-    .replace(/[.,\/#!$%\^&\*;:{}=\-_`~()?"'“”‘’]/g, " ")
+    .replace(/\\xrightarrow\{[^}]*\}/g, " ")
+    .replace(/\\[a-zA-Z]+/g, " ")
+    .replace(/[*#`_~]/g, "")
+    .replace(/[.,\/#!$%\^&\*;:{}=\-_`~()?"'“”‘’\[\]•–—−…+?]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -66,7 +94,8 @@ function verifyDeterministicGrounding(plan, evidencePack) {
   const normalizedExercises = (evidencePack.verifiedExercises || []).map(e => ({
     id: e.id,
     page: e.pageNumber,
-    norm: normalizeForMatching(`${e.label} ${e.prompt} ${(e.subQuestions || []).join(" ")}`)
+    subNorms: (e.subQuestions || []).map(sq => normalizeForMatching(extractSubQuestionText(sq))).filter(Boolean),
+    norm: normalizeForMatching(`${e.label} ${e.prompt} ${(e.subQuestions || []).map(extractSubQuestionText).join(" ")}`)
   }));
 
   const normalizedVisuals = (evidencePack.verifiedVisuals || []).map(v => ({
@@ -74,6 +103,13 @@ function verifyDeterministicGrounding(plan, evidencePack) {
     page: v.pageNumber,
     norm: normalizeForMatching(`${v.description} ${(v.labels || []).join(" ")}`)
   }));
+
+  const normalizedHeadings = (evidencePack.pages || []).flatMap(p =>
+    (p.headings || []).map(h => ({
+      page: p.pageNumber,
+      norm: normalizeForMatching(h)
+    }))
+  );
 
   const activities = plan.activities;
   let coreGroundedCount = 0;
@@ -115,7 +151,15 @@ function verifyDeterministicGrounding(plan, evidencePack) {
         if (sourceType === "visual" || (evidenceId && String(evidenceId).startsWith("vis_"))) {
           let matchedVisual = null;
           if (evidenceId) {
-            matchedVisual = (evidencePack.verifiedVisuals || []).find(v => v.id === evidenceId && v.pageNumber === pPage);
+            const pageVisuals = (evidencePack.verifiedVisuals || []).filter(v => v.pageNumber === pPage);
+            matchedVisual = pageVisuals.find(v => v.id === evidenceId || v.id.toLowerCase() === String(evidenceId).toLowerCase());
+            if (!matchedVisual) {
+              const posMatch = String(evidenceId).match(/^(?:vis_p\d+_|vis_)?(\d+)$/i);
+              if (posMatch) {
+                const idx = parseInt(posMatch[1], 10) - 1;
+                if (idx >= 0 && idx < pageVisuals.length) matchedVisual = pageVisuals[idx];
+              }
+            }
           }
           if (!matchedVisual && evidence) {
             const normEvidence = normalizeForMatching(evidence);
@@ -133,7 +177,15 @@ function verifyDeterministicGrounding(plan, evidencePack) {
         } else if (sourceType === "exercise" || (evidenceId && String(evidenceId).startsWith("ex_"))) {
           let matchedEx = null;
           if (evidenceId) {
-            matchedEx = (evidencePack.verifiedExercises || []).find(e => e.id === evidenceId && e.pageNumber === pPage);
+            const pageExercises = (evidencePack.verifiedExercises || []).filter(e => e.pageNumber === pPage);
+            matchedEx = pageExercises.find(e => e.id === evidenceId || e.id.toLowerCase() === String(evidenceId).toLowerCase());
+            if (!matchedEx) {
+              const posMatch = String(evidenceId).match(/^(?:ex_p\d+_|ex_)?(\d+)$/i);
+              if (posMatch) {
+                const idx = parseInt(posMatch[1], 10) - 1;
+                if (idx >= 0 && idx < pageExercises.length) matchedEx = pageExercises[idx];
+              }
+            }
           }
           if (!matchedEx && evidence) {
             const normEvidence = normalizeForMatching(evidence);
@@ -159,11 +211,22 @@ function verifyDeterministicGrounding(plan, evidencePack) {
             continue;
           }
 
-          const matchReading = normalizedReadings.some(r => r.page === pPage && r.norm.includes(normEvidence));
-          const matchExercise = normalizedExercises.some(e => e.page === pPage && e.norm.includes(normEvidence));
-          const matchVisual = normalizedVisuals.some(v => v.page === pPage && v.norm.includes(normEvidence));
+          const matchReading = normalizedReadings.some(r => r.page === pPage && (r.norm.includes(normEvidence) || normEvidence.includes(r.norm)));
+          const matchExercise = normalizedExercises.some(e => {
+            if (e.page !== pPage) return false;
+            if (e.norm.includes(normEvidence) || normEvidence.includes(e.norm)) return true;
+            if (e.subNorms && e.subNorms.some(sn => sn && (sn.includes(normEvidence) || normEvidence.includes(sn)))) return true;
+            const stripped = normEvidence.replace(/^(?:bài\s+)?\d+\s*/i, "").trim();
+            if (stripped && stripped.length >= 4) {
+              if (e.norm.includes(stripped) || stripped.includes(e.norm)) return true;
+              if (e.subNorms && e.subNorms.some(sn => sn && (sn.includes(stripped) || stripped.includes(sn)))) return true;
+            }
+            return false;
+          });
+          const matchVisual = normalizedVisuals.some(v => v.page === pPage && (v.norm.includes(normEvidence) || normEvidence.includes(v.norm)));
+          const matchHeading = normalizedHeadings.some(h => h.page === pPage && (h.norm.includes(normEvidence) || normEvidence.includes(h.norm)));
 
-          if (matchReading || matchExercise || matchVisual) {
+          if (matchReading || matchExercise || matchVisual || matchHeading) {
             actHasValidRef = true;
           } else {
             fatalErrors.push({

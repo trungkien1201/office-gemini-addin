@@ -28,7 +28,7 @@ function extractStructuredText(rawText = "", pageNumber = 1, options = {}) {
   const contentBlocks = [];
   const exercises = [];
 
-  const exerciseRegex = /^(?:bài|câu)\s*(\d+)[:\.\)]\s*(.*)/i;
+  const exerciseRegex = /^(?:(?:bài|câu)\s*(\d+)[:\.\)]?|(\d{1,2})[:\.\)]\s*|(\d{1,2})\s+(?=[A-ZÀ-Ỹ>+=]))\s*(.*)/i;
   const headingRegex = /^(?:bài\s+\d+[:\s\.\-]|khởi động|khám phá|luyện tập|vận dụng|thực hành|hoạt động\s+\d+)/i;
 
   let currentBlockText = [];
@@ -51,10 +51,12 @@ function extractStructuredText(rawText = "", pageNumber = 1, options = {}) {
     const exMatch = line.match(exerciseRegex);
     if (exMatch) {
       flushBlock();
+      const exNum = exMatch[1] || exMatch[2] || exMatch[3];
+      const exPrompt = exMatch[4] || line;
       exercises.push({
         id: `ex_p${pageNumber}_${exIdx++}`,
-        label: `Bài ${exMatch[1]}`,
-        prompt: exMatch[2] || line,
+        label: `Bài ${exNum}`,
+        prompt: exPrompt.trim() || line,
         subQuestions: [],
         visualDependency: false,
         visualRefs: []
@@ -252,8 +254,90 @@ Chỉ trả về JSON thuần túy trong khối codeblock json.
       });
     }
 
-    const parsed = parseAiJson(rawAiText);
+    let parsed = parseAiJson(rawAiText);
     if (parsed && typeof parsed === "object") {
+      if (parsed.pageUnderstanding && typeof parsed.pageUnderstanding === "object") {
+        parsed = { ...parsed.pageUnderstanding, ...parsed };
+      }
+
+      if (Array.isArray(parsed.headings)) {
+        parsed.headings = parsed.headings.map(h => {
+          if (!h) return null;
+          const text = typeof h === "string" ? h : (h.text || h.title || "");
+          if (!text.trim()) return null;
+          const level = Math.min(4, Math.max(1, Number(h.level) || 1));
+          let sectionType = h.sectionType || h.type;
+          const validTypes = ["unit_header", "lesson_title", "activity_heading", "exercise_label", "other"];
+          if (!validTypes.includes(sectionType)) {
+            if (sectionType === "theme" || sectionType === "unit") sectionType = "unit_header";
+            else if (sectionType === "lesson_title" || sectionType === "lesson") sectionType = "lesson_title";
+            else if (sectionType === "activity_section" || sectionType === "activity") sectionType = "activity_heading";
+            else sectionType = "other";
+          }
+          return { text: text.trim(), level, sectionType };
+        }).filter(Boolean);
+      }
+
+      if (Array.isArray(parsed.exercises)) {
+        parsed.exercises = parsed.exercises.map((ex, idx) => {
+          if (!ex) return null;
+          const prompt = (ex.prompt || ex.instruction || ex.question || ex.text || "").trim();
+          if (!prompt) return null;
+          const id = ex.id || `ex_p${pageNumber}_${idx + 1}`;
+          let label = (ex.label ? String(ex.label).trim() : `Bài ${idx + 1}`);
+          if (/^\d+$/.test(label)) label = `Bài ${label}`;
+          const subQuestions = Array.isArray(ex.subQuestions)
+            ? ex.subQuestions.map(sq => typeof sq === "string" ? sq : (sq.sourceText || sq.text || JSON.stringify(sq))).filter(Boolean)
+            : [];
+          const visualRefs = Array.isArray(ex.visualRefs) ? ex.visualRefs.filter(Boolean) : [];
+          const visualDependency = Boolean(ex.visualDependency || visualRefs.length > 0);
+          return {
+            id,
+            label,
+            prompt,
+            subQuestions,
+            visualDependency,
+            visualRefs
+          };
+        }).filter(Boolean);
+      }
+
+      if (Array.isArray(parsed.visualElements)) {
+        parsed.visualElements = parsed.visualElements.map((v, idx) => {
+          if (!v) return null;
+          const id = v.id || `vis_p${pageNumber}_${idx + 1}`;
+          const validRoles = ["primary_source", "supporting_context", "exercise_target", "decorative"];
+          const pedagogicalRole = validRoles.includes(v.pedagogicalRole) ? v.pedagogicalRole : "supporting_context";
+          const validTypes = ["illustration", "diagram", "chart", "map", "photo", "icon", "callout"];
+          const type = validTypes.includes(v.type) ? v.type : "illustration";
+          const description = (v.description || v.caption || `Hình minh họa trang ${pageNumber}`).trim();
+          const caption = v.caption ? String(v.caption).trim() : null;
+          const labels = Array.isArray(v.labels) ? v.labels.map(String).filter(Boolean) : [];
+          return {
+            id,
+            type,
+            description,
+            caption,
+            labels,
+            pedagogicalRole,
+            ...(v.bbox && typeof v.bbox === "object" ? { bbox: v.bbox } : {}),
+            ...(typeof v.confidence === "number" ? { confidence: v.confidence } : {})
+          };
+        }).filter(Boolean);
+      }
+
+      if (Array.isArray(parsed.contentBlocks)) {
+        parsed.contentBlocks = parsed.contentBlocks.map((b, idx) => {
+          if (!b) return null;
+          const text = (b.text || (typeof b === "string" ? b : "")).trim();
+          if (!text) return null;
+          const id = b.id || `block_p${pageNumber}_${idx + 1}`;
+          const validBlockTypes = ["paragraph", "reading_passage", "rule_box", "dialogue", "poem", "table", "instructions"];
+          const type = validBlockTypes.includes(b.type) ? b.type : "paragraph";
+          return { id, type, text };
+        }).filter(Boolean);
+      }
+
       parsed.schemaVersion = "v1";
       parsed.pageNumber = pageNumber;
       parsed.printedPageNumber = printedPageNumber;

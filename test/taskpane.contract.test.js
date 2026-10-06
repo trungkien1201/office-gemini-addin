@@ -262,3 +262,32 @@ test("teacher.js defines and wires loadSchedule refresh helper contract", () => 
   assert.match(teacherJs, /loadSchedules\s*/);
 });
 
+test("teacher workspace supports direct Word insertion contract", () => {
+  const teacherJs = fs.readFileSync(path.join(root, "teacher", "teacher.js"), "utf8");
+  const teacherHtml = fs.readFileSync(path.join(root, "teacher", "index.html"), "utf8");
+  const taskpaneJs = fs.readFileSync(path.join(root, "taskpane.js"), "utf8");
+
+  // Taskpane handles insert-docx-to-word message
+  assert.match(taskpaneJs, /function handleTeacherFrameMessage\(/);
+  assert.match(taskpaneJs, /event\.data\.type === "insert-docx-to-word"/);
+  assert.match(taskpaneJs, /insertFileFromBase64/);
+
+  // Teacher UI has buttons for inserting to Word
+  assert.match(teacherHtml, /id="btn-insert-current-word"/);
+  assert.match(teacherHtml, /id="modal-btn-insert-word"/);
+  assert.match(teacherJs, /btn-insert-word/);
+
+  // Functions defined and exported
+  assert.match(teacherJs, /async function insertDocxBase64ToWord\(/);
+  assert.match(teacherJs, /async function handleInsertDocxToWord\(/);
+  assert.match(teacherJs, /handleInsertDocxToWord\s*,/);
+  assert.match(teacherJs, /insertDocxBase64ToWord\s*/);
+
+  // Strict compatibility: no optional chaining or nullish coalescing
+  assert.doesNotMatch(teacherJs, /\?\./);
+  assert.doesNotMatch(teacherJs, /\?\?/);
+  assert.doesNotMatch(taskpaneJs, /\?\./);
+  assert.doesNotMatch(taskpaneJs, /\?\?/);
+});
+
+

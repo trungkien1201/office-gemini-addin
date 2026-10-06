@@ -29,11 +29,15 @@ function normalizePeriodLabel(value) {
 function normalizeLessonTitle(title) {
   if (!title || typeof title !== "string") return "";
   let norm = title.normalize("NFC").toLowerCase().trim();
+  // Strip markdown formatting symbols
+  norm = norm.replace(/[*#`_~]/g, " ");
   // Remove redundant punctuation and whitespace
-  norm = norm.replace(/[\s\-_:]+/g, " ");
+  norm = norm.replace(/[\s\-_:,.]+/g, " ");
   // Strip leading "bài 1", "bai 01", etc.
   norm = norm.replace(/^bài\s*\d+\s*[:\-.]?\s*/i, "");
   norm = norm.replace(/^bai\s*\d+\s*[:\-.]?\s*/i, "");
+  // Collapse intra-digit spacing (e.g. "1 000" -> "1000")
+  norm = norm.replace(/(\d)\s+(\d)/g, "$1$2");
   return norm.trim();
 }
 

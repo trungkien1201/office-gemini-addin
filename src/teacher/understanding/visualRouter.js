@@ -54,8 +54,8 @@ function evaluateVisualRouting(pageText = "", options = {}) {
     };
   }
 
-  // Mode override: high_fidelity forces Vision on all pages
-  if (mode === "high_fidelity") {
+  // Mode override: high_fidelity or comprehensive forces Vision on all pages
+  if (mode === "high_fidelity" || mode === "comprehensive") {
     return {
       useVision: true,
       reason: "mode_high_fidelity",

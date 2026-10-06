@@ -85,7 +85,7 @@ function parseLessonHeading(line, nextLine = "") {
     lessonNumber = romanToInt(rawNum);
   }
 
-  let cleanTitle = rawTitle.replace(/^[\s:\-–—.]+/, "").replace(/[\s:\-–—.]+$/, "").trim();
+  let cleanTitle = rawTitle.replace(/^[\s:\-–—.*#`_~]+/, "").replace(/[\s:\-–—.*#`_~]+$/, "").trim();
   if (!cleanTitle && headingType === "lesson") {
     cleanTitle = `Bài ${lessonNumber || rawNum}`;
   }

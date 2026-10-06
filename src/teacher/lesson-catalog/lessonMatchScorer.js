@@ -106,6 +106,9 @@ function scoreLessonMatch(query = {}, catalogLesson = {}) {
   const hasMatchingNumber = (queryLessonNum !== null && catalogLessonNum !== null && queryLessonNum === catalogLessonNum);
   if (hasMatchingNumber) {
     numberBonus = 0.05;
+    if (jaccard > 0 && baseScore < 0.72) {
+      baseScore = 0.72;
+    }
   }
 
   // Confirmed status bonus

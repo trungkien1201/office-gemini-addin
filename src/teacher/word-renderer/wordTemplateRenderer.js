@@ -57,7 +57,7 @@ async function renderGeneratedLessonPlanDocx(scheduleItemId, options = {}) {
   const plan = glp.plan || (glp.plan_json ? JSON.parse(glp.plan_json) : {});
 
   // 1. Revalidate Grounded Plan Freshness BEFORE cache reuse or file creation (Requirement 1)
-  const planFreshness = checkGeneratedPlanFreshness(db, plan, scheduleItem);
+  const planFreshness = checkGeneratedPlanFreshness(db, plan, scheduleItem, options);
   if (planFreshness && planFreshness.isStale) {
     const err = new Error(`Giáo án không còn hợp lệ hoặc thông tin SGK đã thay đổi (${planFreshness.reason}).`);
     err.code = "PLAN_STALE";

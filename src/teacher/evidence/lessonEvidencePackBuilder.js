@@ -213,6 +213,17 @@ function buildLessonEvidencePack(db, lessonInfo = {}) {
         });
       }
     }
+    if (pageText && pageText.trim().length > 0) {
+      const alreadyHasExactText = verifiedReadings.some(r => r.pageNumber === pNum && r.text.includes(pageText.trim()));
+      if (!alreadyHasExactText) {
+        verifiedReadings.push({
+          id: `ocr_p${pNum}`,
+          pageNumber: pNum,
+          type: "paragraph",
+          text: pageText.trim()
+        });
+      }
+    }
 
     // Collate visuals
     if (Array.isArray(understanding.visualElements)) {
