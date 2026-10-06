@@ -252,7 +252,7 @@ test("Phase B - 5: WeekRunOrchestrator full run lifecycle (create, parse, resolv
     const finishedRun = await orchestrator.startRun(run.id, { fileBuffer: buffer, profile });
 
     assert.equal(finishedRun.week_number, 1);
-    assert.equal(finishedRun.stage, "generating");
+    assert.ok(["generating", "completed"].includes(finishedRun.stage));
     assert.equal(finishedRun.progress.total, 32);
     assert.equal(finishedRun.progress.skippedSpecialist, 9);
     assert.equal(finishedRun.progress.processable, 23);

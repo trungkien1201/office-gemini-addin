@@ -6,6 +6,7 @@ const { parseDocxScheduleV2 } = require("../schedule-parser/docxScheduleParserV2
 const { runPreflightReadiness } = require("./preflight");
 const { resolveItemSourceBundle } = require("./sourceResolver");
 const { createWeekBlueprint } = require("../week-blueprint/weekBlueprint");
+const { generateLessonPlanV2 } = require("../generator/lessonPlanGeneratorV2");
 
 // Global event bus for SSE progress broadcasting
 const runEvents = new EventEmitter();
@@ -253,6 +254,82 @@ class WeekRunOrchestrator {
 
         this.emitRunEvent(runId, "stage:planned", {
           totalGroups: blueprint.lessonGroups.length
+        });
+      }
+
+      // Stage 4: Generation & Pedagogical QA
+      const runAfterPlanning = this.db.getWeekRun(runId);
+      if (runAfterPlanning.stage === "generating") {
+        this.checkAborted(abortController);
+        this.updateRunStatus(runId, "generating", "generating");
+        this.emitRunEvent(runId, "stage:generating", { message: "Đang soạn giáo án từng tiết học theo chiến lược chuyên biệt..." });
+
+        const items = this.db.getWeekRunItems(runId);
+        let generatedCount = 0;
+        let qaPassedCount = 0;
+
+        for (const item of items) {
+          this.checkAborted(abortController);
+          if (item.status !== "planned") continue;
+
+          const res = await generateLessonPlanV2({
+            item,
+            profile,
+            sourceBundle: item.sourceBundle,
+            blueprint: item.lessonBlueprint,
+            options
+          });
+
+          // Save generated lesson plan into database
+          const planId = crypto.randomUUID();
+          let validV1ScheduleItemId = null;
+          try {
+            if (item.scheduleItemId && typeof this.db.getScheduleItem === "function" && this.db.getScheduleItem(item.scheduleItemId)) {
+              validV1ScheduleItemId = item.scheduleItemId;
+            }
+          } catch (_) {}
+
+          this.db.saveGeneratedLessonPlan({
+            id: planId,
+            scheduleItemId: validV1ScheduleItemId,
+            plan: res.plan,
+            qaStatus: res.qaResult.isValid ? "passed" : "review",
+            qaWarnings: res.qaResult.warnings
+          });
+
+          generatedCount++;
+          if (res.qaResult.isValid) qaPassedCount++;
+
+          this.db.updateWeekRunItem(item.id, {
+            status: res.qaResult.isValid ? "qa_passed" : "needs_review",
+            generatedPlanId: planId
+          });
+
+          this.emitRunEvent(runId, "item:generated", {
+            itemId: item.id,
+            subject: item.canonicalSubject,
+            title: item.lessonTitle,
+            qaStatus: res.qaResult.isValid ? "passed" : "review",
+            repairRounds: res.repairRounds
+          });
+        }
+
+        const finalStatus = (runAfterPlanning.progress && runAfterPlanning.progress.waitingForInput > 0) ? "partial" : "completed";
+        this.db.updateWeekRun(runId, {
+          stage: "completed",
+          status: finalStatus,
+          progress: {
+            ...runAfterPlanning.progress,
+            generated: generatedCount,
+            qaPassed: qaPassedCount,
+            ready: qaPassedCount
+          }
+        });
+
+        this.emitRunEvent(runId, "run:completed", {
+          generatedCount,
+          qaPassedCount,
+          status: finalStatus
         });
       }
 
