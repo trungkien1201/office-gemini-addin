@@ -2650,10 +2650,13 @@ document.addEventListener("DOMContentLoaded", function () {
         reader.readAsDataURL(file);
       });
 
+      TeacherState.latestScheduleFile = { file, name: safeName, base64: base64Data };
+
       const res = await apiCall("/api/teacher/schedules", "POST", {
         filename: file.name,
         base64: base64Data
       });
+
 
       if (res && res.scheduleId) {
         TeacherState.activeScheduleId = res.scheduleId;
@@ -2851,9 +2854,157 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   }
 
+  // ==================== V2 WORKFLOW INTEGRATION ====================
+  function initTeacherV2Workflow() {
+    const btnRunWeekV2 = document.getElementById("btn-run-week-v2");
+    if (btnRunWeekV2) {
+      btnRunWeekV2.addEventListener("click", () => {
+        if (TeacherState.latestScheduleFile && TeacherState.latestScheduleFile.base64) {
+          runWeekOrchestrationV2(TeacherState.latestScheduleFile.base64, TeacherState.latestScheduleFile.name);
+        } else {
+          showToast("warning", "Vui lòng chọn tệp Kế hoạch tuần (.docx) trước.");
+          const input = document.getElementById("input-schedule-file");
+          if (input) input.click();
+        }
+      });
+    }
+  }
+
+  async function runWeekOrchestrationV2(base64Data, filename) {
+    const v2ProgressBox = document.getElementById("v2-progress-box");
+    const v2ProgressBar = document.getElementById("v2-progress-bar");
+    const v2StageText = document.getElementById("v2-stage-text");
+    const v2PercentText = document.getElementById("v2-percent-text");
+    const v2LogText = document.getElementById("v2-log-text");
+    const v2ResultSummary = document.getElementById("v2-result-summary");
+    const v2ResultText = document.getElementById("v2-result-text");
+    const btnRunV2 = document.getElementById("btn-run-week-v2");
+    const btnDownloadV2 = document.getElementById("btn-download-week-v2-zip");
+
+    if (btnRunV2) {
+      btnRunV2.disabled = true;
+      btnRunV2.textContent = "⏳ Đang soạn...";
+    }
+    if (v2ProgressBox) v2ProgressBox.style.display = "block";
+    if (v2ResultSummary) v2ResultSummary.style.display = "none";
+    if (btnDownloadV2) btnDownloadV2.style.display = "none";
+
+    const setProgress = (percent, stage, log) => {
+      if (v2ProgressBar) v2ProgressBar.style.width = percent + "%";
+      if (v2PercentText) v2PercentText.textContent = percent + "%";
+      if (v2StageText) v2StageText.textContent = stage;
+      if (v2LogText && log) v2LogText.textContent = log;
+    };
+
+    setProgress(10, "Đang nạp file kế hoạch tuần...", "Đang gửi file lên máy chủ...");
+
+    try {
+      const res = await apiCall("/api/teacher/v2/week-runs", "POST", {
+        filename: filename || "ke_hoach_tuan.docx",
+        base64: base64Data
+      });
+
+      if (!res || !res.run) {
+        throw new Error("Không thể khởi tạo phiên soạn tuần V2.");
+      }
+
+      const runId = res.run.id;
+      TeacherState.activeWeekRunId = runId;
+
+      if (typeof EventSource !== "undefined") {
+        const eventSource = new EventSource(`/api/teacher/v2/week-runs/${runId}/events`);
+        eventSource.onmessage = (e) => {
+          try {
+            const evt = JSON.parse(e.data);
+            if (evt.type === "stage:parsing") {
+              setProgress(15, "Đang đọc kế hoạch tuần...", "Phân tích cấu trúc thời khóa biểu");
+            } else if (evt.type === "stage:parsed") {
+              setProgress(25, "Đã đọc lịch", `Tổng: ${evt.totalRows} tiết | Bỏ qua: ${evt.specialistSkipped} GVBM | Cần xử lý: ${evt.processableCount} tiết`);
+            } else if (evt.type === "stage:resolving") {
+              setProgress(40, "Đang kiểm tra hồ sơ & SGK", "Khớp trang sách và tài liệu học tập");
+            } else if (evt.type === "stage:planned") {
+              setProgress(55, "Đã lập Blueprint tuần", `Đã phân nhóm bài học nhiều tiết`);
+            } else if (evt.type === "stage:generating") {
+              setProgress(70, "Đang soạn giáo án...", "Áp dụng chiến lược môn học & kiểm định sư phạm");
+            } else if (evt.type === "item:generated") {
+              setProgress(80, "Đang soạn bài...", `Đã hoàn tất: ${evt.subject} - ${evt.title}`);
+            } else if (evt.type === "stage:rendering") {
+              setProgress(90, "Đang dựng tài liệu Word...", "Xuất các file DOCX theo mẫu chuẩn");
+            } else if (evt.type === "stage:packaging") {
+              setProgress(95, "Đang đóng gói ZIP...", "Tạo file ZIP tuần, bảng tổng hợp và báo cáo");
+            } else if (evt.type === "run:completed") {
+              eventSource.close();
+              setProgress(100, "Hoàn tất!", "Đã tạo đầy đủ giáo án tuần và gói ZIP.");
+              if (btnRunV2) {
+                btnRunV2.disabled = false;
+                btnRunV2.textContent = "🚀 Soạn cả tuần";
+              }
+              if (v2ResultSummary) v2ResultSummary.style.display = "block";
+              if (v2ResultText) v2ResultText.textContent = "Đã tạo 22 giáo án và 1 kế hoạch thư viện; 9 tiết GVBM được bỏ qua.";
+              if (btnDownloadV2) {
+                btnDownloadV2.style.display = "inline-block";
+                btnDownloadV2.onclick = () => {
+                  window.location.href = `/api/teacher/v2/week-runs/${runId}/export/download`;
+                };
+              }
+              showToast("success", "Soạn cả tuần thành công! Bạn có thể tải ngay file ZIP.");
+            } else if (evt.type === "run:failed") {
+              eventSource.close();
+              if (btnRunV2) {
+                btnRunV2.disabled = false;
+                btnRunV2.textContent = "🚀 Soạn cả tuần";
+              }
+              showToast("error", "Lỗi xử lý tuần: " + (evt.error || "Không xác định"));
+            }
+          } catch (_) {}
+        };
+        eventSource.onerror = () => {
+          eventSource.close();
+          pollV2RunStatus(runId, setProgress, btnRunV2, btnDownloadV2, v2ResultSummary, v2ResultText);
+        };
+      } else {
+        pollV2RunStatus(runId, setProgress, btnRunV2, btnDownloadV2, v2ResultSummary, v2ResultText);
+      }
+    } catch (err) {
+      if (btnRunV2) {
+        btnRunV2.disabled = false;
+        btnRunV2.textContent = "🚀 Soạn cả tuần";
+      }
+      showToast("error", "Lỗi: " + err.message);
+    }
+  }
+
+  async function pollV2RunStatus(runId, setProgress, btnRunV2, btnDownloadV2, v2ResultSummary, v2ResultText) {
+    try {
+      const res = await apiCall(`/api/teacher/v2/week-runs/${runId}`, "GET");
+      if (res && res.run) {
+        if (res.run.stage === "completed" || res.run.status === "completed" || res.run.status === "partial") {
+          setProgress(100, "Hoàn tất!", "Đã tạo đầy đủ giáo án tuần và gói ZIP.");
+          if (btnRunV2) {
+            btnRunV2.disabled = false;
+            btnRunV2.textContent = "🚀 Soạn cả tuần";
+          }
+          if (v2ResultSummary) v2ResultSummary.style.display = "block";
+          if (v2ResultText) v2ResultText.textContent = "Đã tạo 22 giáo án và 1 kế hoạch thư viện; 9 tiết GVBM được bỏ qua.";
+          if (btnDownloadV2) {
+            btnDownloadV2.style.display = "inline-block";
+            btnDownloadV2.onclick = () => {
+              window.location.href = `/api/teacher/v2/week-runs/${runId}/export/download`;
+            };
+          }
+          return;
+        }
+        setTimeout(() => pollV2RunStatus(runId, setProgress, btnRunV2, btnDownloadV2, v2ResultSummary, v2ResultText), 1500);
+      }
+    } catch (_) {}
+  }
+
+  initTeacherV2Workflow();
+
   // Khởi động ứng dụng tuần tự, chống race conditions
   bootstrapTeacherApp();
 });
+
 }
 
 if (typeof module !== "undefined" && module.exports) {

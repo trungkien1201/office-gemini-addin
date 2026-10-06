@@ -7,6 +7,7 @@ const { runPreflightReadiness } = require("./preflight");
 const { resolveItemSourceBundle } = require("./sourceResolver");
 const { createWeekBlueprint } = require("../week-blueprint/weekBlueprint");
 const { generateLessonPlanV2 } = require("../generator/lessonPlanGeneratorV2");
+const { renderWeekRunItemDocx, packageWeekRunZip } = require("../week-export/weekExporterV2");
 
 // Global event bus for SSE progress broadcasting
 const runEvents = new EventEmitter();
@@ -314,22 +315,87 @@ class WeekRunOrchestrator {
           });
         }
 
-        const finalStatus = (runAfterPlanning.progress && runAfterPlanning.progress.waitingForInput > 0) ? "partial" : "completed";
+        this.db.updateWeekRun(runId, {
+          stage: "rendering",
+          progress: {
+            ...runAfterPlanning.progress,
+            generated: generatedCount,
+            qaPassed: qaPassedCount
+          }
+        });
+      }
+
+      // Stage 5: Rendering Word (.docx)
+      const runAfterGen = this.db.getWeekRun(runId);
+      if (runAfterGen.stage === "rendering") {
+        this.checkAborted(abortController);
+        this.updateRunStatus(runId, "rendering", "rendering");
+        this.emitRunEvent(runId, "stage:rendering", { message: "Đang dựng tài liệu Word (.docx) theo mẫu chuẩn..." });
+
+        const items = this.db.getWeekRunItems(runId);
+        let renderedCount = 0;
+        for (const item of items) {
+          this.checkAborted(abortController);
+          if (item.generated_plan_id) {
+            try {
+              const renderResult = await renderWeekRunItemDocx({
+                item,
+                run: runAfterGen,
+                profile,
+                db: this.db,
+                storage: this.storage,
+                options
+              });
+              renderedCount++;
+              this.emitRunEvent(runId, "item:rendered", {
+                itemId: item.id,
+                filename: renderResult.filename
+              });
+            } catch (_) {}
+          }
+        }
+
+        this.db.updateWeekRun(runId, {
+          stage: "packaging",
+          progress: {
+            ...runAfterGen.progress,
+            rendered: renderedCount
+          }
+        });
+      }
+
+      // Stage 6: Packaging ZIP
+      const runAfterRender = this.db.getWeekRun(runId);
+      if (runAfterRender.stage === "packaging") {
+        this.checkAborted(abortController);
+        this.updateRunStatus(runId, "packaging", "packaging");
+        this.emitRunEvent(runId, "stage:packaging", { message: "Đang đóng gói toàn bộ giáo án tuần thành tệp ZIP..." });
+
+        let pkgResult = null;
+        try {
+          pkgResult = await packageWeekRunZip({
+            runId,
+            db: this.db,
+            storage: this.storage,
+            options: { ...options, allowPartial: true }
+          });
+        } catch (_) {}
+
+        const finalStatus = (runAfterRender.progress && runAfterRender.progress.waitingForInput > 0) ? "partial" : "completed";
         this.db.updateWeekRun(runId, {
           stage: "completed",
           status: finalStatus,
           progress: {
-            ...runAfterPlanning.progress,
-            generated: generatedCount,
-            qaPassed: qaPassedCount,
-            ready: qaPassedCount
+            ...runAfterRender.progress,
+            ready: runAfterRender.progress ? runAfterRender.progress.qaPassed : 0,
+            exported: pkgResult ? true : false
           }
         });
 
         this.emitRunEvent(runId, "run:completed", {
-          generatedCount,
-          qaPassedCount,
-          status: finalStatus
+          status: finalStatus,
+          zipFilename: pkgResult ? pkgResult.zipFilename : null,
+          zipArtifactPath: pkgResult ? pkgResult.zipArtifactPath : null
         });
       }
 

@@ -33,6 +33,15 @@ const {
   exportWeekWordZip
 } = require("./weekWordExporter");
 
+const {
+  WEEK_EXPORT_V2_VERSION,
+  createBuiltinLessonPlanDocxV2,
+  renderWeekRunItemDocx,
+  buildWeekSummaryDocx,
+  buildInspectionReportHtml,
+  packageWeekRunZip
+} = require("./weekExporterV2");
+
 module.exports = {
   WEEK_WORD_EXPORT_VERSION,
   ITEM_STATES,
@@ -48,5 +57,12 @@ module.exports = {
   computeScheduleSnapshotHash,
   checkWeekExportFreshness,
   renderMissingScheduleDocx,
-  exportWeekWordZip
+  exportWeekWordZip,
+  WEEK_EXPORT_V2_VERSION,
+  createBuiltinLessonPlanDocxV2,
+  renderWeekRunItemDocx,
+  buildWeekSummaryDocx,
+  buildInspectionReportHtml,
+  packageWeekRunZip
 };
+

@@ -66,6 +66,7 @@ const { buildLessonEvidencePack } = require("./evidence/lessonEvidencePackBuilde
 const { WeekRunOrchestrator, runEvents } = require("./week-orchestrator/weekRunOrchestrator");
 const { runPreflightReadiness } = require("./week-orchestrator/preflight");
 const { validateTeachingProfileV2 } = require("./profile/teachingProfileV2");
+const { packageWeekRunZip } = require("./week-export/weekExporterV2");
 
 let defaultWeekRunOrchestrator = null;
 function getWeekRunOrchestrator(db, storage) {
@@ -112,7 +113,8 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
   }
 
   const parts = pathname.replace(/^\/api\/teacher\/?/, "").split("/");
-  const [resource, id, subResource, subId] = parts;
+  const [resource, id, subResource, subId, subSubId] = parts;
+
 
   const orchestrator = dependencies.orchestrator || getWeekRunOrchestrator(db, storage);
 
@@ -259,8 +261,66 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             }
           }
         }
+
+        // POST/GET /api/teacher/v2/week-runs/:runId/export
+        // GET /api/teacher/v2/week-runs/:runId/export/download
+        if (subId === "export") {
+          const run = db.getWeekRun(runId);
+          if (!run) return sendJson(res, 404, { error: "Không tìm thấy phiên soạn tuần.", code: "WEEK_RUN_NOT_FOUND" });
+
+          if (subSubId === "download") {
+            let zipPath = run.diagnostics && run.diagnostics.export && run.diagnostics.export.zipArtifactPath;
+            let zipFilename = run.diagnostics && run.diagnostics.export && run.diagnostics.export.zipFilename;
+
+            if (!zipPath || !fs.existsSync(zipPath)) {
+              try {
+                const pkg = await packageWeekRunZip({ runId, db, storage, options: { allowPartial: true } });
+                zipPath = pkg.zipArtifactPath;
+                zipFilename = pkg.zipFilename;
+              } catch (pkgErr) {
+                return sendJson(res, 400, { error: pkgErr.message, code: pkgErr.code || "PACKAGE_FAILED" });
+              }
+            }
+
+            if (!zipPath || !fs.existsSync(zipPath)) {
+              return sendJson(res, 404, { error: "Không tìm thấy tệp ZIP xuất tuần.", code: "ZIP_NOT_FOUND" });
+            }
+
+            const filename = zipFilename || path.basename(zipPath);
+            res.writeHead(200, {
+              "Content-Type": "application/zip",
+              "Content-Disposition": `attachment; filename="${encodeURIComponent(filename)}"`,
+              "Cache-Control": "no-store"
+            });
+            const stream = fs.createReadStream(zipPath);
+            return stream.pipe(res);
+          }
+
+          if (req.method === "GET") {
+            const exp = run.diagnostics && run.diagnostics.export;
+            return sendJson(res, 200, { success: true, export: exp || null });
+          }
+
+          if (req.method === "POST") {
+            const body = req.body || {};
+            try {
+              const pkg = await packageWeekRunZip({
+                runId,
+                db,
+                storage,
+                options: {
+                  allowPartial: body.allowPartial !== false
+                }
+              });
+              return sendJson(res, 200, { success: true, export: pkg });
+            } catch (err) {
+              return sendJson(res, 400, { error: err.message, code: err.code || "EXPORT_FAILED" });
+            }
+          }
+        }
       }
     }
+
 
     // 2. Teaching Profile V2
     if (id === "teaching-profile") {
