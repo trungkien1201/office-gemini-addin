@@ -16,8 +16,9 @@ const {
   isValidSlug,
   isPathInside
 } = require("./utils");
+const { createTeachingProfileV2, migrateTeachingProfileV1ToV2 } = require("./profile/teachingProfileV2");
 
-const DB_SCHEMA_VERSION = 10;
+const DB_SCHEMA_VERSION = 11;
 
 function formatPageUnderstandingRow(row) {
   if (!row) return row;
@@ -148,6 +149,13 @@ class TeacherDatabase {
         this.migration_9_to_10();
       });
       currentVersion = 10;
+    }
+
+    if (currentVersion < 11) {
+      this.executeAtomicMigration(11, () => {
+        this.migration_10_to_11();
+      });
+      currentVersion = 11;
     }
   }
 
@@ -811,6 +819,112 @@ class TeacherDatabase {
       this.db.exec("ALTER TABLE textbook_page_understandings ADD COLUMN page_content_hash TEXT;");
     }
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_tpu_tb_rev ON textbook_page_understandings(textbook_id, page_number, textbook_index_revision);");
+  }
+
+  migration_10_to_11() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS week_runs (
+        id TEXT PRIMARY KEY,
+        schedule_id TEXT,
+        profile_id TEXT,
+        profile_snapshot_json TEXT,
+        status TEXT NOT NULL,
+        stage TEXT,
+        file_hash TEXT,
+        idempotency_key TEXT,
+        week_number INTEGER,
+        start_date TEXT,
+        end_date TEXT,
+        lock_token TEXT,
+        lease_expires_at TEXT,
+        heartbeat_at TEXT,
+        generation_token TEXT,
+        progress_json TEXT,
+        diagnostics_json TEXT,
+        error_json TEXT,
+        created_at TEXT,
+        updated_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_week_runs_status ON week_runs(status);
+      CREATE INDEX IF NOT EXISTS idx_week_runs_idempotency ON week_runs(idempotency_key);
+      CREATE INDEX IF NOT EXISTS idx_week_runs_file_hash ON week_runs(file_hash);
+
+      CREATE TABLE IF NOT EXISTS week_run_items (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        schedule_item_id TEXT,
+        teaching_date TEXT,
+        day_of_week TEXT,
+        schedule_period INTEGER,
+        canonical_subject TEXT,
+        original_subject TEXT,
+        lesson_title TEXT,
+        lesson_part TEXT,
+        lesson_type TEXT,
+        status TEXT NOT NULL,
+        source_bundle_json TEXT,
+        lesson_blueprint_json TEXT,
+        generated_plan_id TEXT,
+        docx_artifact_id TEXT,
+        attempts INTEGER DEFAULT 0,
+        blocked_reason TEXT,
+        input_signature TEXT,
+        created_at TEXT,
+        updated_at TEXT,
+        FOREIGN KEY(run_id) REFERENCES week_runs(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_wri_run_id ON week_run_items(run_id);
+      CREATE INDEX IF NOT EXISTS idx_wri_status ON week_run_items(status);
+
+      CREATE TABLE IF NOT EXISTS teaching_profile_versions (
+        id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        profile_json TEXT NOT NULL,
+        created_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_tpv_profile_rev ON teaching_profile_versions(profile_id, revision);
+
+      CREATE TABLE IF NOT EXISTS reference_resources (
+        id TEXT PRIMARY KEY,
+        type TEXT NOT NULL,
+        title TEXT NOT NULL,
+        subject TEXT,
+        grade INTEGER,
+        province TEXT,
+        content_json TEXT,
+        content_hash TEXT,
+        trust_level TEXT DEFAULT 'approved',
+        created_at TEXT,
+        updated_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_ref_res_type ON reference_resources(type);
+
+      CREATE TABLE IF NOT EXISTS lesson_group_blueprints (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        group_key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        blueprint_json TEXT NOT NULL,
+        created_at TEXT,
+        updated_at TEXT,
+        FOREIGN KEY(run_id) REFERENCES week_runs(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_lgb_run_group ON lesson_group_blueprints(run_id, group_key);
+
+      CREATE TABLE IF NOT EXISTS generation_decisions (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        issue_id TEXT NOT NULL,
+        expected_revision INTEGER,
+        decision_json TEXT NOT NULL,
+        fingerprint TEXT,
+        resolved_at TEXT,
+        FOREIGN KEY(run_id) REFERENCES week_runs(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_gd_run_issue ON generation_decisions(run_id, issue_id);
+    `);
   }
 
   getTableColumns(tableName) {
@@ -1969,6 +2083,45 @@ class TeacherDatabase {
     return this.getTeachingProfile();
   }
 
+  getTeachingProfileV2(profileId = "default_profile") {
+    const row = this.db.prepare("SELECT * FROM teaching_profile_versions WHERE profile_id = ? ORDER BY revision DESC LIMIT 1").get(profileId);
+    if (row) {
+      try {
+        return JSON.parse(row.profile_json);
+      } catch (_) {}
+    }
+    const v1 = this.getTeachingProfile();
+    const migrated = migrateTeachingProfileV1ToV2(v1);
+    migrated.profileId = profileId;
+    return migrated;
+  }
+
+  saveTeachingProfileV2(profile = {}) {
+    const v2 = createTeachingProfileV2(profile);
+    const profileId = v2.profileId || "default_profile";
+    const current = this.getTeachingProfileV2(profileId);
+    const revision = (current && typeof current.revision === "number" ? current.revision : 0) + 1;
+    v2.revision = revision;
+    v2.updatedAt = new Date().toISOString();
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      INSERT INTO teaching_profile_versions (id, profile_id, revision, profile_json, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(id, profileId, revision, JSON.stringify(v2), now);
+
+    try {
+      this.updateTeachingProfile({
+        defaultGrade: v2.grade,
+        defaultBookSeriesId: v2.subjectBooks && v2.subjectBooks["Toán"] ? v2.subjectBooks["Toán"].series : null,
+        subjectOverrides: v2.subjectBooks
+      });
+    } catch (_) {}
+
+    return v2;
+  }
+
   // --- Subject Templates ---
   saveSubjectTemplate(data = {}) {
     const id = data.id || crypto.randomUUID();
@@ -2718,6 +2871,272 @@ class TeacherDatabase {
 
   deleteScheduleExport(scheduleId) {
     return this.db.prepare("DELETE FROM teaching_schedule_exports WHERE schedule_id = ?").run(scheduleId);
+  }
+
+  // --- Week Runs V2 CRUD ---
+  createWeekRun(data = {}) {
+    const id = data.id || crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      INSERT INTO week_runs (
+        id, schedule_id, profile_id, profile_snapshot_json, status, stage,
+        file_hash, idempotency_key, week_number, start_date, end_date,
+        lock_token, lease_expires_at, heartbeat_at, generation_token,
+        progress_json, diagnostics_json, error_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      data.scheduleId || data.schedule_id || null,
+      data.profileId || data.profile_id || null,
+      data.profileSnapshot ? JSON.stringify(data.profileSnapshot) : (data.profile_snapshot_json || null),
+      data.status || "queued",
+      data.stage || "parsing",
+      data.fileHash || data.file_hash || null,
+      data.idempotencyKey || data.idempotency_key || null,
+      data.weekNumber || data.week_number || null,
+      data.startDate || data.start_date || null,
+      data.endDate || data.end_date || null,
+      data.lockToken || data.lock_token || null,
+      data.leaseExpiresAt || data.lease_expires_at || null,
+      data.heartbeatAt || data.heartbeat_at || now,
+      data.generationToken || data.generation_token || crypto.randomUUID(),
+      data.progress ? JSON.stringify(data.progress) : (data.progress_json || "{}"),
+      data.diagnostics ? JSON.stringify(data.diagnostics) : (data.diagnostics_json || "{}"),
+      data.error ? JSON.stringify(data.error) : (data.error_json || null),
+      now,
+      now
+    );
+    return this.getWeekRun(id);
+  }
+
+  getWeekRun(id) {
+    const row = this.db.prepare("SELECT * FROM week_runs WHERE id = ?").get(id);
+    if (!row) return null;
+    let profileSnapshot = null;
+    let progress = {};
+    let diagnostics = {};
+    let error = null;
+    try { if (row.profile_snapshot_json) profileSnapshot = JSON.parse(row.profile_snapshot_json); } catch (_) {}
+    try { if (row.progress_json) progress = JSON.parse(row.progress_json); } catch (_) {}
+    try { if (row.diagnostics_json) diagnostics = JSON.parse(row.diagnostics_json); } catch (_) {}
+    try { if (row.error_json) error = JSON.parse(row.error_json); } catch (_) {}
+    return {
+      ...row,
+      weekNumber: row.week_number,
+      startDate: row.start_date,
+      endDate: row.end_date,
+      profileId: row.profile_id,
+      scheduleId: row.schedule_id,
+      profileSnapshot,
+      progress,
+      diagnostics,
+      error
+    };
+  }
+
+  updateWeekRun(id, updates = {}) {
+    const existing = this.getWeekRun(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+
+    const status = updates.status !== undefined ? updates.status : existing.status;
+    const stage = updates.stage !== undefined ? updates.stage : existing.stage;
+    const weekNumber = updates.weekNumber !== undefined ? updates.weekNumber : (updates.week_number !== undefined ? updates.week_number : existing.week_number);
+    const startDate = updates.startDate !== undefined ? updates.startDate : (updates.start_date !== undefined ? updates.start_date : existing.start_date);
+    const endDate = updates.endDate !== undefined ? updates.endDate : (updates.end_date !== undefined ? updates.end_date : existing.end_date);
+    const lockToken = updates.lockToken !== undefined ? updates.lockToken : existing.lock_token;
+    const leaseExpiresAt = updates.leaseExpiresAt !== undefined ? updates.leaseExpiresAt : existing.lease_expires_at;
+    const heartbeatAt = updates.heartbeatAt !== undefined ? updates.heartbeatAt : existing.heartbeat_at;
+    const generationToken = updates.generationToken !== undefined ? updates.generationToken : existing.generation_token;
+    const progressJson = updates.progress !== undefined ? JSON.stringify(updates.progress) : (updates.progress_json !== undefined ? updates.progress_json : existing.progress_json);
+    const diagnosticsJson = updates.diagnostics !== undefined ? JSON.stringify(updates.diagnostics) : (updates.diagnostics_json !== undefined ? updates.diagnostics_json : existing.diagnostics_json);
+    const errorJson = updates.error !== undefined ? (updates.error ? JSON.stringify(updates.error) : null) : (updates.error_json !== undefined ? updates.error_json : existing.error_json);
+
+    this.db.prepare(`
+      UPDATE week_runs SET
+        status = ?, stage = ?, week_number = ?, start_date = ?, end_date = ?,
+        lock_token = ?, lease_expires_at = ?, heartbeat_at = ?,
+        generation_token = ?, progress_json = ?, diagnostics_json = ?,
+        error_json = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      status, stage, weekNumber, startDate, endDate, lockToken,
+      leaseExpiresAt, heartbeatAt, generationToken, progressJson,
+      diagnosticsJson, errorJson, now, id
+    );
+
+    return this.getWeekRun(id);
+  }
+
+  findWeekRunByIdempotency(key) {
+    if (!key) return null;
+    const row = this.db.prepare("SELECT id FROM week_runs WHERE idempotency_key = ? ORDER BY created_at DESC LIMIT 1").get(key);
+    return row ? this.getWeekRun(row.id) : null;
+  }
+
+  findWeekRunByFileHash(fileHash) {
+    if (!fileHash) return null;
+    const row = this.db.prepare("SELECT id FROM week_runs WHERE file_hash = ? AND status != 'failed' AND status != 'cancelled' ORDER BY created_at DESC LIMIT 1").get(fileHash);
+    return row ? this.getWeekRun(row.id) : null;
+  }
+
+  listWeekRuns({ limit = 20 } = {}) {
+    const rows = this.db.prepare("SELECT id FROM week_runs ORDER BY created_at DESC LIMIT ?").all(limit);
+    return rows.map(r => this.getWeekRun(r.id)).filter(Boolean);
+  }
+
+  createWeekRunItem(data = {}) {
+    const id = data.id || crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      INSERT INTO week_run_items (
+        id, run_id, schedule_item_id, teaching_date, day_of_week,
+        schedule_period, canonical_subject, original_subject, lesson_title,
+        lesson_part, lesson_type, status, source_bundle_json,
+        lesson_blueprint_json, generated_plan_id, docx_artifact_id,
+        attempts, blocked_reason, input_signature, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      data.runId || data.run_id,
+      data.scheduleItemId || data.schedule_item_id || null,
+      data.teachingDate || data.teaching_date || null,
+      data.dayOfWeek || data.day_of_week || null,
+      data.schedulePeriod || data.schedule_period || null,
+      data.canonicalSubject || data.canonical_subject || "",
+      data.originalSubject || data.original_subject || "",
+      data.lessonTitle || data.lesson_title || "",
+      data.lessonPart || data.lesson_part || null,
+      data.lessonType || data.lesson_type || "concept",
+      data.status || "pending",
+      data.sourceBundle ? JSON.stringify(data.sourceBundle) : (data.source_bundle_json || null),
+      data.lessonBlueprint ? JSON.stringify(data.lessonBlueprint) : (data.lesson_blueprint_json || null),
+      data.generatedPlanId || data.generated_plan_id || null,
+      data.docxArtifactId || data.docx_artifact_id || null,
+      data.attempts || 0,
+      data.blockedReason || data.blocked_reason || null,
+      data.inputSignature || data.input_signature || null,
+      now,
+      now
+    );
+    return this.getWeekRunItem(id);
+  }
+
+  _formatWeekRunItemRow(row) {
+    if (!row) return null;
+    let sourceBundle = null;
+    let lessonBlueprint = null;
+    try { if (row.source_bundle_json) sourceBundle = JSON.parse(row.source_bundle_json); } catch (_) {}
+    try { if (row.lesson_blueprint_json) lessonBlueprint = JSON.parse(row.lesson_blueprint_json); } catch (_) {}
+    return {
+      ...row,
+      runId: row.run_id,
+      scheduleItemId: row.schedule_item_id,
+      teachingDate: row.teaching_date,
+      dayOfWeek: row.day_of_week,
+      schedulePeriod: row.schedule_period,
+      canonicalSubject: row.canonical_subject,
+      originalSubject: row.original_subject,
+      lessonTitle: row.lesson_title,
+      normalizedLessonTitle: row.lesson_title,
+      lessonPart: row.lesson_part,
+      lessonType: row.lesson_type,
+      generatedPlanId: row.generated_plan_id,
+      docxArtifactId: row.docx_artifact_id,
+      blockedReason: row.blocked_reason,
+      inputSignature: row.input_signature,
+      tags: [],
+      sourceBundle,
+      lessonBlueprint
+    };
+  }
+
+  getWeekRunItem(id) {
+    const row = this.db.prepare("SELECT * FROM week_run_items WHERE id = ?").get(id);
+    return this._formatWeekRunItemRow(row);
+  }
+
+  getWeekRunItems(runId) {
+    const rows = this.db.prepare("SELECT * FROM week_run_items WHERE run_id = ? ORDER BY schedule_period ASC, created_at ASC").all(runId);
+    return rows.map(r => this._formatWeekRunItemRow(r));
+  }
+
+  updateWeekRunItem(id, updates = {}) {
+    const existing = this.getWeekRunItem(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+
+    const status = updates.status !== undefined ? updates.status : existing.status;
+    const sourceBundleJson = updates.sourceBundle !== undefined ? JSON.stringify(updates.sourceBundle) : (updates.source_bundle_json !== undefined ? updates.source_bundle_json : existing.source_bundle_json);
+    const lessonBlueprintJson = updates.lessonBlueprint !== undefined ? JSON.stringify(updates.lessonBlueprint) : (updates.lesson_blueprint_json !== undefined ? updates.lesson_blueprint_json : existing.lesson_blueprint_json);
+    const generatedPlanId = updates.generatedPlanId !== undefined ? updates.generatedPlanId : existing.generated_plan_id;
+    const docxArtifactId = updates.docxArtifactId !== undefined ? updates.docxArtifactId : existing.docx_artifact_id;
+    const attempts = updates.attempts !== undefined ? updates.attempts : existing.attempts;
+    const blockedReason = updates.blockedReason !== undefined ? updates.blockedReason : existing.blocked_reason;
+    const inputSignature = updates.inputSignature !== undefined ? updates.inputSignature : existing.input_signature;
+
+    this.db.prepare(`
+      UPDATE week_run_items SET
+        status = ?, source_bundle_json = ?, lesson_blueprint_json = ?,
+        generated_plan_id = ?, docx_artifact_id = ?, attempts = ?,
+        blocked_reason = ?, input_signature = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      status, sourceBundleJson, lessonBlueprintJson, generatedPlanId,
+      docxArtifactId, attempts, blockedReason, inputSignature, now, id
+    );
+
+    return this.getWeekRunItem(id);
+  }
+
+  saveLessonGroupBlueprint(data = {}) {
+    const id = data.id || crypto.randomUUID();
+    const now = new Date().toISOString();
+    const blueprintJson = data.blueprint ? JSON.stringify(data.blueprint) : (data.blueprint_json || "{}");
+    this.db.prepare(`
+      INSERT INTO lesson_group_blueprints (id, run_id, subject, group_key, title, blueprint_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        blueprint_json = excluded.blueprint_json,
+        updated_at = excluded.updated_at
+    `).run(
+      id, data.runId || data.run_id, data.subject, data.groupKey || data.group_key,
+      data.title, blueprintJson, now, now
+    );
+    return id;
+  }
+
+  getLessonGroupBlueprints(runId) {
+    const rows = this.db.prepare("SELECT * FROM lesson_group_blueprints WHERE run_id = ?").all(runId);
+    return rows.map(r => {
+      let blueprint = {};
+      try { if (r.blueprint_json) blueprint = JSON.parse(r.blueprint_json); } catch (_) {}
+      return { ...r, blueprint };
+    });
+  }
+
+  saveGenerationDecision(data = {}) {
+    const id = data.id || crypto.randomUUID();
+    const now = new Date().toISOString();
+    const decisionJson = data.decision ? JSON.stringify(data.decision) : (data.decision_json || "{}");
+    this.db.prepare(`
+      INSERT INTO generation_decisions (id, run_id, issue_id, expected_revision, decision_json, fingerprint, resolved_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id, data.runId || data.run_id, data.issueId || data.issue_id,
+      data.expectedRevision || data.expected_revision || 1,
+      decisionJson, data.fingerprint || null, now
+    );
+    return id;
+  }
+
+  getGenerationDecisions(runId) {
+    const rows = this.db.prepare("SELECT * FROM generation_decisions WHERE run_id = ? ORDER BY resolved_at ASC").all(runId);
+    return rows.map(r => {
+      let decision = {};
+      try { if (r.decision_json) decision = JSON.parse(r.decision_json); } catch (_) {}
+      return { ...r, decision };
+    });
   }
 }
 

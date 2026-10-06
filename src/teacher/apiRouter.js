@@ -63,6 +63,17 @@ const {
 const { generatePageUnderstanding } = require("./understanding/pageUnderstandingService");
 const { evaluateVisualRouting } = require("./understanding/visualRouter");
 const { buildLessonEvidencePack } = require("./evidence/lessonEvidencePackBuilder");
+const { WeekRunOrchestrator, runEvents } = require("./week-orchestrator/weekRunOrchestrator");
+const { runPreflightReadiness } = require("./week-orchestrator/preflight");
+const { validateTeachingProfileV2 } = require("./profile/teachingProfileV2");
+
+let defaultWeekRunOrchestrator = null;
+function getWeekRunOrchestrator(db, storage) {
+  if (!defaultWeekRunOrchestrator || defaultWeekRunOrchestrator.db !== db) {
+    defaultWeekRunOrchestrator = new WeekRunOrchestrator({ db, storage });
+  }
+  return defaultWeekRunOrchestrator;
+}
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
@@ -102,6 +113,181 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
 
   const parts = pathname.replace(/^\/api\/teacher\/?/, "").split("/");
   const [resource, id, subResource, subId] = parts;
+
+  const orchestrator = dependencies.orchestrator || getWeekRunOrchestrator(db, storage);
+
+  // --- V2 Lesson Plan Architecture ---
+  if (resource === "v2") {
+    // 1. Week Runs
+    if (id === "week-runs") {
+      // POST or GET /api/teacher/v2/week-runs
+      if (!subResource) {
+        if (req.method === "GET") {
+          const runs = db.listWeekRuns({ limit: 50 });
+          return sendJson(res, 200, { success: true, runs });
+        }
+        if (req.method === "POST") {
+          const body = req.body || {};
+          let fileBuffer = null;
+          if (body.base64) {
+            fileBuffer = Buffer.from(body.base64.replace(/^data:[^;]+;base64,/, ""), "base64");
+          } else if (body.fileBuffer) {
+            fileBuffer = Buffer.isBuffer(body.fileBuffer) ? body.fileBuffer : Buffer.from(body.fileBuffer);
+          } else if (body.filePath && fs.existsSync(body.filePath)) {
+            fileBuffer = fs.readFileSync(body.filePath);
+          }
+
+          if (!fileBuffer || fileBuffer.length === 0) {
+            return sendJson(res, 400, { error: "Cần cung cấp tệp kế hoạch dạy học tuần.", code: "FILE_REQUIRED" });
+          }
+
+          const profile = body.profile || db.getTeachingProfileV2();
+          const idempotencyKey = (req.headers && req.headers["idempotency-key"]) || body.idempotencyKey || null;
+          const options = body.options || {};
+
+          try {
+            const { run, isExisting } = await orchestrator.createRun({
+              fileBuffer,
+              filename: body.filename || "ke_hoach_tuan.docx",
+              profile,
+              idempotencyKey,
+              options
+            });
+
+            if (!isExisting && options.autoStart !== false) {
+              orchestrator.startRun(run.id, { fileBuffer, profile, options }).catch(err => {
+                console.error(`[WeekRunOrchestrator] Run ${run.id} error:`, err);
+              });
+            }
+
+            return sendJson(res, isExisting ? 200 : 201, {
+              success: true,
+              run,
+              isExisting
+            });
+          } catch (err) {
+            return sendJson(res, 400, { error: err.message, code: err.code || "CREATE_RUN_FAILED" });
+          }
+        }
+      }
+
+      // /api/teacher/v2/week-runs/:runId
+      if (subResource) {
+        const runId = subResource;
+
+        // GET /api/teacher/v2/week-runs/:runId
+        if (!subId) {
+          if (req.method === "GET") {
+            const run = db.getWeekRun(runId);
+            if (!run) return sendJson(res, 404, { error: "Không tìm thấy phiên soạn tuần.", code: "WEEK_RUN_NOT_FOUND" });
+            const items = db.getWeekRunItems(runId);
+            const decisions = db.getGenerationDecisions(runId);
+            const blueprints = db.getLessonGroupBlueprints(runId);
+            return sendJson(res, 200, { success: true, run, items, decisions, blueprints });
+          }
+        }
+
+        // GET /api/teacher/v2/week-runs/:runId/events (SSE)
+        if (subId === "events") {
+          if (req.method === "GET") {
+            const run = db.getWeekRun(runId);
+            if (!run) return sendJson(res, 404, { error: "Không tìm thấy phiên soạn tuần.", code: "WEEK_RUN_NOT_FOUND" });
+
+            res.writeHead(200, {
+              "Content-Type": "text/event-stream",
+              "Cache-Control": "no-cache",
+              "Connection": "keep-alive"
+            });
+            res.write(`data: ${JSON.stringify({ type: "init", run })}\n\n`);
+
+            const onEvent = (evt) => {
+              try {
+                res.write(`data: ${JSON.stringify(evt)}\n\n`);
+              } catch (_) {}
+            };
+
+            const eventName = `run:${runId}`;
+            runEvents.on(eventName, onEvent);
+
+            req.on("close", () => {
+              runEvents.off(eventName, onEvent);
+            });
+            return;
+          }
+        }
+
+        // POST /api/teacher/v2/week-runs/:runId/decisions
+        if (subId === "decisions") {
+          if (req.method === "POST") {
+            const body = req.body || {};
+            try {
+              const updatedRun = await orchestrator.submitDecisions(runId, {
+                decisions: body.decisions || [],
+                expectedRevision: body.expectedRevision || 1
+              });
+              return sendJson(res, 200, { success: true, run: updatedRun });
+            } catch (err) {
+              return sendJson(res, 400, { error: err.message, code: "DECISION_SUBMISSION_FAILED" });
+            }
+          }
+        }
+
+        // POST /api/teacher/v2/week-runs/:runId/resume
+        if (subId === "resume") {
+          if (req.method === "POST") {
+            try {
+              const body = req.body || {};
+              const profile = body.profile || db.getTeachingProfileV2();
+              orchestrator.startRun(runId, { profile, options: body.options || {} }).catch(err => {
+                console.error(`[WeekRunOrchestrator] Resume ${runId} error:`, err);
+              });
+              return sendJson(res, 200, { success: true, message: "Đã tiếp tục tiến trình soạn tuần." });
+            } catch (err) {
+              return sendJson(res, 400, { error: err.message, code: "RESUME_FAILED" });
+            }
+          }
+        }
+
+        // POST /api/teacher/v2/week-runs/:runId/cancel
+        if (subId === "cancel") {
+          if (req.method === "POST") {
+            try {
+              const cancelledRun = orchestrator.cancelRun(runId);
+              return sendJson(res, 200, { success: true, run: cancelledRun });
+            } catch (err) {
+              return sendJson(res, 400, { error: err.message, code: "CANCEL_FAILED" });
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Teaching Profile V2
+    if (id === "teaching-profile") {
+      if (req.method === "GET") {
+        const profile = db.getTeachingProfileV2();
+        const validation = validateTeachingProfileV2(profile);
+        return sendJson(res, 200, { profile, validation });
+      }
+      if (req.method === "PUT") {
+        const body = req.body || {};
+        const saved = db.saveTeachingProfileV2(body);
+        const validation = validateTeachingProfileV2(saved);
+        return sendJson(res, 200, { success: true, profile: saved, validation });
+      }
+    }
+
+    // 3. Preflight Readiness
+    if (id === "preflight") {
+      if (req.method === "POST") {
+        const body = req.body || {};
+        const profile = body.profile || db.getTeachingProfileV2();
+        const items = body.items || [];
+        const readiness = runPreflightReadiness({ profile, items, db });
+        return sendJson(res, 200, { readiness });
+      }
+    }
+  }
 
   // 1. Projects
   if (resource === "projects") {

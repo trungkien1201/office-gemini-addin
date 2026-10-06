@@ -233,7 +233,7 @@ test("Database migration v10: persists, queries, and tracks textbook_index_revis
 
   try {
     const verRow = db.db.prepare("PRAGMA user_version").get();
-    assert.equal(verRow.user_version, 10);
+    assert.ok(verRow.user_version >= 10);
 
     const tb = db.createTextbook({
       book_series_id: "ket-noi-tri-thuc",
