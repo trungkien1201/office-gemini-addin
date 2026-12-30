@@ -410,8 +410,9 @@ function mapTemplateComponents(structure, manualOverrides = {}) {
 
   if (!mappings.lessonTitle) {
     for (const p of headerParas) {
-      const match = p.text.match(/(?:Tên\s*bài(?:\s*học)?|Bài(?:\s*học)?)\s*[:：]\s*(.+)/i);
-      if (match && match[1].trim()) {
+      const match = p.text.match(/(?:Tên\s*bài(?:\s*(?:học|dạy))?|Bài(?:\s*(?:học|dạy))?|BÀI\s*\[\.\.\.\]|LUYỆN\s*ĐỌC|LUYỆN\s*TẬP|LUYỆN\s*TỪ\s*VÀ\s*CÂU|VIẾT|NGHE\s*-\s*VIẾT|HĐTCĐ|SINH\s*HOẠT\s*LỚP)\s*[:：]\s*(.+)/i)
+        || p.text.match(/\[(?:Tên\s*bài(?:\s*(?:dạy|học|\/chủ đề|\/nội dung))?|Chủ đề)\]/i);
+      if (match && (match[1] ? match[1].trim() : true)) {
         mappings.lessonTitle = {
           type: "paragraph",
           strategy: "after-label",

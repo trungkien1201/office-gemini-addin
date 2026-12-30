@@ -90,6 +90,8 @@ test("ActionSchema - validateSafeFormula chặn các công thức nguy hiểm v�
   assert.equal(ActionSchema.validateSafeFormula("=[Book1.xlsx]Sheet1!A1").isValid, false);
   assert.equal(ActionSchema.validateSafeFormula("=LAMBDA(x, x*2)(5)").isValid, false); // Chặn Office 365 Dynamic Arrays / LAMBDA
   assert.equal(ActionSchema.validateSafeFormula("=LET(a, 1, a+1)").isValid, false);
+  assert.equal(ActionSchema.validateSafeFormula("=XLOOKUP(A1, B:B, C:C)").isValid, false); // Chặn hàm không hỗ trợ trên Excel 2019
+  assert.equal(ActionSchema.validateSafeFormula("=FILTER(A1:B10, A1:A10>0)").isValid, false);
 });
 
 test("ActionSchema - validateAction cho writeFormulaPlan và insertExcelColumn", () => {
@@ -404,4 +406,42 @@ test("ActionSchema - validateActionPayload fallback tạo action khi payload có
   assert.equal(res.actions.length, 1);
   assert.equal(res.actions[0].type, "replaceSelection");
   assert.ok(res.actions[0].newText.includes("BÀI 1: HẠT THÓC"));
+});
+
+test("ActionSchema - validateAction tách biệt rebuild_formatted_document và edit_document_content", () => {
+  const rebuildAct = ActionSchema.validateAction({
+    type: "rebuild_formatted_document",
+    reason: "Chuẩn hóa biểu mẫu theo Nghị định 30",
+    blocks: [
+      { type: "header_table", quocHieu: "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", tieuNgu: "Độc lập - Tự do - Hạnh phúc" },
+      { type: "title", text: "ĐƠN KHIẾU NẠI" },
+      { type: "form_field", label: "Tôi là:" }
+    ]
+  });
+  assert.ok(rebuildAct);
+  assert.equal(rebuildAct.type, "rebuild_formatted_document");
+  assert.equal(rebuildAct.blocks.length, 3);
+
+  const editExact = ActionSchema.validateAction({
+    type: "edit_document_content",
+    editMode: "replaceExactMatch",
+    findText: "sai chính tả",
+    replaceText: "đúng chính tả"
+  });
+  assert.ok(editExact);
+  assert.equal(editExact.type, "edit_document_content");
+  assert.equal(editExact.editMode, "replaceExactMatch");
+  assert.equal(editExact.findText, "sai chính tả");
+  assert.equal(editExact.replaceText, "đúng chính tả");
+
+  const editAppend = ActionSchema.validateAction({
+    type: "edit_document_content",
+    editMode: "insertAfterSelection",
+    text: "Đoạn văn bổ sung mới."
+  });
+  assert.ok(editAppend);
+  assert.equal(editAppend.editMode, "insertAfterSelection");
+  assert.equal(editAppend.text, "Đoạn văn bổ sung mới.");
+
+  assert.equal(ActionSchema.validateAction({ type: "rebuild_formatted_document", blocks: [] }), null);
 });

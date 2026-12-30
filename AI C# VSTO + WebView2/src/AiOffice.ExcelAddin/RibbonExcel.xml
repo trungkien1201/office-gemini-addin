@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui" onLoad="OnRibbonLoad">
+  <ribbon>
+    <tabs>
+      <tab id="AiOfficeExcelTab" label="Gemini AI">
+        <group id="AiOfficeExcelGroup" label="Gemini Suite VSTO">
+          <button id="BtnTogglePaneExcel"
+                  label="Mở Trợ lý AI"
+                  size="large"
+                  imageMso="HappyFace"
+                  onAction="OnToggleTaskPane"
+                  screentip="Mở/Đóng khung trợ lý AI Gemini WebView2" />
+          <button id="BtnQuickScanExcel"
+                  label="Quét Workbook"
+                  size="large"
+                  imageMso="PivotTableInsert"
+                  onAction="OnQuickScanWorkbook"
+                  screentip="Quét toàn bộ sheet, cột, kiểu dữ liệu và lỗi công thức" />
+          <button id="BtnQuickFormatExcel"
+                  label="Chuẩn hóa bảng"
+                  size="large"
+                  imageMso="TableDesign"
+                  onAction="OnQuickStandardFormat"
+                  screentip="Chuẩn hóa font, header in đậm, viền mỏng và co giãn cột dòng" />
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+</customUI>

@@ -25,7 +25,11 @@ const ADAPTER_ASSETS = new Set([
   "/src/actionSchema.js",
   "/src/wordEditAdapter.js",
   "/src/excelEditAdapter.js",
-  "/src/workbookScanner.js"
+  "/src/workbookScanner.js",
+  "/src/wordDocxRenderer.js",
+  "/src/agent/index.js",
+  "/src/agent/officeAgentTools.js",
+  "/src/agent/officeAgentLoop.js"
 ]);
 
 function createConfig(environment, fetchImpl) {
@@ -110,13 +114,24 @@ function normalizeTemperature(value) {
   return temperature;
 }
 
+function normalizeMime(mime) {
+  if (!mime) return "image/jpeg";
+  const m = String(mime).toLowerCase().trim();
+  if (m === "image/jpg" || m === "image/pjpeg") return "image/jpeg";
+  return m;
+}
+
 function imagePart(imageBase64, imageMime) {
   if (!imageBase64) return null;
-  const mime = imageMime || "image/jpeg";
+  let mime = normalizeMime(imageMime);
+  if (!["image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf"].includes(mime)) {
+    const match = String(imageBase64).match(/^data:([^;]+);base64,/i);
+    if (match) mime = normalizeMime(match[1]);
+  }
   if (!["image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf"].includes(mime)) {
     throw new Error("Chỉ hỗ trợ ảnh JPEG, PNG, WebP, GIF hoặc tài liệu PDF.");
   }
-  const data = String(imageBase64).replace(/^data:(?:image\/(?:jpeg|png|webp|gif)|application\/pdf);base64,/i, "");
+  const data = String(imageBase64).replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
   if (!/^[A-Za-z0-9+/=]+$/.test(data) || data.length > 20 * 1024 * 1024) {
     throw new Error("Dữ liệu tệp không hợp lệ hoặc vượt quá 20 MB.");
   }
@@ -133,7 +148,10 @@ function buildChatRequest(payload, config) {
   const apiKey = (payload && payload.apiKey && typeof payload.apiKey === "string" && payload.apiKey.trim())
     ? payload.apiKey.trim()
     : ((shared && shared.apiKey && (shared.provider === provider || !payload.provider)) ? shared.apiKey : (provider === "9router" && config.routerApiKey ? config.routerApiKey : requiredText(payload && payload.apiKey, "API key", 512)));
-  const prompt = requiredText(payload && payload.prompt, "Nội dung", 5000000);
+  const prompt = (payload && typeof payload.prompt === "string" && payload.prompt.trim()) ? requiredText(payload.prompt, "Nội dung", 5000000) : "";
+  if (!prompt && (!payload || !Array.isArray(payload.messages) || payload.messages.length === 0)) {
+    throw new Error("Nội dung là bắt buộc.");
+  }
   const temperature = normalizeTemperature(payload.temperature);
 
   const files = [];
@@ -153,13 +171,94 @@ function buildChatRequest(payload, config) {
   if (provider === "google") {
     const model = payload.model || "gemini-2.5-flash";
     if (!config.googleModels.has(model)) throw new Error("Model không nằm trong danh sách được phép.");
-    const parts = [{ text: prompt }];
-    for (let i = 0; i < files.length; i++) {
-      parts.push({ inline_data: { mime_type: files[i].mime, data: files[i].data } });
-    }
-    const body = { contents: [{ parts }], generationConfig: { temperature } };
+    let systemInstruction = undefined;
     if (typeof payload.systemInstruction === "string" && payload.systemInstruction.trim()) {
-      body.systemInstruction = { parts: [{ text: payload.systemInstruction.trim().slice(0, 50000) }] };
+      systemInstruction = { parts: [{ text: payload.systemInstruction.trim().slice(0, 50000) }] };
+    }
+    let contents = [];
+    if (Array.isArray(payload.messages) && payload.messages.length > 0) {
+      let filesInjected = false;
+      for (let i = 0; i < payload.messages.length; i++) {
+        const m = payload.messages[i];
+        if (m.role === "system") {
+          if (!systemInstruction && m.content) {
+            systemInstruction = { parts: [{ text: String(m.content).slice(0, 50000) }] };
+          }
+        } else if (m.role === "user") {
+          const userParts = [];
+          if (m.content) {
+            if (typeof m.content === "string") {
+              userParts.push({ text: m.content });
+            } else if (Array.isArray(m.content)) {
+              for (let c = 0; c < m.content.length; c++) {
+                const pItem = m.content[c];
+                if (typeof pItem === "string") userParts.push({ text: pItem });
+                else if (pItem.type === "text") userParts.push({ text: pItem.text || "" });
+                else if (pItem.type === "image_url" && pItem.image_url && pItem.image_url.url) {
+                  const mMatch = pItem.image_url.url.match(/^data:([^;]+);base64,(.+)$/);
+                  if (mMatch) userParts.push({ inline_data: { mime_type: mMatch[1], data: mMatch[2] } });
+                }
+              }
+            }
+          }
+          if (files.length > 0 && !filesInjected) {
+            for (let f = 0; f < files.length; f++) {
+              userParts.push({ inline_data: { mime_type: files[f].mime, data: files[f].data } });
+            }
+            filesInjected = true;
+          }
+          contents.push({ role: "user", parts: userParts.length > 0 ? userParts : [{ text: "" }] });
+        } else if (m.role === "assistant") {
+          const parts = [];
+          if (m.content) parts.push({ text: String(m.content) });
+          if (Array.isArray(m.tool_calls)) {
+            for (let j = 0; j < m.tool_calls.length; j++) {
+              const tc = m.tool_calls[j];
+              const fn = tc.function || tc;
+              let args = {};
+              try { args = typeof fn.arguments === "string" ? JSON.parse(fn.arguments) : (fn.args || {}); } catch (_) {}
+              parts.push({ functionCall: { name: fn.name, args: args } });
+            }
+          }
+          if (parts.length > 0) contents.push({ role: "model", parts: parts });
+        } else if (m.role === "tool") {
+          let responseObj = {};
+          try { responseObj = typeof m.content === "string" ? JSON.parse(m.content) : (m.content || {}); } catch (_) { responseObj = { text: m.content }; }
+          contents.push({
+            role: "user",
+            parts: [{
+              functionResponse: {
+                name: m.name || (m.tool_call_id ? m.tool_call_id.replace(/^call_/, "") : "tool_response"),
+                response: { output: responseObj }
+              }
+            }]
+          });
+        }
+      }
+    } else {
+      const parts = prompt ? [{ text: prompt }] : [];
+      for (let i = 0; i < files.length; i++) {
+        parts.push({ inline_data: { mime_type: files[i].mime, data: files[i].data } });
+      }
+      contents = Array.isArray(payload.contents) ? payload.contents : [{ parts }];
+    }
+    const body = { contents: contents, generationConfig: { temperature } };
+    if (systemInstruction) body.systemInstruction = systemInstruction;
+    if (payload.tools) {
+      if (Array.isArray(payload.tools) && payload.tools[0] && payload.tools[0].type === "function") {
+        body.tools = [{
+          functionDeclarations: payload.tools.map(t => {
+            const fn = t.function || t;
+            return {
+              name: fn.name,
+              description: fn.description || "",
+              parameters: fn.parameters || {}
+            };
+          })
+        }];
+      } else {
+        body.tools = payload.tools;
+      }
     }
     return {
       url: "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
@@ -169,25 +268,72 @@ function buildChatRequest(payload, config) {
 
   const routerModel = payload.model === undefined || payload.model === null || payload.model === "" ? config.routerModel : requiredText(payload.model, "Model 9router", 160);
   if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(routerModel)) throw new Error("Model 9router có ký tự không hợp lệ.");
-  let content = prompt;
-  if (files.length > 0) {
-    content = [{ type: "text", text: prompt }];
-    for (let i = 0; i < files.length; i++) {
-      content.push({
-        type: "image_url",
-        image_url: { url: "data:" + files[i].mime + ";base64," + files[i].data }
-      });
+  let messages = [];
+  if (Array.isArray(payload.messages) && payload.messages.length > 0) {
+    let filesInjected = false;
+    messages = payload.messages.map(m => {
+      const item = { ...m };
+      if (item.role === "user") {
+        if (files.length > 0 && !filesInjected) {
+          filesInjected = true;
+          const userContentParts = [];
+          if (typeof item.content === "string") {
+            userContentParts.push({ type: "text", text: item.content });
+          } else if (Array.isArray(item.content)) {
+            userContentParts.push(...item.content);
+          }
+          for (let f = 0; f < files.length; f++) {
+            userContentParts.push({
+              type: "image_url",
+              image_url: { url: "data:" + files[f].mime + ";base64," + files[f].data }
+            });
+          }
+          item.content = userContentParts;
+        }
+      } else if (item.role === "assistant") {
+        if (!item.content && item.content !== 0) item.content = null;
+        if (Array.isArray(item.tool_calls)) {
+          item.tool_calls = item.tool_calls.map((tc, idx) => {
+            const fnName = (tc.function && tc.function.name) || tc.name || "";
+            const fnArgs = (tc.function && tc.function.arguments) || tc.args || "{}";
+            const fnArgsStr = typeof fnArgs === "string" ? fnArgs : JSON.stringify(fnArgs);
+            return {
+              id: tc.id || ("call_" + idx + "_" + Math.random().toString(36).slice(2, 7)),
+              type: "function",
+              function: {
+                name: fnName,
+                arguments: fnArgsStr
+              }
+            };
+          });
+        }
+      }
+      return item;
+    });
+  } else {
+    let content = prompt;
+    if (files.length > 0) {
+      content = [{ type: "text", text: prompt }];
+      for (let i = 0; i < files.length; i++) {
+        content.push({
+          type: "image_url",
+          image_url: { url: "data:" + files[i].mime + ";base64," + files[i].data }
+        });
+      }
     }
+    if (typeof payload.systemInstruction === "string" && payload.systemInstruction.trim()) {
+      messages.push({ role: "system", content: payload.systemInstruction.trim().slice(0, 50000) });
+    }
+    messages.push({ role: "user", content });
   }
-  const messages = [];
-  if (typeof payload.systemInstruction === "string" && payload.systemInstruction.trim()) {
-    messages.push({ role: "system", content: payload.systemInstruction.trim().slice(0, 50000) });
+  const body = { model: routerModel, messages, temperature, stream: false };
+  if (payload.tools) {
+    body.tools = payload.tools;
   }
-  messages.push({ role: "user", content });
   return {
     url: config.routerBaseUrl + "/chat/completions",
     headers: { "Content-Type": "application/json", Authorization: "Bearer " + apiKey },
-    body: { model: routerModel, messages, temperature, stream: false }
+    body: body
   };
 }
 
@@ -249,6 +395,45 @@ function extractText(data) {
   return "";
 }
 
+function extractToolCalls(data) {
+  try {
+    const choice = data && data.choices && data.choices[0];
+    if (choice && choice.message && Array.isArray(choice.message.tool_calls) && choice.message.tool_calls.length > 0) {
+      return choice.message.tool_calls.map(tc => {
+        let args = {};
+        if (tc.function && tc.function.arguments) {
+          try {
+            args = typeof tc.function.arguments === "string" ? JSON.parse(tc.function.arguments || "{}") : tc.function.arguments;
+          } catch (_) { args = {}; }
+        } else if (tc.args) {
+          args = tc.args;
+        }
+        return {
+          id: tc.id || ("call_" + Math.random().toString(36).substring(2, 9)),
+          name: (tc.function && tc.function.name) || tc.name || "",
+          args: args
+        };
+      });
+    }
+    const candidate = data && data.candidates && data.candidates[0];
+    if (candidate && candidate.content && Array.isArray(candidate.content.parts)) {
+      const calls = [];
+      for (let i = 0; i < candidate.content.parts.length; i++) {
+        const p = candidate.content.parts[i];
+        if (p && p.functionCall) {
+          calls.push({
+            id: "call_" + i + "_" + Math.random().toString(36).substring(2, 7),
+            name: p.functionCall.name,
+            args: p.functionCall.args || {}
+          });
+        }
+      }
+      if (calls.length > 0) return calls;
+    }
+  } catch (_) {}
+  return [];
+}
+
 function extractSources(data) {
   const chunks = data && data.candidates && data.candidates[0] && data.candidates[0].groundingMetadata && data.candidates[0].groundingMetadata.groundingChunks;
   const seen = new Set();
@@ -279,7 +464,11 @@ async function callUpstream(upstream, config) {
     }
     const response = await config.fetchImpl(upstream.url, fetchOptions);
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error("Dịch vụ AI trả về HTTP " + response.status + ".");
+    if (!response.ok) {
+      const detail = (data && data.error && (data.error.message || data.error)) || "";
+      console.error(`[UPSTREAM ERROR] ${response.status}:`, JSON.stringify(data));
+      throw new Error("Dịch vụ AI trả về HTTP " + response.status + (detail ? (": " + detail) : "."));
+    }
     return data;
   } catch (error) {
     if (error && error.name === "AbortError") throw new Error("Dịch vụ AI quá thời gian phản hồi.");
@@ -340,29 +529,78 @@ function createRequestHandler(config) {
           const updated = writeSharedConfig(body);
           try {
             const { setSessionKeys } = require("./src/teacher/aiService");
+            const effectiveProvider = body.provider || updated.provider;
+            const sessionPayload = {
+              selectedProvider: effectiveProvider,
+              selectedModel: effectiveProvider === "google"
+                ? (body.googleModel || updated.googleModel)
+                : (body.routerModel || updated.routerModel)
+            };
             if (body.apiKey) {
-              setSessionKeys({
-                googleApiKey: body.provider === "google" ? body.apiKey : undefined,
-                nineRouterApiKey: body.provider === "9router" ? body.apiKey : undefined,
-                selectedProvider: body.provider,
-                selectedModel: body.provider === "google" ? body.googleModel : body.routerModel
-              });
+              if (effectiveProvider === "google") {
+                sessionPayload.googleApiKey = body.apiKey;
+              } else if (effectiveProvider === "9router") {
+                sessionPayload.nineRouterApiKey = body.apiKey;
+              }
             }
+            setSessionKeys(sessionPayload);
           } catch (_) {}
           return sendJson(response, 200, updated);
         }
         return sendJson(response, 405, { error: "Phương thức không được hỗ trợ." });
       }
+      if (request.method === "POST" && requestPath === "/api/render-docx") {
+        const payload = await readJson(request);
+        const { renderDocxBase64, parseTextToSemanticBlocks } = require("./src/wordDocxRenderer");
+        let blocks = Array.isArray(payload && payload.blocks) ? payload.blocks : null;
+        if ((!blocks || blocks.length === 0) && payload && (payload.text || payload.content)) {
+          blocks = parseTextToSemanticBlocks(payload.text || payload.content);
+        }
+        if (!blocks || blocks.length === 0) {
+          return sendJson(response, 400, { error: "Danh sách semantic blocks hoặc nội dung văn bản là bắt buộc." });
+        }
+        const base64 = await renderDocxBase64(blocks, payload && payload.options ? payload.options : {});
+        return sendJson(response, 200, { ok: true, base64, blocksCount: blocks.length });
+      }
       if (request.method === "POST" && requestPath === "/api/chat") {
         const payload = await readJson(request);
         const promptLen = (payload && payload.prompt) ? payload.prompt.length : 0;
+        const msgCount = Array.isArray(payload && payload.messages) ? payload.messages.length : 0;
+        const fileCount = Array.isArray(payload && payload.files) ? payload.files.length : (payload && payload.imageBase64 ? 1 : 0);
         const t0 = Date.now();
-        console.log(`[${new Date().toLocaleTimeString()}] [CHAT REQ] Nhận yêu cầu: ${promptLen} ký tự | Provider: ${payload.provider || "9router"}`);
+        console.log(`[${new Date().toLocaleTimeString()}] [CHAT REQ] Provider: ${payload.provider || "9router"} | Prompt: ${promptLen} chars | Msgs: ${msgCount} | Files: ${fileCount}`);
         const upstreamReq = buildChatRequest(payload, config);
         const data = await callUpstream(upstreamReq, config);
         const duration = Date.now() - t0;
         console.log(`[${new Date().toLocaleTimeString()}] [CHAT RES] Thành công trong ${(duration / 1000).toFixed(1)}s`);
-        return sendJson(response, 200, { text: extractText(data) || "Phản hồi trống từ mô hình." });
+        const extractedText = extractText(data) || "Phản hồi trống từ mô hình.";
+        const extractedToolCalls = extractToolCalls(data);
+        if (extractedToolCalls.length > 0) {
+          const { renderDocxBase64, parseTextToSemanticBlocks } = require("./src/wordDocxRenderer");
+          for (let i = 0; i < extractedToolCalls.length; i++) {
+            const tc = extractedToolCalls[i];
+            const isRebuildCall = tc && tc.args && !tc.args.base64 && (
+              tc.name === "rebuild_formatted_document" ||
+              (tc.name === "write_range_data" && (tc.args.mode === "rebuild_formatted_document" || Array.isArray(tc.args.blocks)))
+            );
+            if (isRebuildCall) {
+              const tcBlocks = Array.isArray(tc.args.blocks) && tc.args.blocks.length > 0
+                ? tc.args.blocks
+                : (tc.args.text ? parseTextToSemanticBlocks(tc.args.text) : null);
+              if (tcBlocks && tcBlocks.length > 0) {
+                try {
+                  tc.args.base64 = await renderDocxBase64(tcBlocks, tc.args.options || {});
+                } catch (renderErr) {
+                  console.error("[RENDER DOCX ERROR]", renderErr && renderErr.message ? renderErr.message : renderErr);
+                }
+              }
+            }
+          }
+        }
+        return sendJson(response, 200, {
+          text: extractedText,
+          toolCalls: extractedToolCalls
+        });
       }
       if (request.method === "POST" && requestPath === "/api/web-lookup") {
         const data = await callUpstream(buildWebLookupRequest(await readJson(request), config), config);

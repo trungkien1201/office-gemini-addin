@@ -107,12 +107,15 @@ function normalizeDate(val, headingYear = null) {
 function detectSpecialistMarker(text) {
   if (!text || typeof text !== "string") return false;
   const t = text.trim();
-  // 1. Explicit GVBM markers
+  // 1. Explicit GVBM or general markers
   if (/\b(?:gvbm|giáo\s+viên\s+bộ\s+môn)\b/i.test(t)) return true;
-  // 2. Parenthesized teacher annotation, e.g. (Cô Hương dạy) or (Thầy Nam dạy)
-  if (/\(\s*(?:cô|thầy)\s+(?!giáo\b)[a-zà-ỹA-ZÀ-Ỹ0-9\s]+\s+dạy\s*\)/i.test(t)) return true;
-  // 3. Short standalone annotation (< 25 chars), e.g. "Cô Hương dạy", "Thầy Nam dạy"
-  if (t.length <= 25 && /^(?:cô|thầy)\s+(?!giáo\b)[a-zà-ỹA-ZÀ-Ỹ0-9\s]+\s+dạy$/i.test(t)) return true;
+  // 2. Parenthesized teacher annotation, e.g. (Cô Hương dạy) or (ĐC Hoài soạn giảng)
+  if (/\(\s*(?:cô|thầy|đc|đ\/c|gv)\s+(?!giáo\b)[a-zà-ỹA-ZÀ-Ỹ0-9\s]{1,30}?\s*(?:dạy|soạn\s*giảng|soạn)?\s*\)/i.test(t)) return true;
+  // 3. Short standalone annotation (< 35 chars) with teacher title (not 'cô giáo')
+  if (t.length <= 35 && /^(?:cô|thầy|đc|đ\/c|gv)\s+(?!giáo\b)[a-zà-ỹA-ZÀ-Ỹ0-9\s]{1,25}\s+(?:dạy|soạn\s*giảng|soạn)$/i.test(t)) return true;
+  if (t.length <= 25 && /^(?:đc|đ\/c)\s+[a-zà-ỹA-ZÀ-Ỹ0-9\s]{1,20}$/i.test(t)) return true;
+  // 4. Inlined marker at end of subject/title: e.g. "Tin học (Cô Mai dạy)" or "Tiếng Anh (ĐC Hoài soạn giảng)"
+  if (/\b(?:dạy|soạn\s*giảng)\b/i.test(t) && /\b(?:đc|đ\/c|gvbm)\b/i.test(t)) return true;
   return false;
 }
 

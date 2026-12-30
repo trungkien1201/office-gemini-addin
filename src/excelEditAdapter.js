@@ -37,6 +37,29 @@
     return Math.max(0, num - 1);
   }
 
+  function isR1C1Formula(formula) {
+    if (!formula || typeof formula !== "string") return false;
+    return /(?:R\[-?\d+\]|C\[-?\d+\]|\bRC\b|\bR\d+C\d+\b)/i.test(formula);
+  }
+
+  function normalizeFormulaSeparators(formula) {
+    if (!formula || typeof formula !== "string") return formula;
+    var inQuote = false;
+    var result = "";
+    for (var i = 0; i < formula.length; i++) {
+      var ch = formula.charAt(i);
+      if (ch === '"') {
+        inQuote = !inQuote;
+        result += ch;
+      } else if (ch === ';' && !inQuote) {
+        result += ',';
+      } else {
+        result += ch;
+      }
+    }
+    return result;
+  }
+
   function parseDateToSerial(val) {
     if (typeof val !== "string") return null;
     var trimmed = val.trim();
@@ -81,41 +104,114 @@
   }
 
   var CRITICAL_FORMULA_ERRORS = new Set(["#REF!", "#NAME?", "#VALUE!", "#DIV/0!"]);
+  var ALL_FORMULA_ERRORS = new Set(["#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NULL!", "#NUM!"]);
 
   function inspectSelectedRange(options) {
+    return inspectRange(null, null, options);
+  }
+
+  function inspectRange(targetAddress, sheetName, options) {
     var run = assertExcel(options);
     return run(function (context) {
-      var range = context.workbook.getSelectedRange();
+      var workbook = context.workbook;
+      var sheet;
+      try {
+        if (sheetName && typeof sheetName === "string" && sheetName.trim()) {
+          var cleanSheetName = sheetName.trim();
+          if (!workbook.worksheets || typeof workbook.worksheets.getItem !== "function") {
+            return Promise.resolve({
+              success: false,
+              host: "excel",
+              error: "Workbook không hỗ trợ truy xuất sheet theo tên: " + cleanSheetName
+            });
+          }
+          sheet = workbook.worksheets.getItem(cleanSheetName);
+        } else {
+          sheet = workbook.worksheets.getActiveWorksheet();
+        }
+      } catch (sheetErr) {
+        return Promise.resolve({
+          success: false,
+          host: "excel",
+          error: "Sheet '" + sheetName + "' không tồn tại trong sổ tính Excel.",
+          details: sheetErr && sheetErr.message ? sheetErr.message : String(sheetErr)
+        });
+      }
+
+      var range;
+      var cleanAddress = targetAddress && typeof targetAddress === "string" ? targetAddress.trim().replace(/\s+/g, "") : null;
+      if (cleanAddress) {
+        range = sheet.getRange(cleanAddress);
+      } else {
+        range = workbook.getSelectedRange();
+      }
+
       range.load(["address", "rowCount", "columnCount", "formulas", "values", "numberFormat"]);
+      sheet.load(["name"]);
+
       return context.sync().then(function () {
         var formulaCount = 0;
         var formulaCells = [];
+        var errorCells = [];
 
-        if (Array.isArray(range.formulas)) {
-          for (var r = 0; r < range.formulas.length; r++) {
-            for (var c = 0; c < range.formulas[r].length; c++) {
-              var val = String(range.formulas[r][c] || "");
-              if (val.charAt(0) === "=") {
-                formulaCount++;
-                if (formulaCells.length < 5) {
-                  formulaCells.push("R" + (r + 1) + "C" + (c + 1));
-                }
+        var formulas = Array.isArray(range.formulas) ? range.formulas : [];
+        var values = Array.isArray(range.values) ? range.values : [];
+
+        for (var r = 0; r < formulas.length; r++) {
+          for (var c = 0; c < (formulas[r] ? formulas[r].length : 0); c++) {
+            var fVal = String(formulas[r][c] || "");
+            var vVal = String((values[r] && values[r][c] !== undefined) ? values[r][c] : "");
+            var cellCoord = "R" + (r + 1) + "C" + (c + 1);
+
+            if (fVal.charAt(0) === "=") {
+              formulaCount++;
+              if (formulaCells.length < 10) {
+                formulaCells.push({ cell: cellCoord, formula: fVal });
               }
+            }
+
+            if (ALL_FORMULA_ERRORS.has(vVal) || ALL_FORMULA_ERRORS.has(fVal)) {
+              var errCode = ALL_FORMULA_ERRORS.has(vVal) ? vVal : fVal;
+              errorCells.push({ cell: cellCoord, error: errCode, formula: fVal });
             }
           }
         }
 
-        var firstVal = (range.values && range.values[0] && range.values[0][0]) !== undefined ? range.values[0][0] : "";
+        var firstVal = (values[0] && values[0][0]) !== undefined ? values[0][0] : "";
         var fingerprint = computeRangeFingerprint(range.address, range.rowCount, range.columnCount, firstVal);
 
         return {
+          success: true,
+          host: "excel",
+          sheetName: sheet.name || (sheetName || "ActiveSheet"),
           address: range.address,
           rowCount: range.rowCount,
           columnCount: range.columnCount,
           fingerprint: fingerprint,
+          values: values,
+          formulas: formulas,
           formulaCount: formulaCount,
-          formulaCells: formulaCells,
+          formulaCells: formulaCells.map(function (fc) { return fc.cell; }),
+          formulaDetails: formulaCells,
+          errorCells: errorCells,
+          hasErrors: errorCells.length > 0,
           hasFormulas: formulaCount > 0
+        };
+      }).catch(function (err) {
+        var msg = err && err.message ? err.message : String(err);
+        if (sheetName && (msg.indexOf("ItemNotFound") !== -1 || msg.indexOf("NotFound") !== -1 || msg.indexOf("not exist") !== -1)) {
+          return {
+            success: false,
+            host: "excel",
+            error: "Sheet '" + sheetName + "' không tồn tại trong sổ tính Excel.",
+            details: msg
+          };
+        }
+        return {
+          success: false,
+          host: "excel",
+          error: "Không thể kiểm tra vùng ô: " + msg,
+          details: msg
         };
       });
     });
@@ -150,7 +246,7 @@
     }
 
     if (targetAddress && typeof targetAddress === "string") {
-      targetAddress = targetAddress.trim();
+      targetAddress = targetAddress.trim().replace(/\s+/g, "");
       if (targetAddress.indexOf("!") !== -1) {
         var addrParts = targetAddress.split("!");
         if (!sheetName && addrParts[0]) {
@@ -538,17 +634,25 @@
             var dataRows = Math.max(1, (usedR.rowCount || 1) - 1);
             if (dataRows > 0) {
               var dataRange = sh.getRangeByIndexes(headerRow + 1, colIdx, dataRows, 1);
-              var formR1C1 = action.formulasR1C1;
+              var formRaw = normalizeFormulaSeparators(action.formulasR1C1 || action.formula || "");
+              if (formRaw && formRaw.charAt(0) !== "=") formRaw = "=" + formRaw;
+              var isR1C1 = isR1C1Formula(formRaw);
               var formMatrix = [];
               for (var dr = 0; dr < dataRows; dr++) {
-                formMatrix.push([formR1C1]);
+                formMatrix.push([formRaw]);
               }
-              dataRange.formulasR1C1 = formMatrix;
+              if (isR1C1) {
+                dataRange.formulasR1C1 = formMatrix;
+              } else {
+                dataRange.formulas = formMatrix;
+              }
               formulaTargetsToInspect.push(dataRange);
             }
           } else if (action.type === "writeFormulaPlan") {
             var range = item.targetRange;
-            var formula = action.formulasR1C1;
+            var formRaw = normalizeFormulaSeparators(action.formulasR1C1 || action.formula || "");
+            if (formRaw && formRaw.charAt(0) !== "=") formRaw = "=" + formRaw;
+            var isR1C1 = isR1C1Formula(formRaw);
             var mode = action.overwriteMode || "all";
             var rows = range.rowCount;
             var cols = range.columnCount;
@@ -563,13 +667,17 @@
                   // Giữ nguyên giá trị cũ
                   rowF.push(snapshotItems[e].oldFormulas[r] && snapshotItems[e].oldFormulas[r][cl] ? snapshotItems[e].oldFormulas[r][cl] : curVal);
                 } else {
-                  rowF.push(formula);
+                  rowF.push(formRaw);
                 }
               }
               fMatrix.push(rowF);
             }
 
-            range.formulasR1C1 = fMatrix;
+            if (isR1C1) {
+              range.formulasR1C1 = fMatrix;
+            } else {
+              range.formulas = fMatrix;
+            }
             formulaTargetsToInspect.push(range);
           } else if (action.type === "setDataValidation") {
             var dRange = item.targetRange;
@@ -784,37 +892,145 @@
   function applyStandardFormatExcel(options, runnerOptions) {
     var run = assertExcel((runnerOptions && runnerOptions.run) ? runnerOptions : options);
     return run(function (context) {
-      var sheet = context.workbook.worksheets.getActiveWorksheet();
-      var usedRange = sheet.getUsedRange();
-      usedRange.load(["address", "rowCount", "columnCount", "values", "formulas"]);
+      var workbook = context.workbook;
+      var sheet;
+      if (options && options.sheetName && typeof options.sheetName === "string" && options.sheetName.trim() && workbook.worksheets && typeof workbook.worksheets.getItem === "function") {
+        try {
+          sheet = workbook.worksheets.getItem(options.sheetName.trim());
+        } catch (_) {
+          return Promise.resolve({
+            success: false,
+            host: "Excel",
+            error: "Sheet '" + options.sheetName + "' không tồn tại trong sổ tính Excel."
+          });
+        }
+      } else {
+        sheet = workbook.worksheets.getActiveWorksheet();
+      }
+
+      var targetRange;
+      var scopeType = "usedRange";
+
+      // 1. Thứ tự ưu tiên: targetAddress
+      if (options && options.targetAddress && typeof options.targetAddress === "string" && options.targetAddress.trim()) {
+        scopeType = "targetAddress";
+        var cleanAddr = options.targetAddress.trim().replace(/\s+/g, "");
+        try {
+          targetRange = sheet.getRange(cleanAddr);
+        } catch (rErr) {
+          return Promise.resolve({
+            success: false,
+            host: "Excel",
+            error: "Vùng targetAddress không hợp lệ: " + options.targetAddress
+          });
+        }
+      } else if (options && options.scope === "selection") {
+        // 2. scope: "selection"
+        scopeType = "selection";
+        if (!workbook || typeof workbook.getSelectedRange !== "function") {
+          return Promise.resolve({
+            success: false,
+            host: "Excel",
+            error: "Không tìm thấy vùng chọn (selection) hợp lệ trong Excel."
+          });
+        }
+        targetRange = workbook.getSelectedRange();
+      } else if (options && options.scope === "usedRange") {
+        // 3. scope: "usedRange"
+        scopeType = "usedRange";
+        targetRange = sheet.getUsedRange();
+      } else {
+        // 4. Mặc định an toàn khi thiếu cả scope và targetAddress
+        if (workbook && typeof workbook.getSelectedRange === "function") {
+          try {
+            var maybeSel = workbook.getSelectedRange();
+            if (maybeSel) {
+              scopeType = "selection";
+              targetRange = maybeSel;
+            }
+          } catch (_) {}
+        }
+        if (!targetRange) {
+          scopeType = "usedRange";
+          targetRange = sheet.getUsedRange();
+        }
+      }
+
+      targetRange.load(["address", "rowCount", "columnCount", "values", "formulas"]);
 
       return context.sync().then(function () {
-        var rows = usedRange.rowCount || 0;
-        var cols = usedRange.columnCount || 0;
+        var rows = targetRange.rowCount || 0;
+        var cols = targetRange.columnCount || 0;
         if (!rows || !cols) {
+          if (scopeType === "selection") {
+            return { success: false, host: "Excel", error: "Vùng chọn (selection) đang trống." };
+          }
           return { success: true, host: "Excel", message: "Bảng tính trống." };
         }
 
-        var fontName = (options && options.fontName) || "Times New Roman";
-        var fontSize = (options && options.fontSize) || 11;
-        var cleanSpaces = !options || options.cleanSpaces !== false;
+        var fontName = options && options.fontName;
+        var rawSize = options && options.fontSize;
+        var fontSize = typeof rawSize === "number" ? rawSize : (rawSize ? parseFloat(String(rawSize).replace(/[^\d.]/g, "")) : null);
+        if (fontSize !== null && (isNaN(fontSize) || fontSize <= 0)) fontSize = null;
 
-        // 1. Đồng bộ Font chữ toàn bộ bảng tính
-        if (usedRange.format && usedRange.format.font) {
-          usedRange.format.font.name = fontName;
-          usedRange.format.font.size = fontSize;
+        var cleanSpaces = Boolean(options && options.cleanSpaces === true);
+        var autofit = Boolean(options && (options.autofit === true || options.autoFit === true));
+        var applyBorders = Boolean(options && (options.borders === true || options.border === true));
+        var formatHeader = Boolean(options && options.formatHeader === true);
+
+        function parseColor(c) {
+          if (!c || typeof c !== "string") return null;
+          var low = c.trim().toLowerCase();
+          if (low === "black" || low === "đen" || low === "chữ đen") return "#000000";
+          if (low === "white" || low === "trắng" || low === "chữ trắng") return "#FFFFFF";
+          if (low === "red" || low === "đỏ") return "#FF0000";
+          if (low === "blue" || low === "xanh" || low === "xanh dương") return "#0070C0";
+          if (low === "green" || low === "xanh lá") return "#00B050";
+          if (low === "yellow" || low === "vàng") return "#FFFF00";
+          if (/^#[0-9A-Fa-f]{3,8}$/.test(low)) return low;
+          return c;
         }
 
-        // 2. Chuẩn hóa dòng tiêu đề Header (Hàng 0 của usedRange)
-        if (rows > 0) {
-          var headerRow = (typeof usedRange.getRow === "function") ? usedRange.getRow(0) : null;
+        var fontColor = parseColor(options && (options.fontColor || options.color));
+        var fillColor = parseColor(options && (options.fillColor || options.backgroundColor || options.bg));
+
+        if (targetRange.format) {
+          if (targetRange.format.font) {
+            if (fontName) targetRange.format.font.name = fontName;
+            if (fontSize) targetRange.format.font.size = fontSize;
+            if (options && options.bold !== undefined) targetRange.format.font.bold = Boolean(options.bold);
+            if (options && options.italic !== undefined) targetRange.format.font.italic = Boolean(options.italic);
+            if (fontColor) {
+              try { targetRange.format.font.color = fontColor; } catch (_) {}
+            }
+          }
+
+          if (fillColor && targetRange.format.fill) {
+            try { targetRange.format.fill.color = fillColor; } catch (_) {}
+          }
+
+          if (options && (options.align || options.horizontalAlignment)) {
+            var hAlign = String(options.align || options.horizontalAlignment).toLowerCase();
+            var excelAlign = "Left";
+            if (hAlign === "center" || hAlign === "centered") excelAlign = "Center";
+            else if (hAlign === "right") excelAlign = "Right";
+            else if (hAlign === "justify" || hAlign === "justified") excelAlign = "Justify";
+            targetRange.format.horizontalAlignment = excelAlign;
+          }
+        }
+
+        if (formatHeader && rows > 0) {
+          var headerRow = (typeof targetRange.getRow === "function") ? targetRange.getRow(0) : null;
           if (headerRow && headerRow.format) {
             if (headerRow.format.font) {
               headerRow.format.font.bold = true;
-              headerRow.format.font.size = fontSize;
+              if (fontSize) headerRow.format.font.size = fontSize;
+              if (fontColor) {
+                try { headerRow.format.font.color = fontColor; } catch (_) {}
+              }
             }
             if (headerRow.format.fill) {
-              try { headerRow.format.fill.color = "#F2F4F7"; } catch (_) {}
+              try { headerRow.format.fill.color = fillColor || "#F2F4F7"; } catch (_) {}
             }
             headerRow.format.horizontalAlignment = "Center";
             headerRow.format.verticalAlignment = "Center";
@@ -822,17 +1038,16 @@
           }
         }
 
-        // 3. Xóa khoảng trắng thừa trong các ô Text (Bỏ qua ô công thức)
         var cleanedCount = 0;
-        var vals = usedRange.values || [];
-        var forms = usedRange.formulas || [];
+        var vals = targetRange.values || [];
+        var forms = targetRange.formulas || [];
         var hasTextChanges = false;
 
         if (cleanSpaces) {
           for (var r = 0; r < rows; r++) {
             for (var c = 0; c < cols; c++) {
               var cellForm = String((forms[r] && forms[r][c]) || "");
-              if (cellForm.charAt(0) === "=") continue; // Bỏ qua công thức
+              if (cellForm.charAt(0) === "=") continue;
 
               var cellVal = (vals[r] && vals[r][c] !== undefined) ? vals[r][c] : "";
               if (typeof cellVal === "string" && cellVal.length > 0) {
@@ -846,30 +1061,30 @@
             }
           }
           if (hasTextChanges) {
-            usedRange.values = vals;
+            targetRange.values = vals;
           }
         }
 
-        // 4. Kẻ viền bảng nhẹ (Borders)
-        try {
-          if (usedRange.format && usedRange.format.borders) {
-            var borderStyle = (typeof Excel !== "undefined" && Excel.BorderLineStyle) ? Excel.BorderLineStyle.continuous : "Continuous";
-            usedRange.format.borders.getItem("InsideHorizontal").style = borderStyle;
-            usedRange.format.borders.getItem("InsideVertical").style = borderStyle;
-            usedRange.format.borders.getItem("EdgeTop").style = borderStyle;
-            usedRange.format.borders.getItem("EdgeBottom").style = borderStyle;
-            usedRange.format.borders.getItem("EdgeLeft").style = borderStyle;
-            usedRange.format.borders.getItem("EdgeRight").style = borderStyle;
-          }
-        } catch (_) {}
+        if (applyBorders) {
+          try {
+            if (targetRange.format && targetRange.format.borders) {
+              var borderStyle = (typeof Excel !== "undefined" && Excel.BorderLineStyle) ? Excel.BorderLineStyle.continuous : "Continuous";
+              targetRange.format.borders.getItem("InsideHorizontal").style = borderStyle;
+              targetRange.format.borders.getItem("InsideVertical").style = borderStyle;
+              targetRange.format.borders.getItem("EdgeTop").style = borderStyle;
+              targetRange.format.borders.getItem("EdgeBottom").style = borderStyle;
+              targetRange.format.borders.getItem("EdgeLeft").style = borderStyle;
+              targetRange.format.borders.getItem("EdgeRight").style = borderStyle;
+            }
+          } catch (_) {}
+        }
 
-        // 5. Tự động căn chỉnh độ rộng cột và chiều cao dòng vừa vặn (AutoFit Columns & Rows)
-        if (usedRange.format) {
-          if (typeof usedRange.format.autofitColumns === "function") {
-            usedRange.format.autofitColumns();
+        if (autofit && targetRange.format) {
+          if (typeof targetRange.format.autofitColumns === "function") {
+            targetRange.format.autofitColumns();
           }
-          if (typeof usedRange.format.autofitRows === "function") {
-            usedRange.format.autofitRows();
+          if (typeof targetRange.format.autofitRows === "function") {
+            targetRange.format.autofitRows();
           }
         }
 
@@ -878,11 +1093,86 @@
             success: true,
             action: "standardizeFormatting",
             host: "Excel",
-            address: usedRange.address,
+            scope: scopeType,
+            address: targetRange.address,
             rowsFormatted: rows,
             colsFormatted: cols,
             cleanedCells: cleanedCount,
-            fontApplied: fontName
+            fontApplied: fontName || null
+          };
+        });
+      });
+    });
+  }
+
+  function manageWorksheet(action, options) {
+    var run = assertExcel(options);
+    return run(function (context) {
+      var act = action && action.actionType;
+      if (act === "createSheet") {
+        var sheetName = (action.sheetName || "SheetMoi").trim().replace(/[:\\/?*\[\]]/g, "_").slice(0, 31);
+        var added = context.workbook.worksheets.add(sheetName);
+        if (typeof added.activate === "function") added.activate();
+        return context.sync().then(function () {
+          return { success: true, action: "createSheet", sheetName: sheetName };
+        });
+      }
+      if (act === "renameSheet") {
+        var targetSheet = action.sheetName ? context.workbook.worksheets.getItem(action.sheetName) : context.workbook.worksheets.getActiveWorksheet();
+        var newName = (action.newSheetName || action.newName || "Sheet_Moi").trim().replace(/[:\\/?*\[\]]/g, "_").slice(0, 31);
+        targetSheet.name = newName;
+        return context.sync().then(function () {
+          return { success: true, action: "renameSheet", newName: newName };
+        });
+      }
+      return Promise.resolve({ success: false, error: "Hành động quản lý sheet không hợp lệ: " + act });
+    });
+  }
+
+  function createExcelTable(action, options) {
+    var run = assertExcel(options);
+    return run(function (context) {
+      var sheet = action.sheetName ? context.workbook.worksheets.getItem(action.sheetName) : context.workbook.worksheets.getActiveWorksheet();
+      var headers = Array.isArray(action.headers) ? action.headers : [];
+      var rows = Array.isArray(action.rows) ? action.rows : [];
+      var startAddr = (action.targetAddress || "A1").trim().replace(/\s+/g, "");
+
+      var matrix = [];
+      if (headers.length > 0) matrix.push(headers);
+      for (var i = 0; i < rows.length; i++) {
+        matrix.push(rows[i]);
+      }
+      if (matrix.length === 0) {
+        matrix = [["Cột 1", "Cột 2"], ["", ""]];
+      }
+
+      var startCell = sheet.getRange(startAddr);
+      startCell.load(["rowIndex", "columnIndex"]);
+
+      return context.sync().then(function () {
+        var startRow = startCell.rowIndex || 0;
+        var startCol = startCell.columnIndex || 0;
+        var numRows = matrix.length;
+        var numCols = matrix[0].length;
+
+        var targetRange = sheet.getRangeByIndexes(startRow, startCol, numRows, numCols);
+        targetRange.values = matrix;
+
+        var tableName = (action.tableName || "Bang_" + Math.random().toString(36).substring(2, 7)).replace(/[^A-Za-z0-9_]/g, "_").slice(0, 31);
+        if (/^[0-9]/.test(tableName)) tableName = "T_" + tableName;
+
+        var table = sheet.tables.add(targetRange, headers.length > 0);
+        table.name = tableName;
+        try { table.style = action.tableStyle || "TableStyleMedium2"; } catch (_) {}
+
+        return context.sync().then(function () {
+          return {
+            success: true,
+            action: "createTable",
+            tableName: tableName,
+            address: targetRange.address,
+            rows: numRows,
+            cols: numCols
           };
         });
       });
@@ -891,6 +1181,7 @@
 
   var ExcelEditAdapter = {
     inspectSelectedRange: inspectSelectedRange,
+    inspectRange: inspectRange,
     applyUpdateExcelRange: applyUpdateExcelRange,
     restoreRangeSnapshot: restoreRangeSnapshot,
     computeRangeFingerprint: computeRangeFingerprint,
@@ -901,7 +1192,11 @@
     applyFormulaBatch: applyFormulaBatch,
     restoreFormulaBatch: restoreFormulaBatch,
     applyStandardFormatExcel: applyStandardFormatExcel,
-    standardizeFormatting: applyStandardFormatExcel
+    standardizeFormatting: applyStandardFormatExcel,
+    manageWorksheet: manageWorksheet,
+    createExcelTable: createExcelTable,
+    isR1C1Formula: isR1C1Formula,
+    normalizeFormulaSeparators: normalizeFormulaSeparators
   };
 
   OfficeTools.ExcelEditAdapter = ExcelEditAdapter;

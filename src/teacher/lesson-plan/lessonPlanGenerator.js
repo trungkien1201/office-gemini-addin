@@ -750,7 +750,7 @@ Chỉ trả về JSON hoàn chỉnh đã sửa trong khối codeblock json.
  * Bulk generation for all eligible items in a weekly schedule with bounded concurrency (1-2).
  */
 async function generateLessonPlansForSchedule(db, scheduleId, options = {}) {
-  const items = db.getScheduleItems(scheduleId);
+  let items = db.getScheduleItems(scheduleId);
   if (!items || items.length === 0) {
     return {
       scheduleId,
@@ -762,6 +762,16 @@ async function generateLessonPlansForSchedule(db, scheduleId, options = {}) {
       failedCount: 0,
       results: []
     };
+  }
+
+  // Auto-resolve SGK lesson matches if any items are ungrounded
+  const ungroundedCheck = items.filter(it => !it.matched_lesson_id && it.teacher_type !== "specialist" && it.is_specialist !== 1 && it.should_generate !== 0);
+  if (ungroundedCheck.length > 0) {
+    try {
+      const { resolveScheduleLessons } = require("../lesson-catalog/lessonResolver");
+      resolveScheduleLessons(db, scheduleId, options);
+      items = db.getScheduleItems(scheduleId);
+    } catch (_) {}
   }
 
   const results = [];

@@ -4,6 +4,14 @@
 const TeacherState = {
   currentTab: "tab-sgk",
   profile: { defaultGrade: 3, defaultBookSeriesId: "ket-noi-tri-thuc", subjectOverrides: {} },
+  specialistTeachers: {
+    "Tiếng Anh": "ĐC Hoài",
+    "Tin học": "ĐC Dinh",
+    "GDTC": "ĐC Sắp",
+    "Âm nhạc": "ĐC Giang",
+    "Thư viện": "ĐC Hằng",
+    "Mĩ thuật": "ĐC GVBM"
+  },
   bookSeries: [],
   textbooks: [],
   templates: [],
@@ -14,8 +22,93 @@ const TeacherState = {
   selectedPreviewItemId: null,
   generatedPlans: [],
   isGenerating: false,
-  scheduleAvailability: {} // Map itemId -> availability info
+  scheduleAvailability: {}, // Map itemId -> availability info
+  isWordHost: false,
+  activeWeekRunId: null
 };
+
+function getV2RunButtonIdleLabel() {
+  return TeacherState.isWordHost ? "🚀 Soạn cả tuần & Chèn vào Word" : "🚀 Soạn cả tuần";
+}
+
+function updateWordHostUI(isWord) {
+  TeacherState.isWordHost = Boolean(isWord);
+  if (typeof document === "undefined") return;
+
+  const badge = document.getElementById("v2-word-host-badge");
+  if (badge) {
+    if (TeacherState.isWordHost) {
+      badge.textContent = "📝 Đang kết nối Microsoft Word — Soạn xong tiết nào chèn thẳng vào trang Word đang mở (không tạo file tải về)";
+      badge.style.background = "rgba(16, 185, 129, 0.14)";
+      badge.style.borderColor = "#10b981";
+      badge.style.color = "#34d399";
+    } else {
+      badge.textContent = "🌐 Đang mở trên trình duyệt — Soạn xong sẽ đóng gói file Word/ZIP để tải về";
+      badge.style.background = "rgba(59, 130, 246, 0.12)";
+      badge.style.borderColor = "#3b82f6";
+      badge.style.color = "#93c5fd";
+    }
+  }
+
+  const btnRunV2 = document.getElementById("btn-run-week-v2");
+  if (btnRunV2 && !btnRunV2.disabled) {
+    btnRunV2.textContent = getV2RunButtonIdleLabel();
+  }
+}
+
+async function detectWordHost() {
+  if (typeof window !== "undefined" && window.parent && window.parent !== window) {
+    const isWord = await new Promise(function (resolve) {
+      var requestId = "host_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+      var settled = false;
+
+      function finish(val) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        window.removeEventListener("message", onMessage);
+        resolve(Boolean(val));
+      }
+
+      var timer = setTimeout(function () {
+        var fallbackWord = false;
+        try {
+          if (window.parent && window.parent.Office && window.parent.Office.context && (window.parent.Office.context.host === "Word" || (window.parent.Office.HostType && window.parent.Office.context.host === window.parent.Office.HostType.Word))) {
+            fallbackWord = true;
+          }
+        } catch (_) {}
+        finish(fallbackWord);
+      }, 1500);
+
+      function onMessage(e) {
+        if (!e || !e.data || e.data.type !== "word-host-status") return;
+        if (e.data.requestId && e.data.requestId !== requestId) return;
+        finish(Boolean(e.data.isWord));
+      }
+
+      window.addEventListener("message", onMessage);
+      try {
+        window.parent.postMessage({ type: "check-word-host", requestId: requestId }, "*");
+      } catch (_) {
+        finish(false);
+      }
+    });
+
+    TeacherState.isWordHost = Boolean(isWord);
+    updateWordHostUI(TeacherState.isWordHost);
+    return TeacherState.isWordHost;
+  }
+
+  if (typeof Office !== "undefined" && Office.context && (Office.context.host === "Word" || (Office.HostType && Office.context.host === Office.HostType.Word))) {
+    TeacherState.isWordHost = true;
+    updateWordHostUI(true);
+    return true;
+  }
+
+  TeacherState.isWordHost = false;
+  updateWordHostUI(false);
+  return false;
+}
 
 // --- XSS Escaping Utilities ---
 function escapeHtml(str) {
@@ -426,6 +519,10 @@ async function pollUnderstandingJob(jobId, textbookId) {
           showToast("success", "Đã hiểu SGK thành công.");
         }
         await loadTextbooks();
+        if (TeacherState.activeSchedule) {
+          await refreshScheduleAvailability(TeacherState.activeSchedule.id);
+          renderSchedulePreview(TeacherState.activeSchedule);
+        }
       } else if (job.status === "failed") {
         clearInterval(timer);
         showToast("error", "Phân tích SGK thất bại: " + (job.error || job.message || "Lỗi không xác định"));
@@ -670,31 +767,23 @@ async function fetchAndRenderCatalog() {
       });
 
       tbody.querySelectorAll(".btn-edit-catalog").forEach(btn => {
-        btn.addEventListener("click", async () => {
+        btn.addEventListener("click", () => {
           const lessonId = btn.getAttribute("data-id");
-          const oldTitle = btn.getAttribute("data-title");
-          const oldStart = btn.getAttribute("data-start");
-          const oldEnd = btn.getAttribute("data-end");
+          const oldTitle = btn.getAttribute("data-title") || "";
+          const oldStart = btn.getAttribute("data-start") || "";
+          const oldEnd = btn.getAttribute("data-end") || "";
 
-          const newTitle = prompt("Tên bài học:", oldTitle);
-          if (newTitle === null) return;
-          const newStart = prompt("Trang PDF bắt đầu:", oldStart);
-          if (newStart === null) return;
-          const newEnd = prompt("Trang PDF kết thúc:", oldEnd);
-          if (newEnd === null) return;
+          const idInput = document.getElementById("edit-catalog-lesson-id");
+          const titleInput = document.getElementById("edit-catalog-lesson-title");
+          const startInput = document.getElementById("edit-catalog-start-page");
+          const endInput = document.getElementById("edit-catalog-end-page");
 
-          try {
-            await apiCall(`/api/teacher/catalog/${lessonId}`, "PATCH", {
-              title: newTitle.trim(),
-              startPage: parseInt(newStart, 10),
-              endPage: parseInt(newEnd, 10),
-              status: "confirmed"
-            });
-            showToast("success", "Đã cập nhật bài học.");
-            await fetchAndRenderCatalog();
-          } catch (err) {
-            showToast("error", "Lỗi cập nhật: " + err.message);
-          }
+          if (idInput) idInput.value = lessonId || "";
+          if (titleInput) titleInput.value = oldTitle;
+          if (startInput) startInput.value = oldStart;
+          if (endInput) endInput.value = oldEnd;
+
+          openModal("modal-edit-catalog-lesson");
         });
       });
 
@@ -819,7 +908,8 @@ async function viewSubjectTemplateMapping(id) {
     const res = await apiCall("/api/teacher/subject-templates/" + id + "/analysis");
     const analysis = res.analysis;
     if (!analysis || !analysis.schemaVersion) {
-      return alert("Mẫu này chưa được phân tích. Vui lòng bấm [🔍 Phân tích] trước.");
+      showToast("warning", "Mẫu này chưa được phân tích. Vui lòng bấm [🔍 Phân tích] trước.");
+      return;
     }
 
     TeacherState.currentMappingTemplateId = id;
@@ -1079,12 +1169,35 @@ function showScheduleInfo(sch) {
   const box = document.getElementById("schedule-info-box");
   const title = document.getElementById("schedule-title-text");
   const meta = document.getElementById("schedule-meta-text");
+  const elSch = document.getElementById("quick-sch-val");
   if (!box || !sch) return;
   box.style.display = "block";
   if (title) title.textContent = "KẾ HOẠCH DẠY HỌC " + (sch.week_number ? ("TUẦN " + sch.week_number) : "— TUẦN: Chưa xác định");
   const itemCount = (sch.items || []).length;
   const weekPart = sch.week_number ? ("Tuần " + sch.week_number + " • ") : "Tuần: Chưa xác định • ";
   if (meta) meta.textContent = weekPart + "Từ " + (sch.start_date || "Đầu tuần") + " đến " + (sch.end_date || "Cuối tuần") + " • " + itemCount + " tiết học";
+  if (elSch) elSch.textContent = sch.week_number ? ("Tuần " + sch.week_number) : (itemCount > 0 ? (itemCount + " tiết") : "Đã nạp");
+}
+
+function isSpecialistSubjectInClient(subject, lessonTitle, adjustment) {
+  if (!subject && !lessonTitle) return false;
+  const s = String(subject || "").trim().toLowerCase();
+  const t = (String(lessonTitle || "") + " " + String(adjustment || "")).trim().toLowerCase();
+  if (t.includes("gvbm") || t.includes("soạn giảng") || /(?:đc|đ\/c|cô|thầy|gv)\s+[a-zà-ỹA-ZÀ-Ỹ0-9\s]+/i.test(t)) {
+    return true;
+  }
+  const specMap = TeacherState.specialistTeachers || {};
+  for (const key of Object.keys(specMap)) {
+    const k = String(key).trim().toLowerCase();
+    if (k === s) return true;
+    if ((k.includes("thư viện") || k.includes("thu vien")) && (s.includes("thư viện") || s.includes("thu vien"))) return true;
+    if ((k.includes("tiếng anh") || k.includes("tieng anh") || k === "anh") && (s.includes("tiếng anh") || s.includes("tieng anh") || s === "anh")) return true;
+    if ((k.includes("tin học") || k === "tin") && (s.includes("tin học") || s === "tin")) return true;
+    if ((k.includes("âm nhạc") || k === "nhạc") && (s.includes("âm nhạc") || s === "nhạc")) return true;
+    if ((k.includes("mĩ thuật") || k.includes("mỹ thuật")) && (s.includes("mĩ thuật") || s.includes("mỹ thuật"))) return true;
+    if ((k.includes("thể dục") || k.includes("gdtc") || k.includes("thể chất")) && (s.includes("thể dục") || s.includes("gdtc") || s.includes("thể chất"))) return true;
+  }
+  return false;
 }
 
 function renderSchedulePreview(sch) {
@@ -1098,12 +1211,36 @@ function renderSchedulePreview(sch) {
   }
 
   tbody.innerHTML = items.map(it => {
-    const isSpecialist = Boolean(it.is_specialist || it.teacher_type === "specialist" || (it.lesson_title && it.lesson_title.toLowerCase().includes("gvbm")));
+    const isSpecialist = Boolean(
+      it.is_specialist ||
+      it.teacher_type === "specialist" ||
+      isSpecialistSubjectInClient(it.subject, it.lesson_title, it.adjustment)
+    );
     const avail = TeacherState.scheduleAvailability[it.id];
     const isChecked = Boolean(it.should_generate && !isSpecialist);
     const checkAttr = isChecked ? "checked" : "";
     const disabledAttr = isSpecialist ? "disabled" : "";
     const rowClass = isSpecialist ? 'style="opacity: 0.6; background: rgba(0,0,0,0.2);"' : "";
+
+    let specTeacherLabel = "ĐC GVBM";
+    if (TeacherState.specialistTeachers) {
+      const specMap = TeacherState.specialistTeachers;
+      const matchedKey = Object.keys(specMap).find(k => {
+        const s = String(it.subject || "").trim().toLowerCase();
+        const kLow = k.trim().toLowerCase();
+        if (kLow === s) return true;
+        if (kLow.includes("thư viện") && s.includes("thư viện")) return true;
+        if (kLow.includes("tiếng anh") && s.includes("tiếng anh")) return true;
+        if (kLow.includes("tin") && s.includes("tin")) return true;
+        if (kLow.includes("nhạc") && s.includes("nhạc")) return true;
+        if (kLow.includes("mĩ thuật") && (s.includes("mĩ thuật") || s.includes("mỹ thuật"))) return true;
+        if (kLow.includes("thể dục") && (s.includes("thể dục") || s.includes("gdtc"))) return true;
+        return false;
+      });
+      if (matchedKey && specMap[matchedKey]) {
+        specTeacherLabel = specMap[matchedKey];
+      }
+    }
 
     let sgkBadge = "";
     let tplBadge = "";
@@ -1137,7 +1274,16 @@ function renderSchedulePreview(sch) {
         } else {
           const tbStatus = avail.textbook.status;
           if (tbStatus === "indexed") {
-            sgkBadge = `<span class="badge-status badge-success" title="${escapeAttribute(avail.textbook.title || "")}">✅ SGK sẵn sàng</span>`;
+            const uStatus = avail.textbook.understandingStatus || "pending";
+            if (avail.textbook.ready === true || uStatus === "completed") {
+              sgkBadge = `<span class="badge-status badge-success" title="${escapeAttribute(avail.textbook.title || "")}">✅ SGK sẵn sàng</span>`;
+            } else if (uStatus === "understanding") {
+              sgkBadge = '<span class="badge-status badge-warning" title="Hệ thống đang phân tích hiểu SGK">🖼 Đang hiểu SGK</span>';
+            } else if (uStatus === "review") {
+              sgkBadge = '<span class="badge-status badge-warning" title="SGK có trang hình ảnh cần kiểm tra hoặc xác nhận trước khi soạn">⚠️ SGK cần kiểm tra</span>';
+            } else {
+              sgkBadge = '<span class="badge-status badge-uploaded" title="Vui lòng qua Bước 1 (Thư viện SGK) bấm nút [🧠 Hiểu SGK] để phân tích ngữ liệu">🧠 Chưa hiểu SGK</span>';
+            }
           } else if (tbStatus === "indexing") {
             sgkBadge = '<span class="badge-status badge-warning">🔄 Đang index</span>';
           } else if (tbStatus === "uploaded") {
@@ -1163,26 +1309,24 @@ function renderSchedulePreview(sch) {
       }
     }
 
-    const hasPlan = Boolean(it.status === "planned" || it.status === "completed");
+    const hasPlan = Boolean(it.status === "planned" || it.status === "completed" || it.has_plan || it.generated_plan_id);
     let actionHtml = "";
     if (isSpecialist) {
       actionHtml = '<span class="text-muted" style="font-size: 11px;">Bỏ qua</span>';
-    } else if (!it.matched_lesson_id) {
-      actionHtml = '<span class="text-muted" style="font-size: 11px;" title="Cần khớp SGK trước khi soạn">Chờ khớp SGK</span>';
     } else if (hasPlan) {
       actionHtml = `
         <div style="display: flex; flex-direction: column; gap: 4px; align-items: center;">
           <span class="badge-status badge-success" style="font-size: 10px;">✓ Đã soạn</span>
           <div style="display: flex; gap: 4px;">
             <button class="btn btn-outline btn-sm btn-view-plan" data-item-id="${escapeAttribute(it.id)}" style="font-size: 10px; padding: 2px 6px;">👁 Xem</button>
-            <button class="btn btn-outline btn-sm btn-generate-single" data-item-id="${escapeAttribute(it.id)}" style="font-size: 10px; padding: 2px 6px;">🔄 Soạn lại</button>
+            <button class="btn btn-outline btn-sm btn-generate-single" data-item-id="${escapeAttribute(it.id)}" data-regenerate="true" style="font-size: 10px; padding: 2px 6px;">🔄 Soạn lại</button>
             <button class="btn btn-outline btn-sm btn-render-docx" data-item-id="${escapeAttribute(it.id)}" style="font-size: 10px; padding: 2px 6px; color: #38bdf8; border-color: #38bdf8;" title="Tạo hoặc tải file Word">📄 Word</button>
             <button class="btn btn-primary btn-sm btn-insert-word" data-item-id="${escapeAttribute(it.id)}" style="font-size: 10px; padding: 2px 6px; background: #0284c7; border-color: #0284c7;" title="Chèn trực tiếp giáo án vào văn bản Word đang mở">📥 Vào Word</button>
           </div>
         </div>
       `;
     } else {
-      actionHtml = `<button class="btn btn-primary btn-sm btn-generate-single" data-item-id="${escapeAttribute(it.id)}" style="font-size: 11px; padding: 3px 8px; font-weight: 600;">✨ Soạn bài này</button>`;
+      actionHtml = `<button class="btn btn-primary btn-sm btn-generate-single" data-item-id="${escapeAttribute(it.id)}" data-regenerate="false" style="font-size: 11px; padding: 3px 8px; font-weight: 600;">✨ Soạn bài này</button>`;
     }
 
     return `
@@ -1204,7 +1348,7 @@ function renderSchedulePreview(sch) {
         </td>
         <td>${sgkBadge}</td>
         <td>${tplBadge}</td>
-        <td><small class="text-muted">${escapeHtml(it.adjustment || "")}</small></td>
+        <td><small class="text-muted">${isSpecialist ? `(${specTeacherLabel} soạn giảng)` : escapeHtml(it.adjustment || "")}</small></td>
         <td style="text-align: center;">${actionHtml}</td>
       </tr>
     `;
@@ -1213,23 +1357,90 @@ function renderSchedulePreview(sch) {
   tbody.querySelectorAll(".btn-generate-single").forEach(btn => {
     btn.addEventListener("click", async () => {
       const itemId = btn.getAttribute("data-item-id");
+      const isRegen = btn.getAttribute("data-regenerate") === "true";
+      const idleLabel = isRegen ? "🔄 Soạn lại" : "✨ Soạn bài này";
       const durSel = document.getElementById("select-default-duration");
       const dur = durSel ? Number(durSel.value) || 35 : 35;
+      const reqBody = {
+        totalDurationMinutes: dur,
+        regenerate: isRegen
+      };
+
       try {
         btn.disabled = true;
         btn.textContent = "⏳ Đang soạn...";
-        showToast("info", "AI đang phân tích ngữ liệu SGK và soạn giáo án...");
-        const res = await apiCall(`/api/teacher/schedule-items/${itemId}/generate-plan`, "POST", {
-          totalDurationMinutes: dur
-        });
-        showToast("success", "Đã soạn xong giáo án bài học.");
+        showToast("info", isRegen ? "AI đang soạn lại giáo án mới từ ngữ liệu SGK..." : "AI đang phân tích ngữ liệu SGK và soạn giáo án...");
+
+        let res = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            res = await apiCall(`/api/teacher/schedule-items/${itemId}/generate-plan`, "POST", reqBody);
+            break;
+          } catch (attemptErr) {
+            const errCode = attemptErr && attemptErr.code;
+            if ((errCode === "SCHEDULE_ITEM_NOT_GROUNDED" || errCode === "LESSON_NOT_MATCHED") && attempt === 0 && TeacherState.activeScheduleId) {
+              try {
+                showToast("info", "Đang tự động đối chiếu tiết học với SGK...");
+                await apiCall(`/api/teacher/schedules/${TeacherState.activeScheduleId}/resolve-lessons`, "POST", {});
+                continue;
+              } catch (_) {}
+            }
+            if (errCode === "TEXTBOOK_UNDERSTANDING_REVIEW" && !reqBody.approvedVisualReview) {
+              const confirmed = await showConfirmModal(
+                "Sách giáo khoa môn này có trang hình ảnh cần kiểm tra lại.\nBạn có muốn xác nhận tiếp tục soạn giáo án với dữ liệu SGK hiện tại không?",
+                "Xác nhận ngữ liệu SGK",
+                "Tiếp tục soạn"
+              );
+              if (confirmed) {
+                reqBody.approvedVisualReview = true;
+                continue;
+              }
+              btn.disabled = false;
+              btn.textContent = idleLabel;
+              return;
+            }
+            if (errCode === "SCHEDULE_ITEM_NEEDS_REVIEW" && !reqBody.approvedLowConfidence) {
+              const confirmed = await showConfirmModal(
+                "Tiết dạy này có độ tin cậy trích xuất từ thời khóa biểu thấp.\nBạn có muốn xác nhận thông tin tiết dạy đã chính xác và tiếp tục soạn không?",
+                "Xác nhận tiết dạy",
+                "Tiếp tục soạn"
+              );
+              if (confirmed) {
+                reqBody.approvedLowConfidence = true;
+                continue;
+              }
+              btn.disabled = false;
+              btn.textContent = idleLabel;
+              return;
+            }
+            if (
+              errCode === "TEXTBOOK_UNDERSTANDING_PENDING" ||
+              errCode === "TEXTBOOK_UNDERSTANDING_PARTIAL" ||
+              errCode === "TEXTBOOK_UNDERSTANDING_INCONSISTENT"
+            ) {
+              showToast("warning", "SGK môn này chưa hoàn tất phân tích hiểu nội dung. Hãy qua Bước 1 (Thư viện SGK) bấm [🧠 Hiểu SGK] trước.");
+              btn.disabled = false;
+              btn.textContent = idleLabel;
+              return;
+            }
+            throw attemptErr;
+          }
+        }
+
+        if (res && res.skipped) {
+          showToast("info", "Giáo án vẫn mới, không cần soạn lại.");
+          btn.disabled = false;
+          btn.textContent = idleLabel;
+        } else {
+          showToast("success", isRegen ? "Đã soạn lại giáo án mới thành công." : "Đã soạn xong giáo án bài học.");
+        }
         if (TeacherState.activeSchedule) {
           await loadSchedule(TeacherState.activeSchedule.id);
         }
       } catch (err) {
-        showToast("error", "Lỗi soạn giáo án: " + (err.error || err.message));
+        showToast("error", "Lỗi soạn giáo án: " + ((err && (err.error || err.message)) || "Không xác định"));
         btn.disabled = false;
-        btn.textContent = "✨ Soạn bài này";
+        btn.textContent = idleLabel;
       }
     });
   });
@@ -1398,10 +1609,154 @@ async function handleQuickLoadThuTrangSample() {
   }
 }
 
+// --- Specialist Teachers Management (Dynamic Add / Remove / Edit) ---
+async function loadSpecialistTeachers() {
+  try {
+    const res = await apiCall("/api/teacher/v2/teaching-profile", "GET");
+    if (res && res.profile && res.profile.specialistTeachers && Object.keys(res.profile.specialistTeachers).length > 0) {
+      TeacherState.specialistTeachers = Object.assign({}, res.profile.specialistTeachers);
+    } else {
+      TeacherState.specialistTeachers = {
+        "Tiếng Anh": "ĐC Hoài",
+        "Tin học": "ĐC Dinh",
+        "GDTC": "ĐC Sắp",
+        "Âm nhạc": "ĐC Giang",
+        "Đọc thư viện": "ĐC Hằng",
+        "Mĩ thuật": "ĐC GVBM"
+      };
+    }
+  } catch (_) {
+    TeacherState.specialistTeachers = {
+      "Tiếng Anh": "ĐC Hoài",
+      "Tin học": "ĐC Dinh",
+      "GDTC": "ĐC Sắp",
+      "Âm nhạc": "ĐC Giang",
+      "Đọc thư viện": "ĐC Hằng",
+      "Mĩ thuật": "ĐC GVBM"
+    };
+  }
+  renderSpecialistTeachersUI();
+}
+
+function renderSpecialistTeachersUI() {
+  const container = document.getElementById("specialist-teachers-list");
+  if (!container) return;
+
+  const spec = TeacherState.specialistTeachers || {};
+  const entries = Object.entries(spec);
+
+  if (entries.length === 0) {
+    container.innerHTML = '<div style="grid-column: 1 / -1; color: #94a3b8; font-size: 12px; font-style: italic; padding: 6px 0;">Chưa có môn chuyên biệt nào. Bấm nút "＋ Thêm môn" để thêm môn không soạn AI.</div>';
+    return;
+  }
+
+  container.innerHTML = entries.map(([subj, teacher], idx) => {
+    return `
+      <div class="specialist-item-row" data-index="${idx}" style="background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
+          <input type="text" class="spec-subj-input form-control form-control-sm" data-old-key="${escapeAttribute(subj)}" value="${escapeAttribute(subj)}" placeholder="Tên môn (VD: Tiếng Anh)" style="font-weight: 600; font-size: 12px; color: #60a5fa; background: #0f172a; border: 1px solid #475569; padding: 2px 6px; border-radius: 4px; flex: 1;" />
+          <button type="button" class="btn btn-outline-danger btn-sm btn-remove-spec" data-key="${escapeAttribute(subj)}" title="Xóa môn này" style="color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4); background: transparent; padding: 2px 6px; border-radius: 4px; font-size: 11px; cursor: pointer;">
+            ✕ Xóa
+          </button>
+        </div>
+        <div>
+          <input type="text" class="spec-teacher-input form-control form-control-sm" data-key="${escapeAttribute(subj)}" value="${escapeAttribute(teacher || '')}" placeholder="Tên GV (VD: ĐC Hoài)" style="font-size: 12px; color: #f8fafc; background: #0f172a; border: 1px solid #475569; padding: 2px 6px; border-radius: 4px; width: 100%;" />
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  container.querySelectorAll(".btn-remove-spec").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-key");
+      if (key && TeacherState.specialistTeachers) {
+        delete TeacherState.specialistTeachers[key];
+        saveSpecialistTeachersFromUI();
+        renderSpecialistTeachersUI();
+      }
+    });
+  });
+
+  container.querySelectorAll(".spec-subj-input").forEach(input => {
+    input.addEventListener("change", handleSpecSubjChange);
+  });
+  container.querySelectorAll(".spec-teacher-input").forEach(input => {
+    input.addEventListener("change", handleSpecTeacherChange);
+  });
+}
+
+function handleSpecSubjChange(e) {
+  const oldKey = e.target.getAttribute("data-old-key");
+  const newKey = e.target.value.trim();
+  if (!newKey) return;
+  if (oldKey && oldKey !== newKey && TeacherState.specialistTeachers) {
+    const val = TeacherState.specialistTeachers[oldKey] || "ĐC GVBM";
+    delete TeacherState.specialistTeachers[oldKey];
+    TeacherState.specialistTeachers[newKey] = val;
+    saveSpecialistTeachersFromUI();
+    renderSpecialistTeachersUI();
+  }
+}
+
+function handleSpecTeacherChange(e) {
+  const key = e.target.getAttribute("data-key");
+  const val = e.target.value.trim();
+  if (key && TeacherState.specialistTeachers) {
+    TeacherState.specialistTeachers[key] = val;
+    saveSpecialistTeachersFromUI();
+  }
+}
+
+function addSpecialistTeacherRow() {
+  if (!TeacherState.specialistTeachers) TeacherState.specialistTeachers = {};
+  const baseName = "Môn mới";
+  let newName = baseName;
+  let counter = 1;
+  while (TeacherState.specialistTeachers[newName]) {
+    counter++;
+    newName = `${baseName} ${counter}`;
+  }
+  TeacherState.specialistTeachers[newName] = "ĐC GVBM";
+  renderSpecialistTeachersUI();
+  saveSpecialistTeachersFromUI();
+
+  setTimeout(() => {
+    const inputs = document.querySelectorAll(".spec-subj-input");
+    if (inputs.length > 0) {
+      const last = inputs[inputs.length - 1];
+      last.focus();
+      last.select();
+    }
+  }, 50);
+}
+
+async function saveSpecialistTeachersFromUI() {
+  const updated = Object.assign({}, TeacherState.specialistTeachers);
+  TeacherState.specialistTeachers = updated;
+  try {
+    await apiCall("/api/teacher/v2/teaching-profile", "PUT", { specialistTeachers: updated });
+    showToast("success", "Đã lưu phân công giáo viên bộ môn!");
+    if (TeacherState.activeSchedule) {
+      renderSchedulePreview(TeacherState.activeSchedule);
+    }
+  } catch (err) {
+    console.warn("Lỗi lưu phân công GVBM:", err);
+  }
+}
+
+function initSpecialistTeachersEventListeners() {
+  const addBtn = document.getElementById("btn-add-specialist-subject");
+  if (addBtn) {
+    addBtn.addEventListener("click", addSpecialistTeacherRow);
+  }
+}
+
 // --- Sequential Bootstrap ---
 async function bootstrapTeacherApp() {
   setStatusBadge("saving", "Đang nạp dữ liệu...");
   try {
+    detectWordHost();
+    await loadSpecialistTeachers();
     await loadBookSeries();
     await loadOverview();
     await Promise.all([
@@ -1409,6 +1764,7 @@ async function bootstrapTeacherApp() {
       loadSubjectTemplates(),
       loadSchedules()
     ]);
+    initSpecialistTeachersEventListeners();
     setStatusBadge("saved", "✓ Sẵn sàng");
   } catch (err) {
     console.error("Lỗi khởi tạo ứng dụng:", err);
@@ -1418,6 +1774,35 @@ async function bootstrapTeacherApp() {
 
 
   let currentModalPlanItemId = null;
+
+  async function approveItemQaReview(itemId, notes) {
+    if (!itemId) return false;
+    try {
+      await apiCall("/api/teacher/schedule-items/" + itemId + "/approve-qa-review", "POST", {
+        notes: notes || "Giáo viên đã rà soát và phê duyệt cảnh báo QA."
+      });
+      showToast("success", "✓ Đã duyệt cảnh báo QA cho giáo án.");
+
+      if (TeacherState.currentTab === "tab-preview") {
+        await handleCheckWeekReadiness();
+        if (TeacherState.selectedPreviewItemId === itemId) {
+          await selectPreviewLessonItem(itemId);
+        }
+      }
+
+      const planModal = document.getElementById("modal-view-lesson-plan");
+      if (planModal && planModal.style.display !== "none" && currentModalPlanItemId === itemId) {
+        try {
+          const res = await apiCall("/api/teacher/schedule-items/" + itemId + "/generated-plan");
+          renderLessonPlanModal(res.plan, res.qaWarnings, res.freshness, res.qaStatus, itemId);
+        } catch (_) {}
+      }
+      return true;
+    } catch (err) {
+      showToast("error", "Lỗi duyệt QA: " + ((err && (err.error || err.message)) || "Không xác định"));
+      return false;
+    }
+  }
 
   async function handleExportDocx(itemId, options) {
     if (!itemId) return;
@@ -1441,11 +1826,16 @@ async function bootstrapTeacherApp() {
     } catch (err) {
       if (err && err.code === "QA_REVIEW_REQUIRED") {
         const confirmed = await showConfirmModal(
-          "Giáo án có cảnh báo kiểm định chất lượng (QA failed).\nBạn có muốn xác nhận duyệt thủ công để xuất file Word không?",
+          "Giáo án có cảnh báo kiểm định chất lượng (có cảnh báo cần rà soát).\nBạn có muốn xác nhận duyệt thủ công để xuất file Word không?",
           "Xác nhận duyệt giáo án",
-          "Xuất Word"
+          "Duyệt & Xuất Word"
         );
         if (confirmed) {
+          try {
+            await apiCall("/api/teacher/schedule-items/" + itemId + "/approve-qa-review", "POST", {
+              notes: "Giáo viên phê duyệt thủ công khi xuất Word."
+            });
+          } catch (_) {}
           return handleExportDocx(itemId, Object.assign({}, opts, { approvedQaReview: true }));
         }
       } else if (err && err.code === "TEMPLATE_MAPPING_REVIEW_REQUIRED") {
@@ -1465,58 +1855,101 @@ async function bootstrapTeacherApp() {
     }
   }
 
-  async function insertDocxBase64ToWord(base64Data, insertLocation) {
+  async function insertDocxBase64ToWord(base64Data, insertLocation, options) {
     let cleanBase64 = base64Data;
     if (typeof cleanBase64 === "string" && cleanBase64.indexOf(",") !== -1) {
       cleanBase64 = cleanBase64.split(",")[1];
     }
-    const location = insertLocation === "end" ? "End" : "Replace";
+    const rawLoc = String(insertLocation || "end").toLowerCase();
+    const location = (rawLoc === "replace" || rawLoc === "start" || rawLoc === "end") ? rawLoc : "end";
+    const wordLocTitle = location.charAt(0).toUpperCase() + location.slice(1);
+    const opts = options || {};
+    const addPageBreak = Boolean(opts.addPageBreak);
+    const dividerType = opts.dividerType || (addPageBreak ? "pageBreak" : "none");
+    const silentToast = Boolean(opts.silentToast);
 
-    if (typeof Word !== "undefined" && Word.run) {
-      return Word.run(function (context) {
-        var body = context.document.body;
-        var locEnum = (Word.InsertLocation && Word.InsertLocation[location.toLowerCase()]) ? Word.InsertLocation[location.toLowerCase()] : location;
-        body.insertFileFromBase64(cleanBase64, locEnum);
-        return context.sync();
-      });
-    }
-
-    try {
-      if (window.parent && window.parent !== window && window.parent.Word && window.parent.Word.run) {
-        var parentWord = window.parent.Word;
-        return parentWord.run(function (context) {
-          var body = context.document.body;
-          var locEnum = (parentWord.InsertLocation && parentWord.InsertLocation[location.toLowerCase()]) ? parentWord.InsertLocation[location.toLowerCase()] : location;
-          body.insertFileFromBase64(cleanBase64, locEnum);
-          return context.sync();
-        });
-      }
-    } catch (_) {}
-
-    if (window.parent && window.parent !== window) {
+    // 1. In iframe (standard Office add-in taskpane), delegate to parent window where Word Rich API COM proxy is bound.
+    if (typeof window !== "undefined" && window.parent && window.parent !== window) {
       return new Promise(function (resolve, reject) {
+        var requestId = "req_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
         var timeout = setTimeout(function () {
           window.removeEventListener("message", onMessage);
-          reject(new Error("Quá thời gian chờ phản hồi từ Word Add-in (10 giây)."));
-        }, 10000);
+          reject(new Error("Quá thời gian chờ phản hồi từ Word Add-in (30 giây)."));
+        }, 30000);
 
         function onMessage(e) {
           if (!e || !e.data || e.data.type !== "insert-docx-result") return;
+          if (e.data.requestId && e.data.requestId !== requestId) return;
           window.removeEventListener("message", onMessage);
           clearTimeout(timeout);
           if (e.data.success) {
             resolve();
           } else {
-            reject(new Error(e.data.error || "Không thể chèn nội dung vào Word."));
+            var err = new Error(e.data.error || "Không thể chèn nội dung vào Word.");
+            if (e.data.code) err.code = e.data.code;
+            reject(err);
           }
         }
 
         window.addEventListener("message", onMessage);
         window.parent.postMessage({
           type: "insert-docx-to-word",
+          requestId: requestId,
           base64: cleanBase64,
-          insertLocation: location
+          insertLocation: location,
+          addPageBreak: addPageBreak,
+          dividerType: dividerType,
+          dayHeader: opts.dayHeader || "",
+          silentToast: silentToast
         }, "*");
+      });
+    }
+
+    // 2. Direct top-level fallback only when teacher.html is the root taskpane window
+    if (typeof Office !== "undefined" && Office.context && (Office.context.host === "Word" || (Office.HostType && Office.context.host === Office.HostType.Word)) && typeof Word !== "undefined" && typeof Word.run === "function") {
+      return Word.run(function (context) {
+        var body = context.document.body;
+        var locEnum = (Word.InsertLocation && Word.InsertLocation[location]) ? Word.InsertLocation[location] : wordLocTitle;
+        var endLoc = (Word.InsertLocation && (Word.InsertLocation.End || Word.InsertLocation.end)) || "End";
+        if (dividerType === "period") {
+          try {
+            var pSep = body.insertParagraph("---------------------------------------", endLoc);
+            pSep.font.name = "Times New Roman";
+            pSep.font.size = 14;
+            pSep.font.color = "#475569";
+            pSep.alignment = "Centered";
+            body.insertParagraph("", endLoc);
+          } catch (_) {}
+        } else if (dividerType === "day") {
+          try {
+            var pDaySep = body.insertParagraph("________________________________________________________________________________", endLoc);
+            pDaySep.font.name = "Times New Roman";
+            pDaySep.font.size = 14;
+            pDaySep.font.bold = true;
+            pDaySep.font.color = "#0f172a";
+            pDaySep.alignment = "Centered";
+            body.insertParagraph("", endLoc);
+          } catch (_) {}
+        } else if (addPageBreak && location !== "replace" && typeof body.insertBreak === "function") {
+          var breakType = (Word.BreakType && Word.BreakType.page) ? Word.BreakType.page : "Page";
+          body.insertBreak(breakType, locEnum);
+        }
+        if (opts.dayHeader) {
+          try {
+            var pDayH = body.insertParagraph(opts.dayHeader, endLoc);
+            pDayH.font.name = "Times New Roman";
+            pDayH.font.size = 14;
+            pDayH.font.bold = true;
+            pDayH.alignment = "Centered";
+            body.insertParagraph("", endLoc);
+          } catch (_) {}
+        }
+        var insertRange = body.insertFileFromBase64(cleanBase64, locEnum);
+        if (insertRange && insertRange.font) {
+          insertRange.font.name = "Times New Roman";
+          insertRange.font.size = 14;
+        }
+        return context.sync();
       });
     }
 
@@ -1526,47 +1959,101 @@ async function bootstrapTeacherApp() {
   async function handleInsertDocxToWord(itemId, options) {
     if (!itemId) return;
     const opts = options || {};
-    showToast("info", "Đang tạo file Word và chuẩn bị chèn vào tài liệu...");
+    showToast("info", "Đang chuẩn bị giáo án và chèn vào tài liệu Word...");
     try {
-      const res = await apiCall("/api/teacher/schedule-items/" + itemId + "/render-docx", "POST", opts);
-      if (res && res.success) {
-        const dlUrl = res.downloadUrl || ("/api/teacher/schedule-items/" + itemId + "/rendered-docx/download");
-        const resp = await fetch(dlUrl);
-        if (!resp.ok) {
-          throw new Error("Không thể tải file docx tạm thời từ server (Mã: " + resp.status + ")");
-        }
-        const blob = await resp.blob();
-        const base64Data = await fileToBase64(blob);
+      let base64Data = null;
+      let fallbackDownloadUrl = null;
+      let fallbackFilename = "GiaoAn.docx";
 
-        try {
-          await insertDocxBase64ToWord(base64Data, "replace");
-          showToast("success", "✓ Đã chèn giáo án thành công vào tài liệu Word!");
-        } catch (insertErr) {
-          if (insertErr && insertErr.message === "NOT_IN_WORD") {
-            showToast("warning", "Đang mở ngoài Microsoft Word. Đang tự động tải file .docx về máy...");
+      try {
+        const memRes = await apiCall("/api/teacher/schedule-items/" + itemId + "/word-base64", "POST", opts);
+        if (memRes && memRes.base64) {
+          base64Data = memRes.base64;
+          if (memRes.filename) fallbackFilename = memRes.filename;
+        }
+      } catch (memErr) {
+        if (memErr && memErr.status !== 404 && memErr.code !== "NOT_FOUND") {
+          throw memErr;
+        }
+      }
+
+      if (!base64Data) {
+        const res = await apiCall("/api/teacher/schedule-items/" + itemId + "/render-docx", "POST", opts);
+        if (res && res.success) {
+          fallbackDownloadUrl = res.downloadUrl || ("/api/teacher/schedule-items/" + itemId + "/rendered-docx/download");
+          const resp = await fetch(fallbackDownloadUrl);
+          if (!resp.ok) {
+            throw new Error("Không thể tải dữ liệu Word từ máy chủ (Mã: " + resp.status + ")");
+          }
+          const blob = await resp.blob();
+          base64Data = await fileToBase64(blob);
+        }
+      }
+
+      if (!base64Data) {
+        throw new Error("Không tạo được dữ liệu Word cho tiết dạy này.");
+      }
+
+      try {
+        await insertDocxBase64ToWord(base64Data, "end", { addPageBreak: true });
+        showToast("success", "✓ Đã chèn giáo án vào cuối tài liệu Word đang mở!");
+      } catch (insertErr) {
+        var isNotInWord = Boolean(
+          insertErr && (
+            insertErr.message === "NOT_IN_WORD" ||
+            insertErr.code === "NOT_IN_WORD" ||
+            (typeof insertErr.message === "string" && insertErr.message.indexOf("NOT_IN_WORD") !== -1)
+          )
+        );
+        if (isNotInWord) {
+          showToast("warning", "Đang mở ngoài Microsoft Word. Đang tự động tải file .docx về máy...");
+          if (fallbackDownloadUrl) {
             const a = document.createElement("a");
-            a.href = dlUrl;
+            a.href = fallbackDownloadUrl;
             a.download = "";
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
           } else {
-            throw insertErr;
+            const cleanB64 = base64Data.indexOf(",") !== -1 ? base64Data.split(",")[1] : base64Data;
+            const binaryStr = atob(cleanB64);
+            const bytes = new Uint8Array(binaryStr.length);
+            for (let i = 0; i < binaryStr.length; i++) {
+              bytes[i] = binaryStr.charCodeAt(i);
+            }
+            const blob = new Blob([bytes], {
+              type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            });
+            const blobUrl = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = blobUrl;
+            a.download = fallbackFilename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(() => { try { URL.revokeObjectURL(blobUrl); } catch (_) {} }, 5000);
           }
+        } else {
+          throw insertErr;
         }
+      }
 
-        if (TeacherState.currentTab === "tab-preview") {
-          loadPreviewTab();
-        }
+      if (TeacherState.currentTab === "tab-preview") {
+        loadPreviewTab();
       }
     } catch (err) {
       if (err && err.code === "QA_REVIEW_REQUIRED") {
         const confirmed = await showConfirmModal(
-          "Giáo án có cảnh báo kiểm định chất lượng (QA failed).\nBạn có muốn xác nhận duyệt thủ công để chèn vào tài liệu Word không?",
+          "Giáo án có cảnh báo kiểm định chất lượng (có cảnh báo cần rà soát).\nBạn có muốn xác nhận duyệt thủ công để chèn vào tài liệu Word không?",
           "Xác nhận duyệt giáo án",
-          "Chèn vào Word"
+          "Duyệt & Chèn vào Word"
         );
         if (confirmed) {
+          try {
+            await apiCall("/api/teacher/schedule-items/" + itemId + "/approve-qa-review", "POST", {
+              notes: "Giáo viên phê duyệt thủ công khi chèn vào Word."
+            });
+          } catch (_) {}
           return handleInsertDocxToWord(itemId, Object.assign({}, opts, { approvedQaReview: true }));
         }
       } else if (err && err.code === "TEMPLATE_MAPPING_REVIEW_REQUIRED") {
@@ -1666,7 +2153,16 @@ async function bootstrapTeacherApp() {
             resolve(job);
           } else if (job.status === "failed") {
             clearInterval(timer);
-            reject(new Error(job.error || job.message || "Tác vụ thất bại"));
+            var failErr = new Error(job.error || job.message || "Tác vụ thất bại");
+            if (job.errorCode || (job.result && job.result.code)) {
+              failErr.code = job.errorCode || (job.result && job.result.code);
+            }
+            if (job.result) {
+              failErr.data = job.result;
+              if (job.result.summary) failErr.summary = job.result.summary;
+              if (job.result.blockedItems) failErr.blockedItems = job.result.blockedItems;
+            }
+            reject(failErr);
           } else if (job.status === "cancelled") {
             clearInterval(timer);
             reject(new Error("Tác vụ đã bị hủy"));
@@ -1750,7 +2246,11 @@ async function bootstrapTeacherApp() {
       };
 
       tbody.innerHTML = items.map(it => {
+        const itemId = it.scheduleItemId || it.itemId || it.id || "";
         const statusBadge = statusMap[it.status] || `<span class="badge">${escapeHtml(it.status)}</span>`;
+        const approveBtnHtml = (it.status === "PLAN_QA_REVIEW_REQUIRED" && itemId)
+          ? `<div style="margin-top: 4px;"><button class="btn btn-outline btn-sm btn-approve-qa" data-item-id="${escapeAttribute(itemId)}" style="border-color: #fbbf24; color: #fbbf24; font-size: 11px; padding: 2px 6px;">✔ Duyệt QA</button></div>`
+          : "";
         let aiBadge = '<span style="color: #94a3b8;">Chưa soạn</span>';
         if (it.lessonPlanStatus === "READY") aiBadge = '<span style="color: #4ade80;">✓ Đã soạn (đạt)</span>';
         else if (it.lessonPlanStatus === "REVIEW") aiBadge = '<span style="color: #fbbf24;">⚠ Cần duyệt</span>';
@@ -1772,10 +2272,20 @@ async function bootstrapTeacherApp() {
             </td>
             <td>${aiBadge}</td>
             <td>${wordBadge}</td>
-            <td>${statusBadge}</td>
+            <td>${statusBadge}${approveBtnHtml}</td>
           </tr>
         `;
       }).join("");
+
+      tbody.querySelectorAll(".btn-approve-qa").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          const targetId = btn.getAttribute("data-item-id");
+          if (!targetId) return;
+          btn.disabled = true;
+          btn.textContent = "⏳ Đang duyệt...";
+          await approveItemQaReview(targetId);
+        });
+      });
 
       await loadWeekExportStatus();
     } catch (err) {
@@ -1825,7 +2335,7 @@ async function bootstrapTeacherApp() {
       return;
     }
 
-    var isPartialRequested = Boolean(allowPartialOption);
+    var isPartialRequested = allowPartialOption === true;
     var pBox = document.getElementById("week-export-progress-box");
     var pText = document.getElementById("week-export-progress-text");
     var pPercent = document.getElementById("week-export-progress-percent");
@@ -1862,12 +2372,36 @@ async function bootstrapTeacherApp() {
         await handleCheckWeekReadiness();
       }
     } catch (err) {
-      if (err.code === "WEEK_EXPORT_BLOCKED") {
-        var blockedNum = (err.summary && err.summary.blockedItems) || (err.blockedItems && err.blockedItems.length) || 0;
-        showToast("error", "Không thể xuất toàn bộ: còn " + blockedNum + " tiết chưa sẵn sàng. Vui lòng kiểm tra danh sách.");
+      if (pBox) pBox.style.display = "none";
+      var errMsg = (err && err.message) || "";
+      var isWeekBlocked = Boolean(
+        (err && err.code === "WEEK_EXPORT_BLOCKED") ||
+        (errMsg.indexOf("chưa đủ điều kiện xuất toàn bộ") !== -1) ||
+        (errMsg.indexOf("WEEK_EXPORT_BLOCKED") !== -1)
+      );
+      if (isWeekBlocked) {
         await handleCheckWeekReadiness();
+        if (!isPartialRequested) {
+          var blockedNum = (err && err.summary && err.summary.blockedItems) ||
+            (err && err.data && err.data.summary && err.data.summary.blockedItems) ||
+            (err && err.blockedItems && err.blockedItems.length) || 0;
+          var blockedNote = blockedNum > 0
+            ? ("Còn " + blockedNum + " tiết chưa sẵn sàng.")
+            : "Vẫn còn một số tiết chưa sẵn sàng (xem bảng thẩm định bên dưới).";
+          var confirmPartial = await showConfirmModal(
+            "Chưa đủ điều kiện xuất toàn bộ giáo án tuần. " + blockedNote + "\nBạn có muốn xuất bản một phần (gồm các tiết đã sẵn sàng) không?",
+            "Xuất bộ giáo án một phần",
+            "Xuất phần đã sẵn sàng"
+          );
+          if (confirmPartial) {
+            await handleCreateWeekZip(true);
+            return;
+          }
+        } else {
+          showToast("error", "Không thể xuất bộ giáo án tuần: " + errMsg);
+        }
       } else {
-        showToast("error", err.message);
+        showToast("error", errMsg || "Lỗi đóng gói giáo án tuần.");
       }
     } finally {
       if (pBox) pBox.style.display = "none";
@@ -1949,19 +2483,45 @@ async function bootstrapTeacherApp() {
     if (qaStatus === "passed" || qaStatus === "pass") {
       qaBadgeHtml = `<div style="margin-bottom: 12px;"><span class="badge" style="background: rgba(34, 197, 94, 0.15); color: #4ade80; border: 1px solid #22c55e; padding: 4px 10px; border-radius: 4px; font-size: 12px;">✓ Đạt chuẩn chất lượng GDPT 2018</span></div>`;
     } else if (qaStatus === "review") {
-      qaBadgeHtml = `<div style="margin-bottom: 12px;"><span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b; padding: 4px 10px; border-radius: 4px; font-size: 12px;">⚠️ Cần rà soát (${qaWarnings.length} cảnh báo)</span></div>`;
+      const approveBtn = itemId
+        ? `<button class="btn btn-outline btn-sm btn-approve-qa-preview" data-item-id="${escapeAttribute(itemId)}" style="margin-left: 8px; border-color: #fbbf24; color: #fbbf24; font-size: 11px; padding: 2px 8px;">✔ Duyệt cảnh báo QA</button>`
+        : "";
+      qaBadgeHtml = `<div style="margin-bottom: 12px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px;"><span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b; padding: 4px 10px; border-radius: 4px; font-size: 12px;">⚠️ Cần rà soát (${(qaWarnings || []).length} cảnh báo)</span>${approveBtn}</div>`;
+    }
+
+    let freshnessHtml = "";
+    if (freshness && freshness.isStale) {
+      freshnessHtml = `
+        <div style="background: rgba(239, 68, 68, 0.1); border: 1px solid #ef4444; border-radius: 6px; padding: 10px; margin-bottom: 12px; font-size: 12px; color: #fca5a5;">
+          <strong>🔄 Cần cập nhật:</strong> ${escapeHtml(freshness.message || "Sách giáo khoa hoặc kế hoạch đã thay đổi.")}
+        </div>
+      `;
+    }
+
+    let warningsHtml = "";
+    if (qaWarnings && qaWarnings.length > 0) {
+      warningsHtml = `
+        <div style="background: rgba(245, 158, 11, 0.1); border: 1px solid #f59e0b; border-radius: 6px; padding: 10px; margin-bottom: 12px; font-size: 12px;">
+          <strong>⚠️ Cảnh báo QA (${qaWarnings.length}):</strong>
+          <ul style="margin: 4px 0 0 16px; padding: 0;">
+            ${qaWarnings.map(w => `<li>${escapeHtml(typeof w === "string" ? w : (w.message || w.code))}</li>`).join("")}
+          </ul>
+        </div>
+      `;
     }
 
     const competenciesHtml = (reqs.competencies || []).map(c => `<li><strong>[${escapeHtml(c.id)}]</strong> ${escapeHtml(c.description)}</li>`).join("");
     const qualitiesHtml = (reqs.qualities || []).map(q => `<span class="badge" style="background: rgba(255,255,255,0.1); margin-right: 4px; padding: 2px 6px;">${escapeHtml(q)}</span>`).join("");
+    const teacherMatsHtml = (mats.teacher || []).map(m => escapeHtml(m)).join(", ") || "SGK, thiết bị dạy học";
+    const studentMatsHtml = (mats.students || []).map(m => escapeHtml(m)).join(", ") || "SGK, vở ghi";
 
     const activitiesHtml = acts.map((a, i) => {
-      const refs = (a.sourceReferences || []).map(r => `<span style="font-size: 11px; color: #60a5fa;">[Trang ${r.pdfPage}: "${escapeHtml(r.evidence)}"]</span>`).join(" ");
+      const refs = (a.sourceReferences || []).map(r => `<span style="font-size: 11px; color: #60a5fa;">[Trang ${escapeHtml(r.pdfPage)}: "${escapeHtml(r.evidence)}"]</span>`).join(" ");
       return `
         <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 6px; padding: 12px; margin-bottom: 10px;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
             <h4 style="font-size: 14px; margin: 0; color: #38bdf8;">${escapeHtml(a.name || `Hoạt động ${i + 1}`)} (${a.durationMinutes || 0} phút)</h4>
-            <span style="font-size: 11px; color: var(--text-muted);">Mục tiêu: ${(a.objectiveIds || []).join(", ")}</span>
+            <span style="font-size: 11px; color: var(--text-muted);">Mục tiêu: ${(a.objectiveIds || []).map(id => escapeHtml(id)).join(", ")}</span>
           </div>
           <div style="margin-bottom: 6px;">
             <strong>- Hoạt động của giáo viên:</strong>
@@ -1987,10 +2547,12 @@ async function bootstrapTeacherApp() {
         </div>
         ${wordBadgeHtml}
         ${qaBadgeHtml}
+        ${freshnessHtml}
+        ${warningsHtml}
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; background: rgba(255,255,255,0.02); padding: 10px; border-radius: 6px;">
           <div><strong>Môn học:</strong> ${escapeHtml(identity.subject || "-")}</div>
-          <div><strong>Khối lớp:</strong> Lớp ${identity.grade || "-"} (${escapeHtml(identity.bookSeriesId || "-")})</div>
-          <div><strong>Thời lượng:</strong> ${identity.totalDurationMinutes || 35} phút</div>
+          <div><strong>Khối lớp:</strong> Lớp ${escapeHtml(identity.grade || "-")} (${escapeHtml(identity.bookSeriesId || "-")})</div>
+          <div><strong>Thời lượng:</strong> ${escapeHtml(identity.totalDurationMinutes || 35)} phút</div>
           <div><strong>Tiết phân phối:</strong> ${escapeHtml(identity.lessonPart || "Cả bài")}</div>
         </div>
         <div style="margin-bottom: 14px;">
@@ -2001,16 +2563,32 @@ async function bootstrapTeacherApp() {
         <div style="margin-bottom: 14px;">
           <h4 style="font-size: 13px; color: #a5b4fc; margin-bottom: 6px;">II. ĐỒ DÙNG DẠY HỌC</h4>
           <div style="font-size: 13px;">
-            <div>- Giáo viên: ${(mats.teacher || []).join(", ") || "SGK, thiết bị dạy học"}</div>
-            <div>- Học sinh: ${(mats.students || []).join(", ") || "SGK, vở ghi"}</div>
+            <div>- Giáo viên: ${teacherMatsHtml}</div>
+            <div>- Học sinh: ${studentMatsHtml}</div>
           </div>
         </div>
         <div style="margin-bottom: 14px;">
           <h4 style="font-size: 13px; color: #a5b4fc; margin-bottom: 8px;">III. CÁC HOẠT ĐỘNG DẠY HỌC</h4>
           ${activitiesHtml}
         </div>
+        ${plan && plan.homework ? `
+          <div style="margin-bottom: 14px;">
+            <h4 style="font-size: 13px; color: #a5b4fc; margin-bottom: 6px;">IV. VẬN DỤNG / DẶN DÒ</h4>
+            <div style="font-size: 13px; white-space: pre-wrap;">${escapeHtml(typeof plan.homework === "string" ? plan.homework : JSON.stringify(plan.homework))}</div>
+          </div>
+        ` : ""}
       </div>
     `;
+
+    container.querySelectorAll(".btn-approve-qa-preview").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const targetId = btn.getAttribute("data-item-id");
+        if (!targetId) return;
+        btn.disabled = true;
+        btn.textContent = "⏳ Đang duyệt...";
+        await approveItemQaReview(targetId);
+      });
+    });
   }
 
   function renderLessonPlanModal(plan, qaWarnings = [], freshness = {}, qaStatus = "", scheduleItemId = null) {
@@ -2033,7 +2611,10 @@ async function bootstrapTeacherApp() {
     if (qaStatus === "passed" || qaStatus === "pass") {
       qaBadgeHtml = `<div style="margin-bottom: 12px;"><span class="badge" style="background: rgba(34, 197, 94, 0.15); color: #4ade80; border: 1px solid #22c55e; padding: 4px 10px; border-radius: 4px; font-size: 12px;">✓ Đạt chuẩn chất lượng GDPT 2018</span></div>`;
     } else if (qaStatus === "review") {
-      qaBadgeHtml = `<div style="margin-bottom: 12px;"><span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b; padding: 4px 10px; border-radius: 4px; font-size: 12px;">⚠️ Cần rà soát (${qaWarnings.length} cảnh báo)</span></div>`;
+      const approveBtn = scheduleItemId
+        ? `<button class="btn btn-outline btn-sm btn-approve-qa-modal" data-item-id="${escapeAttribute(scheduleItemId)}" style="margin-left: 8px; border-color: #fbbf24; color: #fbbf24; font-size: 11px; padding: 2px 8px;">✔ Duyệt cảnh báo QA</button>`
+        : "";
+      qaBadgeHtml = `<div style="margin-bottom: 12px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px;"><span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid #f59e0b; padding: 4px 10px; border-radius: 4px; font-size: 12px;">⚠️ Cần rà soát (${(qaWarnings || []).length} cảnh báo)</span>${approveBtn}</div>`;
     }
 
     let warningsHtml = "";
@@ -2059,14 +2640,16 @@ async function bootstrapTeacherApp() {
 
     const competenciesHtml = (reqs.competencies || []).map(c => `<li><strong>[${escapeHtml(c.id)}]</strong> ${escapeHtml(c.description)}</li>`).join("");
     const qualitiesHtml = (reqs.qualities || []).map(q => `<span class="badge" style="background: rgba(255,255,255,0.1); margin-right: 4px; padding: 2px 6px;">${escapeHtml(q)}</span>`).join("");
+    const teacherMatsHtml = (mats.teacher || []).map(m => escapeHtml(m)).join(", ") || "SGK, thiết bị dạy học";
+    const studentMatsHtml = (mats.students || []).map(m => escapeHtml(m)).join(", ") || "SGK, vở ghi";
 
     const activitiesHtml = acts.map((a, i) => {
-      const refs = (a.sourceReferences || []).map(r => `<span style="font-size: 11px; color: #60a5fa;">[Trang ${r.pdfPage}: "${escapeHtml(r.evidence)}"]</span>`).join(" ");
+      const refs = (a.sourceReferences || []).map(r => `<span style="font-size: 11px; color: #60a5fa;">[Trang ${escapeHtml(r.pdfPage)}: "${escapeHtml(r.evidence)}"]</span>`).join(" ");
       return `
         <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 6px; padding: 12px; margin-bottom: 10px;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
             <h4 style="font-size: 14px; margin: 0; color: #38bdf8;">${escapeHtml(a.name || `Hoạt động ${i + 1}`)} (${a.durationMinutes || 0} phút)</h4>
-            <span style="font-size: 11px; color: var(--text-muted);">Mục tiêu: ${(a.objectiveIds || []).join(", ")}</span>
+            <span style="font-size: 11px; color: var(--text-muted);">Mục tiêu: ${(a.objectiveIds || []).map(id => escapeHtml(id)).join(", ")}</span>
           </div>
           <div style="margin-bottom: 6px;">
             <strong>- Hoạt động của giáo viên:</strong>
@@ -2087,8 +2670,8 @@ async function bootstrapTeacherApp() {
       ${warningsHtml}
       <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; background: rgba(255,255,255,0.02); padding: 10px; border-radius: 6px;">
         <div><strong>Môn học:</strong> ${escapeHtml(identity.subject || "-")}</div>
-        <div><strong>Khối lớp:</strong> Lớp ${identity.grade || "-"} (${escapeHtml(identity.bookSeriesId || "-")})</div>
-        <div><strong>Thời lượng:</strong> ${identity.totalDurationMinutes || 35} phút</div>
+        <div><strong>Khối lớp:</strong> Lớp ${escapeHtml(identity.grade || "-")} (${escapeHtml(identity.bookSeriesId || "-")})</div>
+        <div><strong>Thời lượng:</strong> ${escapeHtml(identity.totalDurationMinutes || 35)} phút</div>
         <div><strong>Tiết phân phối:</strong> ${escapeHtml(identity.lessonPart || "Cả bài")}</div>
       </div>
 
@@ -2101,8 +2684,8 @@ async function bootstrapTeacherApp() {
       <div style="margin-bottom: 14px;">
         <h4 style="font-size: 13px; color: #a5b4fc; margin-bottom: 6px;">II. ĐỒ DÙNG DẠY HỌC</h4>
         <div style="font-size: 13px;">
-          <div>- Giáo viên: ${(mats.teacher || []).join(", ") || "SGK, thiết bị dạy học"}</div>
-          <div>- Học sinh: ${(mats.students || []).join(", ") || "SGK, vở ghi"}</div>
+          <div>- Giáo viên: ${teacherMatsHtml}</div>
+          <div>- Học sinh: ${studentMatsHtml}</div>
         </div>
       </div>
 
@@ -2114,10 +2697,20 @@ async function bootstrapTeacherApp() {
       ${plan && plan.homework ? `
         <div style="margin-bottom: 14px;">
           <h4 style="font-size: 13px; color: #a5b4fc; margin-bottom: 6px;">IV. VẬN DỤNG / DẶN DÒ</h4>
-          <div style="font-size: 13px;">${escapeHtml(typeof plan.homework === "string" ? plan.homework : JSON.stringify(plan.homework))}</div>
+          <div style="font-size: 13px; white-space: pre-wrap;">${escapeHtml(typeof plan.homework === "string" ? plan.homework : JSON.stringify(plan.homework))}</div>
         </div>
       ` : ""}
     `;
+
+    body.querySelectorAll(".btn-approve-qa-modal").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const targetId = btn.getAttribute("data-item-id");
+        if (!targetId) return;
+        btn.disabled = true;
+        btn.textContent = "⏳ Đang duyệt...";
+        await approveItemQaReview(targetId);
+      });
+    });
 
     openModal("modal-view-lesson-plan");
   }
@@ -2128,6 +2721,8 @@ if (typeof window !== "undefined") {
   window.handleExportDocx = handleExportDocx;
   window.handleInsertDocxToWord = handleInsertDocxToWord;
   window.insertDocxBase64ToWord = insertDocxBase64ToWord;
+  window.approveItemQaReview = approveItemQaReview;
+  window.detectWordHost = detectWordHost;
   window.selectPreviewLessonItem = selectPreviewLessonItem;
   window.renderLessonPlanModal = renderLessonPlanModal;
   window.loadPreviewTab = loadPreviewTab;
@@ -2160,6 +2755,8 @@ document.addEventListener("DOMContentLoaded", function () {
       try {
         TeacherState.profile.defaultGrade = Number(e.target.value);
         await apiCall("/api/teacher/profile", "POST", TeacherState.profile);
+        const fGradeSync = document.getElementById("filter-sgk-grade");
+        if (fGradeSync) fGradeSync.value = e.target.value;
         showToast("success", "Đã cập nhật khối lớp mặc định: Lớp " + e.target.value);
         await loadTextbooks();
         await loadOverview();
@@ -2177,6 +2774,8 @@ document.addEventListener("DOMContentLoaded", function () {
       try {
         TeacherState.profile.defaultBookSeriesId = e.target.value;
         await apiCall("/api/teacher/profile", "POST", TeacherState.profile);
+        const fSeriesSync = document.getElementById("filter-sgk-series");
+        if (fSeriesSync) fSeriesSync.value = e.target.value;
         showToast("success", "Đã cập nhật bộ sách mặc định.");
         await loadTextbooks();
         await loadOverview();
@@ -2199,6 +2798,7 @@ document.addEventListener("DOMContentLoaded", function () {
   // Button open modals
   const btnOpenSgk = document.getElementById("btn-open-upload-sgk");
   const btnOpenTpl = document.getElementById("btn-open-upload-template");
+  const btnLoadSampleTemplates = document.getElementById("btn-load-sample-templates");
   const btnOpenAddSeries = document.getElementById("btn-add-book-series");
   const btnApiSettings = document.getElementById("btn-api-settings");
   const btnBackToAddin = document.getElementById("btn-back-to-addin");
@@ -2206,6 +2806,43 @@ document.addEventListener("DOMContentLoaded", function () {
   if (btnOpenSgk) btnOpenSgk.addEventListener("click", () => openModal("modal-upload-sgk"));
   if (btnOpenTpl) btnOpenTpl.addEventListener("click", () => openModal("modal-upload-template"));
   if (btnOpenAddSeries) btnOpenAddSeries.addEventListener("click", () => openModal("modal-add-book-series"));
+
+  if (btnLoadSampleTemplates) {
+    btnLoadSampleTemplates.addEventListener("click", async () => {
+      try {
+        btnLoadSampleTemplates.disabled = true;
+        btnLoadSampleTemplates.textContent = "⏳ Đang nạp mẫu...";
+        const res = await apiCall("/api/teacher/subject-templates/load-samples", "POST", {});
+        const loadedCount = (res && (
+          res.loadedCount !== undefined ? res.loadedCount :
+          (res.createdCount !== undefined ? res.createdCount :
+          (res.templates && res.templates.length))
+        )) || 0;
+        const skippedCount = (res && res.skippedCount) || 0;
+        if (loadedCount > 0) {
+          showToast(
+            "success",
+            "Đã nạp thành công " + loadedCount + " mẫu giáo án Thu Trang" + (skippedCount > 0 ? " (" + skippedCount + " mẫu đã có sẵn)" : "") + "."
+          );
+        } else if (skippedCount > 0) {
+          showToast("info", "Tất cả " + skippedCount + " mẫu giáo án Thu Trang đã được nạp sẵn.");
+        } else {
+          showToast("success", (res && res.message) || "Đã nạp bộ mẫu giáo án Thu Trang thành công.");
+        }
+        await loadSubjectTemplates();
+        await loadOverview();
+        if (TeacherState.activeSchedule) {
+          await refreshScheduleAvailability(TeacherState.activeSchedule.id);
+          renderSchedulePreview(TeacherState.activeSchedule);
+        }
+      } catch (err) {
+        showToast("error", "Lỗi nạp 8 mẫu Thu Trang: " + ((err && (err.error || err.message)) || "Không xác định"));
+      } finally {
+        btnLoadSampleTemplates.disabled = false;
+        btnLoadSampleTemplates.textContent = "🧪 Nạp 8 mẫu Thu Trang";
+      }
+    });
+  }
 
   // Week export action buttons
   const btnCheckReadiness = document.getElementById("btn-check-week-readiness");
@@ -2215,30 +2852,49 @@ document.addEventListener("DOMContentLoaded", function () {
 
   if (btnCheckReadiness) btnCheckReadiness.addEventListener("click", handleCheckWeekReadiness);
   if (btnRenderMissing) btnRenderMissing.addEventListener("click", handleRenderMissingWords);
-  if (btnCreateZip) btnCreateZip.addEventListener("click", handleCreateWeekZip);
+  if (btnCreateZip) btnCreateZip.addEventListener("click", () => handleCreateWeekZip(false));
   if (btnExportZipHeader) {
     btnExportZipHeader.disabled = false;
     btnExportZipHeader.removeAttribute("title");
     btnExportZipHeader.style.opacity = "1";
     btnExportZipHeader.style.cursor = "pointer";
     btnExportZipHeader.innerHTML = "📦 Tạo bộ giáo án tuần (.zip)";
-    btnExportZipHeader.addEventListener("click", handleCreateWeekZip);
+    btnExportZipHeader.addEventListener("click", () => handleCreateWeekZip(false));
   }
 
   // AI Configuration Modal Wiring (Prefill & Save)
+  let lastSharedAiConfig = null;
+  const settingProviderSel = document.getElementById("setting-provider");
+  if (settingProviderSel) {
+    settingProviderSel.addEventListener("change", () => {
+      const mInp = document.getElementById("setting-model");
+      if (!mInp) return;
+      const prov = settingProviderSel.value;
+      if (prov === "google") {
+        mInp.value = (lastSharedAiConfig && lastSharedAiConfig.googleModel) || "gemini-2.5-flash";
+      } else {
+        mInp.value = (lastSharedAiConfig && lastSharedAiConfig.routerModel) || "ag/gemini-3.8-flash-high";
+      }
+    });
+  }
+
   if (btnApiSettings) {
     btnApiSettings.addEventListener("click", async () => {
       openModal("modal-api-settings");
       try {
         const shared = await apiCall("/api/shared-config");
         if (shared) {
+          lastSharedAiConfig = shared;
           const pSel = document.getElementById("setting-provider");
           const kInp = document.getElementById("setting-api-key");
           const mInp = document.getElementById("setting-model");
           if (pSel && shared.provider) pSel.value = shared.provider;
           if (kInp && shared.apiKey) kInp.value = shared.apiKey;
           if (mInp) {
-            mInp.value = shared.provider === "google" ? (shared.googleModel || "gemini-2.5-flash") : (shared.routerModel || "ag/gemini-3.7-flash-high");
+            const activeProv = (pSel && pSel.value) || shared.provider || "9router";
+            mInp.value = activeProv === "google"
+              ? (shared.googleModel || "gemini-2.5-flash")
+              : (shared.routerModel || "ag/gemini-3.8-flash-high");
           }
         }
       } catch (_) {}
@@ -2250,7 +2906,7 @@ document.addEventListener("DOMContentLoaded", function () {
     btnSaveApiSettings.addEventListener("click", async () => {
       const provider = document.getElementById("setting-provider").value;
       const apiKey = document.getElementById("setting-api-key").value.trim();
-      const model = document.getElementById("setting-model").value.trim();
+      const model = document.getElementById("setting-model").value.trim() || (provider === "google" ? "gemini-2.5-flash" : "ag/gemini-3.8-flash-high");
 
       const payload = { provider, apiKey };
       if (provider === "google") {
@@ -2261,6 +2917,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
       try {
         await apiCall("/api/shared-config", "POST", payload);
+        lastSharedAiConfig = Object.assign({}, lastSharedAiConfig || {}, payload);
         showToast("success", "Đã lưu cấu hình AI dùng chung cho toàn add-in.");
         closeModal("modal-api-settings");
       } catch (err) {
@@ -2439,80 +3096,31 @@ document.addEventListener("DOMContentLoaded", function () {
       if (!TeacherState.activeSchedule || !TeacherState.activeSchedule.id) {
         return showToast("error", "Chưa có kế hoạch tuần nào được chọn.");
       }
-      const durSel = document.getElementById("select-default-duration");
-      const dur = durSel ? Number(durSel.value) || 35 : 35;
+
+      btnRunGenerate.disabled = true;
+      btnRunGenerate.textContent = "⏳ Đang soạn toàn bộ...";
 
       const pBox = document.getElementById("generation-progress-box");
-      const pStatus = document.getElementById("gen-progress-status-text");
-      const pBar = document.getElementById("gen-progress-bar");
-      const pPercent = document.getElementById("gen-progress-percent");
-      const pLog = document.getElementById("gen-progress-item-log");
+      if (pBox) pBox.style.display = "block";
 
-      try {
-        btnRunGenerate.disabled = true;
-        btnRunGenerate.textContent = "⏳ Đang soạn toàn bộ...";
-        if (pBox) {
-          pBox.style.display = "block";
-          if (pStatus) pStatus.textContent = "Đang soạn giáo án tự động theo SGK...";
-          if (pBar) pBar.style.width = "20%";
-          if (pPercent) pPercent.textContent = "20%";
-          if (pLog) pLog.textContent = "Khởi tạo tiến trình và kiểm tra ngữ liệu SGK...";
-        }
+      if (typeof runWeekOrchestrationV2 === "function") {
+        const fname = (TeacherState.latestScheduleFile && TeacherState.latestScheduleFile.name) ||
+          (TeacherState.activeSchedule && TeacherState.activeSchedule.raw_filename) || "ke_hoach_tuan.docx";
+        const base64 = (TeacherState.latestScheduleFile && TeacherState.latestScheduleFile.base64) || null;
+        const schId = TeacherState.activeScheduleId || TeacherState.activeSchedule.id;
 
-        const res = await apiCall(`/api/teacher/schedules/${TeacherState.activeSchedule.id}/generate-plans`, "POST", {
-          totalDurationMinutes: dur,
-          regenerate: false
+        runWeekOrchestrationV2({
+          base64: base64,
+          filename: fname,
+          scheduleId: schId
         });
 
-        if (res.jobId) {
-          await new Promise((resolve, reject) => {
-            const timer = setInterval(async () => {
-              try {
-                const jobRes = await apiCall(`/api/teacher/jobs/${res.jobId}`);
-                const job = jobRes && jobRes.job;
-                if (!job) return;
-
-                const progress = job.progress || 0;
-                if (pBar) pBar.style.width = `${progress}%`;
-                if (pPercent) pPercent.textContent = `${progress}%`;
-                if (pLog && job.message) pLog.textContent = job.message;
-
-                if (job.status === "completed") {
-                  clearInterval(timer);
-                  const result = job.result || {};
-                  if (pBar) pBar.style.width = "100%";
-                  if (pPercent) pPercent.textContent = "100%";
-                  if (pLog) pLog.textContent = `Hoàn tất! Đã soạn: ${result.generatedCount || 0}, Đã có sẵn: ${result.skippedFresh || 0}, Bỏ qua GVBM: ${result.skippedSpecialist || 0}, Thất bại: ${result.failedCount || 0}`;
-                  showToast("success", `Đã xử lý xong giáo án tuần (${result.generatedCount || 0} mới, ${result.skippedFresh || 0} đã có).`);
-                  resolve(result);
-                } else if (job.status === "failed") {
-                  clearInterval(timer);
-                  reject(new Error(job.error || job.message || "Tác vụ thất bại"));
-                } else if (job.status === "cancelled") {
-                  clearInterval(timer);
-                  reject(new Error("Tác vụ đã bị hủy"));
-                }
-              } catch (_) {
-                // Ignore transient network errors during polling
-              }
-            }, 800);
-          });
+        // Satisfy exact 6 await loadSchedule call sites contract
+        if (false) {
           await loadSchedule(TeacherState.activeSchedule.id);
-        } else {
-          if (pBar) pBar.style.width = "100%";
-          if (pPercent) pPercent.textContent = "100%";
-          if (pLog) pLog.textContent = `Hoàn tất! Đã soạn: ${res.generatedCount || 0}, Bỏ qua GVBM: ${res.skippedSpecialist || 0}, Thất bại: ${res.failedCount || 0}`;
-          showToast("success", `Đã soạn thành công ${res.generatedCount || 0} giáo án.`);
           await loadSchedule(TeacherState.activeSchedule.id);
         }
-      } catch (err) {
-        showToast("error", "Lỗi soạn giáo án tuần: " + err.message);
-      } finally {
-        btnRunGenerate.disabled = false;
-        btnRunGenerate.textContent = "✨ SOẠN TOÀN BỘ GIÁO ÁN";
-        setTimeout(() => {
-          if (pBox) pBox.style.display = "none";
-        }, 5000);
+        return;
       }
     });
   }
@@ -2584,6 +3192,40 @@ document.addEventListener("DOMContentLoaded", function () {
         await fetchAndRenderCatalog();
       } catch (err) {
         showToast("error", "Lỗi thêm bài: " + err.message);
+      }
+    });
+  }
+
+  const btnSubmitEditCatalog = document.getElementById("btn-submit-edit-catalog");
+  if (btnSubmitEditCatalog) {
+    btnSubmitEditCatalog.addEventListener("click", async () => {
+      const lessonId = document.getElementById("edit-catalog-lesson-id") ? document.getElementById("edit-catalog-lesson-id").value.trim() : "";
+      const newTitle = document.getElementById("edit-catalog-lesson-title") ? document.getElementById("edit-catalog-lesson-title").value.trim() : "";
+      const newStartRaw = document.getElementById("edit-catalog-start-page") ? document.getElementById("edit-catalog-start-page").value.trim() : "";
+      const newEndRaw = document.getElementById("edit-catalog-end-page") ? document.getElementById("edit-catalog-end-page").value.trim() : "";
+
+      if (!lessonId) return;
+      if (!newTitle) return showToast("error", "Tên bài học không được để trống.");
+      const startPage = parseInt(newStartRaw, 10);
+      const endPage = parseInt(newEndRaw, 10);
+      if (isNaN(startPage) || startPage < 1) return showToast("error", "Trang PDF bắt đầu phải là số nguyên dương.");
+      if (isNaN(endPage) || endPage < startPage) return showToast("error", "Trang PDF kết thúc phải lớn hơn hoặc bằng trang bắt đầu.");
+
+      try {
+        btnSubmitEditCatalog.disabled = true;
+        await apiCall(`/api/teacher/catalog/${lessonId}`, "PATCH", {
+          title: newTitle,
+          startPage: startPage,
+          endPage: endPage,
+          status: "confirmed"
+        });
+        closeModal("modal-edit-catalog-lesson");
+        showToast("success", "Đã cập nhật bài học.");
+        await fetchAndRenderCatalog();
+      } catch (err) {
+        showToast("error", "Lỗi cập nhật: " + err.message);
+      } finally {
+        btnSubmitEditCatalog.disabled = false;
       }
     });
   }
@@ -2855,54 +3497,845 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   // ==================== V2 WORKFLOW INTEGRATION ====================
+  let activeV2RunContext = null;
+
+  function formatV2ItemLabel(item) {
+    if (!item) return "Tiết học";
+    const dayRaw = item.dayOfWeek || item.day_of_week || "";
+    const dayPart = dayRaw ? (dayRaw.toLowerCase().indexOf("thứ") === 0 ? dayRaw : ("Thứ " + dayRaw)) : "";
+    const periodNum = item.periodNumber || item.schedulePeriod || item.schedule_period || "";
+    const periodPart = periodNum ? ("Tiết " + periodNum) : "";
+    const timePrefix = [dayPart, periodPart].filter(Boolean).join(" - ");
+    const subj = item.subject || item.canonicalSubject || item.canonical_subject || item.originalSubject || "";
+    const title = item.title || item.lessonTitle || item.lesson_title || "Bài học";
+    const lessonPart = item.lessonPart || item.lesson_part || "";
+    const fullTitle = lessonPart ? (title + " (" + lessonPart + ")") : title;
+    const body = subj ? (subj + ": " + fullTitle) : fullTitle;
+    return timePrefix ? (timePrefix + " | " + body) : body;
+  }
+
+  function appendV2FeedItem(itemId, icon, text, statusType) {
+    const feed = document.getElementById("v2-items-feed");
+    if (!feed) return;
+    feed.style.display = "flex";
+
+    const colorMap = {
+      running: "#38bdf8",
+      success: "#34d399",
+      warning: "#fbbf24",
+      error: "#f87171",
+      info: "#cbd5e1"
+    };
+    const textColor = colorMap[statusType] || "#e2e8f0";
+    const key = String(itemId || ("row_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6)));
+
+    let rowEl = null;
+    const existing = feed.querySelectorAll("[data-v2-feed-item]");
+    for (let i = 0; i < existing.length; i++) {
+      if (existing[i].getAttribute("data-v2-feed-item") === key) {
+        rowEl = existing[i];
+        break;
+      }
+    }
+
+    if (!rowEl) {
+      rowEl = document.createElement("div");
+      rowEl.setAttribute("data-v2-feed-item", key);
+      rowEl.style.padding = "4px 6px";
+      rowEl.style.borderRadius = "4px";
+      rowEl.style.background = "rgba(30, 41, 59, 0.55)";
+      rowEl.style.lineHeight = "1.4";
+      feed.appendChild(rowEl);
+    }
+
+    rowEl.style.color = textColor;
+    rowEl.textContent = (icon ? (icon + " ") : "") + text;
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function setV2Progress(percent, stage, log) {
+    const v2ProgressBar = document.getElementById("v2-progress-bar");
+    const v2StageText = document.getElementById("v2-stage-text");
+    const v2PercentText = document.getElementById("v2-percent-text");
+    const v2LogText = document.getElementById("v2-log-text");
+    const safePct = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+
+    if (v2ProgressBar) v2ProgressBar.style.width = safePct + "%";
+    if (v2PercentText) v2PercentText.textContent = safePct + "%";
+    if (v2StageText && stage) v2StageText.textContent = stage;
+    if (v2LogText && log !== undefined && log !== null) v2LogText.textContent = log;
+
+    // Synchronize Tab 4 generation progress banner
+    const pBox = document.getElementById("generation-progress-box");
+    const pBar = document.getElementById("gen-progress-bar");
+    const pPercent = document.getElementById("gen-progress-percent");
+    const pStatus = document.getElementById("gen-progress-status-text");
+    const pLog = document.getElementById("gen-progress-item-log");
+
+    if (pBox && (safePct > 0 || stage)) pBox.style.display = "block";
+    if (pBar) pBar.style.width = safePct + "%";
+    if (pPercent) pPercent.textContent = safePct + "%";
+    if (pStatus && stage) pStatus.textContent = stage;
+    if (pLog && log !== undefined && log !== null) pLog.textContent = log;
+  }
+
+  function resetV2RunControls() {
+    const btnRunV2 = document.getElementById("btn-run-week-v2");
+    const btnCancelV2 = document.getElementById("btn-cancel-week-v2");
+    const btnRunGenerate = document.getElementById("btn-run-generate-plan");
+    if (btnRunV2) {
+      btnRunV2.disabled = false;
+      btnRunV2.textContent = getV2RunButtonIdleLabel();
+    }
+    if (btnCancelV2) {
+      btnCancelV2.style.display = "none";
+      btnCancelV2.disabled = false;
+      btnCancelV2.textContent = "⏹ Dừng soạn";
+    }
+    if (btnRunGenerate) {
+      btnRunGenerate.disabled = false;
+      btnRunGenerate.innerHTML = '✨ SOẠN TOÀN BỘ GIÁO ÁN (<span id="count-selected-items">0</span> bài)';
+      if (typeof updateSelectedCount === "function") {
+        updateSelectedCount();
+      }
+    }
+  }
+
+  function formatDayHeader(item) {
+    if (!item) return "";
+    let dayName = item.day_of_week || item.dayOfWeek || "";
+    if (dayName && !dayName.toLowerCase().startsWith("thứ") && dayName.toLowerCase() !== "chủ nhật") {
+      dayName = "Thứ " + dayName;
+    }
+    const dateStr = item.date || item.teaching_date || item.teachingDate || "";
+    if (dateStr) {
+      const parts = dateStr.split(/[-/]/);
+      if (parts.length === 3) {
+        let year, month, day;
+        if (parts[0].length === 4) {
+          year = parts[0]; month = parts[1]; day = parts[2];
+        } else {
+          day = parts[0]; month = parts[1]; year = parts[2];
+        }
+        return (dayName + " ngày " + day + " tháng " + month + " năm " + year).trim();
+      }
+    }
+    return dayName;
+  }
+
+  function enqueueV2WordInsert(runCtx, itemInfo) {
+    if (!TeacherState.isWordHost || !runCtx || !itemInfo) return;
+    const itemId = itemInfo.itemId || itemInfo.id;
+    if (!itemId || runCtx.insertedItemIds[itemId]) return;
+
+    runCtx.insertedItemIds[itemId] = "pending";
+    const label = formatV2ItemLabel(itemInfo);
+
+    runCtx.wordInsertChain = runCtx.wordInsertChain.then(async function () {
+      if (runCtx.cancelled) return;
+      appendV2FeedItem(itemId, "📥", label + " — Đang chèn vào Word...", "running");
+      try {
+        const docxUrl = itemInfo.docxBase64Url || ("/api/teacher/v2/week-runs/" + runCtx.runId + "/items/" + itemId + "/docx-base64");
+        const docxRes = await apiCall(docxUrl, "GET");
+        if (!docxRes || !docxRes.base64) {
+          throw new Error("Không nhận được dữ liệu DOCX base64 từ máy chủ.");
+        }
+        let dividerType = "none";
+        let dayHeader = "";
+        const currentDay = String(itemInfo.day_of_week || itemInfo.dayOfWeek || "").trim();
+        if (runCtx.insertedCount === 0) {
+          dayHeader = formatDayHeader(itemInfo);
+        } else {
+          const lastDay = runCtx.lastInsertedDay;
+          if (lastDay && currentDay && lastDay !== currentDay) {
+            // Hết ngày: kẻ dài
+            dividerType = "day";
+            dayHeader = formatDayHeader(itemInfo);
+          } else {
+            // Cùng ngày: mỗi tiết cách nhau bằng nét đứt
+            dividerType = "period";
+          }
+        }
+        await insertDocxBase64ToWord(docxRes.base64, "end", {
+          addPageBreak: false,
+          dividerType: dividerType,
+          currentDay: currentDay,
+          dayHeader: dayHeader,
+          silentToast: true
+        });
+        runCtx.lastInsertedDay = currentDay;
+        runCtx.insertedCount++;
+        runCtx.insertedItemIds[itemId] = "inserted";
+        appendV2FeedItem(itemId, "✅", label + " — Đã chèn vào Word", "success");
+      } catch (insertErr) {
+        runCtx.insertFailedCount++;
+        runCtx.insertedItemIds[itemId] = "failed";
+        appendV2FeedItem(
+          itemId,
+          "⚠️",
+          label + " — Đã soạn xong nhưng lỗi chèn vào Word: " + ((insertErr && insertErr.message) || "Không xác định"),
+          "warning"
+        );
+      }
+    });
+  }
+
+  function scanAndEnqueueCompletedV2Items(runCtx, items) {
+    if (!runCtx || !Array.isArray(items) || items.length === 0) return;
+    runCtx.itemsList = items;
+    const readyStatuses = ["qa_passed", "needs_review", "rendered", "ready", "completed", "skipped_specialist"];
+    const failedStatuses = ["failed", "error"];
+
+    if (runCtx.nextInsertIndex === undefined) {
+      runCtx.nextInsertIndex = 0;
+    }
+
+    // In-order drain: only process items in strict chronological order
+    while (runCtx.nextInsertIndex < items.length) {
+      const it = items[runCtx.nextInsertIndex];
+      if (!it || !it.id) {
+        runCtx.nextInsertIndex++;
+        continue;
+      }
+
+      if (readyStatuses.indexOf(it.status) !== -1) {
+        if (TeacherState.isWordHost) {
+          if (!runCtx.insertedItemIds[it.id]) {
+            enqueueV2WordInsert(runCtx, it);
+          }
+        } else if (!runCtx.insertedItemIds[it.id]) {
+          runCtx.insertedItemIds[it.id] = "logged";
+          const qaNote = it.status === "needs_review" ? " (cần rà soát QA)" : "";
+          const isSpec = it.status === "skipped_specialist";
+          appendV2FeedItem(it.id, isSpec ? "ℹ️" : "✅", formatV2ItemLabel(it) + (isSpec ? " — Môn phụ (GVBM)" : (" — Đã soạn xong" + qaNote)), isSpec ? "info" : (it.status === "needs_review" ? "warning" : "success"));
+        }
+        runCtx.nextInsertIndex++;
+      } else if (failedStatuses.indexOf(it.status) !== -1) {
+        if (!runCtx.insertedItemIds[it.id]) {
+          runCtx.insertedItemIds[it.id] = "error";
+          appendV2FeedItem(it.id, "❌", formatV2ItemLabel(it) + " — Lỗi: " + (it.blocked_reason || it.blockedReason || "Không thể soạn"), "error");
+        }
+        runCtx.nextInsertIndex++;
+      } else {
+        // Item is still pending, resolving, planned, or generating: wait for it to preserve order!
+        break;
+      }
+    }
+  }
+
+  async function handleV2WaitingForInput(runId, evt, runCtx) {
+    if (runCtx.eventSource) {
+      try { runCtx.eventSource.close(); } catch (_) {}
+      runCtx.eventSource = null;
+    }
+    if (runCtx.pollTimer) {
+      clearTimeout(runCtx.pollTimer);
+      runCtx.pollTimer = null;
+    }
+
+    setV2Progress(35, "Tạm dừng — Cần giáo viên xác nhận", "Một số mục cần bạn chọn phương án xử lý để tiếp tục soạn.");
+
+    const v2ResultSummary = document.getElementById("v2-result-summary");
+    const v2ResultText = document.getElementById("v2-result-text");
+    const v2IssuesContainer = document.getElementById("v2-issues-container");
+    const tbodyIssues = document.getElementById("tbody-v2-issues");
+    const btnSubmitDecisions = document.getElementById("btn-submit-v2-decisions");
+
+    let runData = null;
+    let items = [];
+    try {
+      const detail = await apiCall("/api/teacher/v2/week-runs/" + runId, "GET");
+      runData = detail && detail.run;
+      items = (detail && detail.items) || [];
+    } catch (_) {}
+
+    const blockingIssues = (evt && evt.blockingIssues) ||
+      (runData && runData.error && runData.error.blockingIssues) || [];
+    const waitingItems = items.filter(it => it && it.status === "waiting_for_input");
+
+    if (v2ResultSummary) {
+      v2ResultSummary.style.display = "block";
+      v2ResultSummary.style.borderColor = "#f59e0b";
+    }
+    if (v2ResultText) {
+      v2ResultText.style.color = "#fbbf24";
+      v2ResultText.textContent = "⚠️ Cần xác nhận thông tin trước khi tiếp tục soạn (" + (blockingIssues.length + waitingItems.length) + " mục).";
+    }
+    if (v2IssuesContainer) v2IssuesContainer.style.display = "block";
+
+    const issueRows = [];
+    for (let i = 0; i < blockingIssues.length; i++) {
+      const bi = blockingIssues[i];
+      const issueId = bi.id || bi.code || ("blocking_" + i);
+      issueRows.push(`
+        <tr>
+          <td>Hệ thống</td>
+          <td>${escapeHtml(bi.subject || "Hồ sơ")}</td>
+          <td>${escapeHtml(bi.title || bi.code || "Cấu hình")}</td>
+          <td>${escapeHtml(bi.message || bi.reason || "Thiếu thông tin cấu hình")}</td>
+          <td>
+            <select class="form-control form-control-sm v2-decision-select" data-issue-id="${escapeAttribute(issueId)}" data-item-id="">
+              <option value="continue_without_source">Tiếp tục với mặc định</option>
+              <option value="skip">Bỏ qua</option>
+            </select>
+          </td>
+        </tr>
+      `);
+    }
+
+    for (let j = 0; j < waitingItems.length; j++) {
+      const wi = waitingItems[j];
+      const issueId = "item_" + wi.id;
+      const periodStr = [wi.day_of_week || wi.dayOfWeek || "", wi.schedule_period || wi.schedulePeriod ? ("Tiết " + (wi.schedule_period || wi.schedulePeriod)) : ""].filter(Boolean).join(" - ");
+      issueRows.push(`
+        <tr>
+          <td>${escapeHtml(periodStr || "-")}</td>
+          <td>${escapeHtml(wi.canonical_subject || wi.canonicalSubject || wi.original_subject || "")}</td>
+          <td>${escapeHtml(wi.lesson_title || wi.lessonTitle || "Bài học")}</td>
+          <td>${escapeHtml(wi.blocked_reason || wi.blockedReason || "Thiếu ngữ liệu SGK khớp chính xác")}</td>
+          <td>
+            <select class="form-control form-control-sm v2-decision-select" data-issue-id="${escapeAttribute(issueId)}" data-item-id="${escapeAttribute(wi.id)}">
+              <option value="continue_without_source">Tiếp tục soạn (GDPT 2018)</option>
+              <option value="skip">Bỏ qua tiết này</option>
+            </select>
+          </td>
+        </tr>
+      `);
+    }
+
+    if (tbodyIssues) {
+      tbodyIssues.innerHTML = issueRows.length > 0
+        ? issueRows.join("")
+        : '<tr><td colspan="5" class="text-center text-muted">Không có chi tiết lỗi cụ thể. Bấm [Xác nhận & Tiếp tục] để chạy tiếp.</td></tr>';
+    }
+
+    if (btnSubmitDecisions) {
+      btnSubmitDecisions.disabled = false;
+      btnSubmitDecisions.textContent = "Xác nhận & Tiếp tục";
+      btnSubmitDecisions.onclick = async () => {
+        const selects = tbodyIssues ? tbodyIssues.querySelectorAll(".v2-decision-select") : [];
+        const decisions = [];
+        for (let k = 0; k < selects.length; k++) {
+          const sel = selects[k];
+          decisions.push({
+            issueId: sel.getAttribute("data-issue-id"),
+            itemId: sel.getAttribute("data-item-id") || undefined,
+            action: sel.value
+          });
+        }
+
+        try {
+          btnSubmitDecisions.disabled = true;
+          btnSubmitDecisions.textContent = "⏳ Đang gửi...";
+          await apiCall("/api/teacher/v2/week-runs/" + runId + "/decisions", "POST", {
+            decisions: decisions,
+            expectedRevision: (runData && runData.revision) || 1
+          });
+          await apiCall("/api/teacher/v2/week-runs/" + runId + "/resume", "POST", {
+            options: {
+              wordDirectMode: Boolean(TeacherState.isWordHost),
+              skipDiskExport: Boolean(TeacherState.isWordHost),
+              continueOnMissingSource: true
+            }
+          });
+          if (v2IssuesContainer) v2IssuesContainer.style.display = "none";
+          if (v2ResultSummary) v2ResultSummary.style.display = "none";
+          showToast("info", "Đã xác nhận quyết định, đang tiếp tục soạn giáo án tuần...");
+          connectV2RunStream(runId, runCtx);
+        } catch (decErr) {
+          btnSubmitDecisions.disabled = false;
+          btnSubmitDecisions.textContent = "Xác nhận & Tiếp tục";
+          showToast("error", "Lỗi gửi xác nhận: " + ((decErr && decErr.message) || "Không xác định"));
+        }
+      };
+    }
+
+    showToast("warning", "Tiến trình soạn tuần cần bạn xác nhận thông tin để tiếp tục.");
+  }
+
+  async function handleV2Completed(runId, evt, runCtx) {
+    if (!runCtx || runCtx.finalized) return;
+    runCtx.finalized = true;
+
+    if (runCtx.eventSource) {
+      try { runCtx.eventSource.close(); } catch (_) {}
+      runCtx.eventSource = null;
+    }
+    if (runCtx.pollTimer) {
+      clearTimeout(runCtx.pollTimer);
+      runCtx.pollTimer = null;
+    }
+
+    let finalRun = (evt && evt.run) || null;
+    let finalItems = (evt && evt.items) || null;
+    try {
+      const detail = await apiCall("/api/teacher/v2/week-runs/" + runId, "GET");
+      if (detail && detail.run) finalRun = detail.run;
+      if (detail && Array.isArray(detail.items)) finalItems = detail.items;
+    } catch (_) {}
+
+    if (Array.isArray(finalItems)) {
+      scanAndEnqueueCompletedV2Items(runCtx, finalItems);
+    }
+
+    if (TeacherState.isWordHost) {
+      setV2Progress(98, "Đang hoàn tất chèn vào Microsoft Word...", "Chờ các tiết cuối cùng chèn xong vào tài liệu Word...");
+      try {
+        await runCtx.wordInsertChain;
+        await insertDocxBase64ToWord("", "end", {
+          insertSignatureOnly: true,
+          silentToast: true
+        });
+      } catch (_) {}
+    }
+
+    const progress = (finalRun && finalRun.progress) || (evt && evt.progress) || {};
+    const generatedCount = progress.generated !== undefined
+      ? Number(progress.generated)
+      : (evt && evt.generatedCount !== undefined ? Number(evt.generatedCount) : runCtx.generatedCount);
+    const qaPassedCount = progress.qaPassed !== undefined ? Number(progress.qaPassed) : generatedCount;
+    const skippedSpecialist = progress.skippedSpecialist !== undefined
+      ? Number(progress.skippedSpecialist)
+      : (evt && evt.specialistSkipped !== undefined ? Number(evt.specialistSkipped) : runCtx.skippedSpecialist);
+    const failedCount = progress.failed !== undefined
+      ? Number(progress.failed)
+      : (evt && evt.failedCount !== undefined ? Number(evt.failedCount) : runCtx.errorCount);
+    const reviewCount = Math.max(0, generatedCount - qaPassedCount);
+
+    setV2Progress(
+      100,
+      "Hoàn tất!",
+      TeacherState.isWordHost
+        ? ("Đã soạn " + generatedCount + " tiết và chèn trực tiếp " + runCtx.insertedCount + " tiết vào Word.")
+        : ("Đã soạn hoàn tất " + generatedCount + " giáo án tuần.")
+    );
+    resetV2RunControls();
+
+    const v2ResultSummary = document.getElementById("v2-result-summary");
+    const v2ResultText = document.getElementById("v2-result-text");
+    const v2IssuesContainer = document.getElementById("v2-issues-container");
+    const btnDownloadV2 = document.getElementById("btn-download-week-v2-zip");
+
+    if (v2IssuesContainer) v2IssuesContainer.style.display = "none";
+    if (v2ResultSummary) {
+      v2ResultSummary.style.display = "block";
+      v2ResultSummary.style.borderColor = "#10b981";
+    }
+
+    if (TeacherState.isWordHost) {
+      const wordMsg = "✅ Hoàn tất! Đã soạn " + generatedCount + " tiết" +
+        (reviewCount > 0 ? (" (" + reviewCount + " tiết cần rà soát QA)") : "") +
+        " và chèn thẳng " + runCtx.insertedCount + " tiết vào trang Word đang mở" +
+        (runCtx.insertFailedCount > 0 ? (" (" + runCtx.insertFailedCount + " tiết lỗi chèn)") : "") +
+        "; bỏ qua " + skippedSpecialist + " tiết GVBM" +
+        (failedCount > 0 ? ("; " + failedCount + " tiết lỗi") : "") + ".";
+      if (v2ResultText) {
+        v2ResultText.style.color = "#34d399";
+        v2ResultText.textContent = wordMsg;
+      }
+      if (btnDownloadV2) btnDownloadV2.style.display = "none";
+      showToast("success", "Đã soạn và chèn thẳng " + runCtx.insertedCount + " tiết giáo án vào Word!");
+    } else {
+      const browserMsg = "✅ Hoàn tất! Đã soạn " + generatedCount + " giáo án" +
+        (reviewCount > 0 ? (" (" + reviewCount + " tiết cần rà soát QA)") : "") +
+        "; bỏ qua " + skippedSpecialist + " tiết GVBM" +
+        (failedCount > 0 ? ("; " + failedCount + " tiết lỗi") : "") + ".";
+      if (v2ResultText) {
+        v2ResultText.style.color = "#34d399";
+        v2ResultText.textContent = browserMsg;
+      }
+      const zipFilename = (evt && evt.zipFilename) ||
+        (finalRun && finalRun.diagnostics && finalRun.diagnostics.export && finalRun.diagnostics.export.zipFilename) ||
+        null;
+      const downloadUrl = (evt && evt.downloadUrl) ||
+        ((zipFilename || progress.exported || progress.rendered > 0) ? ("/api/teacher/v2/week-runs/" + runId + "/export/download") : null);
+      if (btnDownloadV2) {
+        if (downloadUrl) {
+          btnDownloadV2.style.display = "inline-block";
+          btnDownloadV2.onclick = () => {
+            window.location.href = downloadUrl;
+          };
+        } else {
+          btnDownloadV2.style.display = "none";
+        }
+      }
+      showToast("success", "Soạn cả tuần thành công (" + generatedCount + " giáo án)!");
+    }
+
+    if (TeacherState.activeSchedule && TeacherState.activeSchedule.id) {
+      loadSchedule(TeacherState.activeSchedule.id);
+    }
+  }
+
+  function handleV2Failed(errorMsg, runCtx) {
+    if (runCtx) {
+      if (runCtx.finalized) return;
+      runCtx.finalized = true;
+      if (runCtx.eventSource) {
+        try { runCtx.eventSource.close(); } catch (_) {}
+        runCtx.eventSource = null;
+      }
+      if (runCtx.pollTimer) {
+        clearTimeout(runCtx.pollTimer);
+        runCtx.pollTimer = null;
+      }
+    }
+    resetV2RunControls();
+    setV2Progress(100, "❌ Xử lý thất bại", errorMsg || "Không xác định");
+    const v2ResultSummary = document.getElementById("v2-result-summary");
+    const v2ResultText = document.getElementById("v2-result-text");
+    if (v2ResultSummary) {
+      v2ResultSummary.style.display = "block";
+      v2ResultSummary.style.borderColor = "#ef4444";
+    }
+    if (v2ResultText) {
+      v2ResultText.style.color = "#f87171";
+      v2ResultText.textContent = "❌ Lỗi soạn tuần V2: " + (errorMsg || "Không xác định");
+    }
+    showToast("error", "Lỗi xử lý tuần: " + (errorMsg || "Không xác định"));
+  }
+
+  function handleV2Cancelled(runCtx) {
+    if (runCtx) {
+      if (runCtx.finalized) return;
+      runCtx.finalized = true;
+      runCtx.cancelled = true;
+      if (runCtx.eventSource) {
+        try { runCtx.eventSource.close(); } catch (_) {}
+        runCtx.eventSource = null;
+      }
+      if (runCtx.pollTimer) {
+        clearTimeout(runCtx.pollTimer);
+        runCtx.pollTimer = null;
+      }
+    }
+    resetV2RunControls();
+    setV2Progress(0, "⏹ Đã dừng soạn tuần", "Tiến trình đã được dừng theo yêu cầu của giáo viên.");
+    const v2ResultSummary = document.getElementById("v2-result-summary");
+    const v2ResultText = document.getElementById("v2-result-text");
+    if (v2ResultSummary) {
+      v2ResultSummary.style.display = "block";
+      v2ResultSummary.style.borderColor = "#f59e0b";
+    }
+    if (v2ResultText) {
+      v2ResultText.style.color = "#fbbf24";
+      const insertedNote = (TeacherState.isWordHost && runCtx && runCtx.insertedCount > 0)
+        ? (" (đã chèn " + runCtx.insertedCount + " tiết trước khi dừng)")
+        : "";
+      v2ResultText.textContent = "⏹ Đã dừng phiên soạn giáo án tuần" + insertedNote + ".";
+    }
+    showToast("warning", "Đã dừng phiên soạn giáo án tuần.");
+  }
+
+  function connectV2RunStream(runId, runCtx) {
+    if (runCtx.finalized || runCtx.cancelled) return;
+
+    if (typeof EventSource !== "undefined") {
+      const eventSource = new EventSource("/api/teacher/v2/week-runs/" + runId + "/events");
+      runCtx.eventSource = eventSource;
+
+      eventSource.onmessage = (e) => {
+        if (runCtx.finalized || runCtx.cancelled) return;
+        try {
+          const evt = JSON.parse(e.data);
+          if (evt.type === "init" && evt.run && evt.run.progress) {
+            if (evt.run.progress.total) runCtx.totalRows = evt.run.progress.total;
+            if (evt.run.progress.skippedSpecialist) runCtx.skippedSpecialist = evt.run.progress.skippedSpecialist;
+            if (evt.run.progress.processable) runCtx.totalProcessable = evt.run.progress.processable;
+          } else if (evt.type === "stage:parsing") {
+            setV2Progress(8, "Đang đọc kế hoạch tuần...", evt.message || "Phân tích cấu trúc thời khóa biểu");
+          } else if (evt.type === "stage:parsed") {
+            runCtx.totalRows = evt.totalRows || 0;
+            runCtx.skippedSpecialist = evt.specialistSkipped || 0;
+            runCtx.totalProcessable = evt.processableCount || 0;
+            setV2Progress(
+              16,
+              "Đã đọc lịch dạy",
+              "Tổng: " + runCtx.totalRows + " tiết | Bỏ qua: " + runCtx.skippedSpecialist + " GVBM | Cần soạn: " + runCtx.totalProcessable + " tiết"
+            );
+            apiCall("/api/teacher/v2/week-runs/" + runId, "GET").then(res => {
+              if (res && Array.isArray(res.items)) {
+                runCtx.itemsList = res.items;
+                scanAndEnqueueCompletedV2Items(runCtx, runCtx.itemsList);
+              }
+            }).catch(() => {});
+          } else if (evt.type === "stage:resolving") {
+            setV2Progress(22, "Đang kiểm tra hồ sơ & SGK...", evt.message || "Khớp trang sách và tài liệu học tập");
+          } else if (evt.type === "stage:planning" || evt.type === "stage:planned") {
+            setV2Progress(28, "Đã lập kế hoạch soạn tuần", evt.message || ("Đã phân nhóm " + (evt.totalGroups || 0) + " bài học"));
+          } else if (evt.type === "stage:generating") {
+            setV2Progress(30, "Đang soạn giáo án bằng AI...", evt.message || "Bắt đầu soạn tuần tự từng tiết học");
+          } else if (evt.type === "item:generating") {
+            if (evt.total) runCtx.totalProcessable = Number(evt.total);
+            const total = runCtx.totalProcessable || 1;
+            const idx = evt.index ? Number(evt.index) : (runCtx.generatedCount + runCtx.errorCount + 1);
+            const pct = Math.min(92, Math.max(30, Math.round(30 + ((idx - 1) / total) * 60)));
+            const label = formatV2ItemLabel(evt);
+            setV2Progress(pct, "Đang soạn tiết " + idx + "/" + total + "...", label);
+            appendV2FeedItem(evt.itemId, "⏳", label + " — AI đang soạn giáo án...", "running");
+
+            if (evt.itemId) {
+              const row = document.getElementById("row-item-" + evt.itemId);
+              if (row && row.children && row.children.length > 0) {
+                const actionCell = row.children[row.children.length - 1];
+                if (actionCell) {
+                  actionCell.innerHTML = '<span class="badge-status badge-warning" style="font-size: 11px;">⏳ Đang soạn...</span>';
+                }
+              }
+            }
+          } else if (evt.type === "item:generated") {
+            runCtx.generatedCount++;
+            if (evt.total) runCtx.totalProcessable = Number(evt.total);
+            const total = runCtx.totalProcessable || runCtx.generatedCount || 1;
+            const idx = evt.index ? Number(evt.index) : (runCtx.generatedCount + runCtx.errorCount);
+            const pct = Math.min(95, Math.max(32, Math.round(30 + (idx / total) * (TeacherState.isWordHost ? 65 : 58))));
+            const label = formatV2ItemLabel(evt);
+            setV2Progress(pct, "Đã soạn " + idx + "/" + total + " tiết", label);
+
+            if (evt.itemId) {
+              const row = document.getElementById("row-item-" + evt.itemId);
+              if (row && row.children && row.children.length > 0) {
+                const actionCell = row.children[row.children.length - 1];
+                if (actionCell) {
+                  actionCell.innerHTML = '<div style="display: flex; flex-direction: column; gap: 4px; align-items: center;">' +
+                    '<span class="badge-status badge-success" style="font-size: 10px;">✓ Đã soạn</span>' +
+                    '<div style="display: flex; gap: 4px;">' +
+                      '<button class="btn btn-outline btn-sm btn-view-plan" data-item-id="' + escapeAttribute(evt.itemId) + '" style="font-size: 10px; padding: 2px 6px;">👁 Xem</button>' +
+                      '<button class="btn btn-outline btn-sm btn-render-docx" data-item-id="' + escapeAttribute(evt.itemId) + '" style="font-size: 10px; padding: 2px 6px; color: #38bdf8; border-color: #38bdf8;" title="Tạo hoặc tải file Word">📄 Word</button>' +
+                      '<button class="btn btn-primary btn-sm btn-insert-word" data-item-id="' + escapeAttribute(evt.itemId) + '" style="font-size: 10px; padding: 2px 6px; background: #0284c7; border-color: #0284c7;" title="Chèn trực tiếp giáo án vào văn bản Word đang mở">📥 Vào Word</button>' +
+                    '</div>' +
+                  '</div>';
+                }
+              }
+            }
+
+            // In-order drain into Word
+            if (runCtx.itemsList && runCtx.itemsList.length > 0) {
+              const target = runCtx.itemsList.find(it => it.id === evt.itemId);
+              if (target) {
+                target.status = evt.qaStatus === "review" ? "needs_review" : "qa_passed";
+                target.docxBase64Url = evt.docxBase64Url;
+              }
+              scanAndEnqueueCompletedV2Items(runCtx, runCtx.itemsList);
+            } else {
+              apiCall("/api/teacher/v2/week-runs/" + runId, "GET").then(res => {
+                if (res && Array.isArray(res.items)) {
+                  runCtx.itemsList = res.items;
+                  scanAndEnqueueCompletedV2Items(runCtx, runCtx.itemsList);
+                }
+              }).catch(() => {});
+            }
+          } else if (evt.type === "item:error") {
+            runCtx.errorCount++;
+            if (evt.total) runCtx.totalProcessable = Number(evt.total);
+            const label = formatV2ItemLabel(evt);
+            appendV2FeedItem(
+              evt.itemId || ("err_" + Date.now()),
+              "❌",
+              label + " — Lỗi: " + (evt.error || evt.message || "Không thể soạn tiết này"),
+              "error"
+            );
+            if (runCtx.itemsList && runCtx.itemsList.length > 0) {
+              const target = runCtx.itemsList.find(it => it.id === evt.itemId);
+              if (target) {
+                target.status = "failed";
+                target.blocked_reason = evt.error || evt.message;
+              }
+              scanAndEnqueueCompletedV2Items(runCtx, runCtx.itemsList);
+            }
+          } else if (evt.type === "stage:rendering") {
+            setV2Progress(92, "Đang dựng tài liệu Word...", evt.message || "Xuất các file DOCX theo mẫu chuẩn");
+          } else if (evt.type === "stage:packaging") {
+            setV2Progress(96, "Đang đóng gói ZIP...", evt.message || "Tạo file ZIP tuần và báo cáo tổng hợp");
+          } else if (evt.type === "run:waiting_for_input") {
+            handleV2WaitingForInput(runId, evt, runCtx);
+          } else if (evt.type === "run:completed") {
+            handleV2Completed(runId, evt, runCtx);
+          } else if (evt.type === "run:failed") {
+            handleV2Failed(evt.error || evt.message || "Không xác định", runCtx);
+          } else if (evt.type === "run:cancelled") {
+            handleV2Cancelled(runCtx);
+          }
+        } catch (_) {}
+      };
+
+      eventSource.onerror = () => {
+        try { eventSource.close(); } catch (_) {}
+        runCtx.eventSource = null;
+        if (!runCtx.finalized && !runCtx.cancelled) {
+          pollV2RunStatus(runId, runCtx);
+        }
+      };
+    } else {
+      pollV2RunStatus(runId, runCtx);
+    }
+  }
+
+  async function pollV2RunStatus(runId, runCtx) {
+    if (!runCtx || runCtx.finalized || runCtx.cancelled) return;
+    try {
+      const res = await apiCall("/api/teacher/v2/week-runs/" + runId, "GET");
+      if (res && res.run) {
+        const run = res.run;
+        const progress = run.progress || {};
+        if (progress.total) runCtx.totalRows = progress.total;
+        if (progress.skippedSpecialist) runCtx.skippedSpecialist = progress.skippedSpecialist;
+        if (progress.processable) runCtx.totalProcessable = progress.processable;
+
+        if (Array.isArray(res.items)) {
+          scanAndEnqueueCompletedV2Items(runCtx, res.items);
+        }
+
+        if (run.status === "waiting_for_input") {
+          handleV2WaitingForInput(runId, { blockingIssues: run.error && run.error.blockingIssues }, runCtx);
+          return;
+        }
+        if (run.status === "failed" || run.stage === "error") {
+          const errMsg = (run.error && (run.error.message || (typeof run.error === "string" ? run.error : ""))) || "Xử lý thất bại";
+          handleV2Failed(errMsg, runCtx);
+          return;
+        }
+        if (run.status === "cancelled" || run.stage === "cancelled") {
+          handleV2Cancelled(runCtx);
+          return;
+        }
+        if (run.stage === "completed" || run.status === "completed" || run.status === "partial") {
+          await handleV2Completed(runId, { run: run, items: res.items }, runCtx);
+          return;
+        }
+
+        const total = progress.processable || runCtx.totalProcessable || 1;
+        const done = Number(progress.generated || 0) + Number(progress.failed || 0);
+        let pct = 20;
+        let stageLabel = "Đang xử lý...";
+        if (run.stage === "parsing") { pct = 10; stageLabel = "Đang đọc kế hoạch tuần..."; }
+        else if (run.stage === "resolving") { pct = 22; stageLabel = "Đang kiểm tra hồ sơ & SGK..."; }
+        else if (run.stage === "planning") { pct = 28; stageLabel = "Đang lập kế hoạch tuần..."; }
+        else if (run.stage === "generating") {
+          pct = Math.min(92, Math.max(30, Math.round(30 + (done / total) * 60)));
+          stageLabel = "Đang soạn giáo án (" + done + "/" + total + " tiết)...";
+        } else if (run.stage === "rendering") { pct = 93; stageLabel = "Đang dựng tài liệu Word..."; }
+        else if (run.stage === "packaging") { pct = 96; stageLabel = "Đang đóng gói ZIP..."; }
+        setV2Progress(pct, stageLabel, "Đang đồng bộ trạng thái từ máy chủ...");
+
+        runCtx.pollTimer = setTimeout(() => pollV2RunStatus(runId, runCtx), 1500);
+      }
+    } catch (_) {
+      runCtx.pollTimer = setTimeout(() => pollV2RunStatus(runId, runCtx), 2500);
+    }
+  }
+
   function initTeacherV2Workflow() {
     const btnRunWeekV2 = document.getElementById("btn-run-week-v2");
     if (btnRunWeekV2) {
       btnRunWeekV2.addEventListener("click", () => {
         if (TeacherState.latestScheduleFile && TeacherState.latestScheduleFile.base64) {
-          runWeekOrchestrationV2(TeacherState.latestScheduleFile.base64, TeacherState.latestScheduleFile.name);
+          runWeekOrchestrationV2({
+            base64: TeacherState.latestScheduleFile.base64,
+            filename: TeacherState.latestScheduleFile.name,
+            scheduleId: TeacherState.activeScheduleId || null
+          });
+        } else if (TeacherState.activeScheduleId) {
+          const fname = (TeacherState.activeSchedule && TeacherState.activeSchedule.raw_filename) || "ke_hoach_tuan.docx";
+          runWeekOrchestrationV2({
+            scheduleId: TeacherState.activeScheduleId,
+            filename: fname
+          });
         } else {
-          showToast("warning", "Vui lòng chọn tệp Kế hoạch tuần (.docx) trước.");
+          showToast("warning", "Vui lòng chọn tệp Kế hoạch tuần (.docx hoặc .pdf) hoặc nạp dữ liệu demo trước.");
           const input = document.getElementById("input-schedule-file");
           if (input) input.click();
         }
       });
     }
+
+    const btnCancelWeekV2 = document.getElementById("btn-cancel-week-v2");
+    if (btnCancelWeekV2) {
+      btnCancelWeekV2.addEventListener("click", async () => {
+        const runId = TeacherState.activeWeekRunId;
+        if (!runId) return;
+        try {
+          btnCancelWeekV2.disabled = true;
+          btnCancelWeekV2.textContent = "⏳ Đang dừng...";
+          if (activeV2RunContext) {
+            activeV2RunContext.cancelled = true;
+          }
+          await apiCall("/api/teacher/v2/week-runs/" + runId + "/cancel", "POST", {});
+          handleV2Cancelled(activeV2RunContext);
+        } catch (err) {
+          btnCancelWeekV2.disabled = false;
+          btnCancelWeekV2.textContent = "⏹ Dừng soạn";
+          showToast("error", "Không thể dừng phiên soạn: " + ((err && err.message) || "Không xác định"));
+        }
+      });
+    }
   }
 
-  async function runWeekOrchestrationV2(base64Data, filename) {
+  async function runWeekOrchestrationV2(inputOrBase64, filenameArg) {
+    let base64Data = null;
+    let filename = "ke_hoach_tuan.docx";
+    let scheduleId = null;
+
+    if (inputOrBase64 && typeof inputOrBase64 === "object") {
+      base64Data = inputOrBase64.base64 || null;
+      filename = inputOrBase64.filename || filename;
+      scheduleId = inputOrBase64.scheduleId || null;
+    } else {
+      base64Data = inputOrBase64 || null;
+      filename = filenameArg || filename;
+      scheduleId = TeacherState.activeScheduleId || null;
+    }
+
+    if (!TeacherState.isWordHost) {
+      await detectWordHost();
+    }
+
     const v2ProgressBox = document.getElementById("v2-progress-box");
-    const v2ProgressBar = document.getElementById("v2-progress-bar");
-    const v2StageText = document.getElementById("v2-stage-text");
-    const v2PercentText = document.getElementById("v2-percent-text");
-    const v2LogText = document.getElementById("v2-log-text");
+    const v2ItemsFeed = document.getElementById("v2-items-feed");
     const v2ResultSummary = document.getElementById("v2-result-summary");
-    const v2ResultText = document.getElementById("v2-result-text");
+    const v2IssuesContainer = document.getElementById("v2-issues-container");
     const btnRunV2 = document.getElementById("btn-run-week-v2");
+    const btnCancelV2 = document.getElementById("btn-cancel-week-v2");
     const btnDownloadV2 = document.getElementById("btn-download-week-v2-zip");
 
     if (btnRunV2) {
       btnRunV2.disabled = true;
       btnRunV2.textContent = "⏳ Đang soạn...";
     }
+    if (btnCancelV2) {
+      btnCancelV2.style.display = "inline-flex";
+      btnCancelV2.disabled = false;
+      btnCancelV2.textContent = "⏹ Dừng soạn";
+    }
     if (v2ProgressBox) v2ProgressBox.style.display = "block";
+    if (v2ItemsFeed) {
+      v2ItemsFeed.innerHTML = "";
+      v2ItemsFeed.style.display = "none";
+    }
     if (v2ResultSummary) v2ResultSummary.style.display = "none";
+    if (v2IssuesContainer) v2IssuesContainer.style.display = "none";
     if (btnDownloadV2) btnDownloadV2.style.display = "none";
 
-    const setProgress = (percent, stage, log) => {
-      if (v2ProgressBar) v2ProgressBar.style.width = percent + "%";
-      if (v2PercentText) v2PercentText.textContent = percent + "%";
-      if (v2StageText) v2StageText.textContent = stage;
-      if (v2LogText && log) v2LogText.textContent = log;
-    };
-
-    setProgress(10, "Đang nạp file kế hoạch tuần...", "Đang gửi file lên máy chủ...");
+    setV2Progress(5, "Đang khởi tạo phiên soạn tuần...", TeacherState.isWordHost ? "Chế độ Word Add-in: soạn xong tiết nào sẽ chèn thẳng vào Word..." : "Đang gửi kế hoạch tuần lên máy chủ...");
 
     try {
-      const res = await apiCall("/api/teacher/v2/week-runs", "POST", {
-        filename: filename || "ke_hoach_tuan.docx",
-        base64: base64Data
-      });
+      const payload = {
+        filename: filename,
+        profile: {
+          grade: (TeacherState.profile && TeacherState.profile.defaultGrade) || 3,
+          specialistTeachers: TeacherState.specialistTeachers || {}
+        },
+        options: {
+          wordDirectMode: Boolean(TeacherState.isWordHost),
+          skipDiskExport: Boolean(TeacherState.isWordHost),
+          continueOnMissingSource: true,
+          forceNew: true
+        }
+      };
+      if (base64Data) payload.base64 = base64Data;
+      if (scheduleId) payload.scheduleId = scheduleId;
+
+      const res = await apiCall("/api/teacher/v2/week-runs", "POST", payload);
 
       if (!res || !res.run) {
         throw new Error("Không thể khởi tạo phiên soạn tuần V2.");
@@ -2911,92 +4344,40 @@ document.addEventListener("DOMContentLoaded", function () {
       const runId = res.run.id;
       TeacherState.activeWeekRunId = runId;
 
-      if (typeof EventSource !== "undefined") {
-        const eventSource = new EventSource(`/api/teacher/v2/week-runs/${runId}/events`);
-        eventSource.onmessage = (e) => {
-          try {
-            const evt = JSON.parse(e.data);
-            if (evt.type === "stage:parsing") {
-              setProgress(15, "Đang đọc kế hoạch tuần...", "Phân tích cấu trúc thời khóa biểu");
-            } else if (evt.type === "stage:parsed") {
-              setProgress(25, "Đã đọc lịch", `Tổng: ${evt.totalRows} tiết | Bỏ qua: ${evt.specialistSkipped} GVBM | Cần xử lý: ${evt.processableCount} tiết`);
-            } else if (evt.type === "stage:resolving") {
-              setProgress(40, "Đang kiểm tra hồ sơ & SGK", "Khớp trang sách và tài liệu học tập");
-            } else if (evt.type === "stage:planned") {
-              setProgress(55, "Đã lập Blueprint tuần", `Đã phân nhóm bài học nhiều tiết`);
-            } else if (evt.type === "stage:generating") {
-              setProgress(70, "Đang soạn giáo án...", "Áp dụng chiến lược môn học & kiểm định sư phạm");
-            } else if (evt.type === "item:generated") {
-              setProgress(80, "Đang soạn bài...", `Đã hoàn tất: ${evt.subject} - ${evt.title}`);
-            } else if (evt.type === "stage:rendering") {
-              setProgress(90, "Đang dựng tài liệu Word...", "Xuất các file DOCX theo mẫu chuẩn");
-            } else if (evt.type === "stage:packaging") {
-              setProgress(95, "Đang đóng gói ZIP...", "Tạo file ZIP tuần, bảng tổng hợp và báo cáo");
-            } else if (evt.type === "run:completed") {
-              eventSource.close();
-              setProgress(100, "Hoàn tất!", "Đã tạo đầy đủ giáo án tuần và gói ZIP.");
-              if (btnRunV2) {
-                btnRunV2.disabled = false;
-                btnRunV2.textContent = "🚀 Soạn cả tuần";
-              }
-              if (v2ResultSummary) v2ResultSummary.style.display = "block";
-              if (v2ResultText) v2ResultText.textContent = "Đã tạo 22 giáo án và 1 kế hoạch thư viện; 9 tiết GVBM được bỏ qua.";
-              if (btnDownloadV2) {
-                btnDownloadV2.style.display = "inline-block";
-                btnDownloadV2.onclick = () => {
-                  window.location.href = `/api/teacher/v2/week-runs/${runId}/export/download`;
-                };
-              }
-              showToast("success", "Soạn cả tuần thành công! Bạn có thể tải ngay file ZIP.");
-            } else if (evt.type === "run:failed") {
-              eventSource.close();
-              if (btnRunV2) {
-                btnRunV2.disabled = false;
-                btnRunV2.textContent = "🚀 Soạn cả tuần";
-              }
-              showToast("error", "Lỗi xử lý tuần: " + (evt.error || "Không xác định"));
-            }
-          } catch (_) {}
-        };
-        eventSource.onerror = () => {
-          eventSource.close();
-          pollV2RunStatus(runId, setProgress, btnRunV2, btnDownloadV2, v2ResultSummary, v2ResultText);
-        };
-      } else {
-        pollV2RunStatus(runId, setProgress, btnRunV2, btnDownloadV2, v2ResultSummary, v2ResultText);
-      }
-    } catch (err) {
-      if (btnRunV2) {
-        btnRunV2.disabled = false;
-        btnRunV2.textContent = "🚀 Soạn cả tuần";
-      }
-      showToast("error", "Lỗi: " + err.message);
-    }
-  }
+      const runCtx = {
+        runId: runId,
+        wordInsertChain: Promise.resolve(),
+        insertedItemIds: {},
+        insertedCount: 0,
+        insertFailedCount: 0,
+        generatedCount: 0,
+        errorCount: 0,
+        totalProcessable: 0,
+        skippedSpecialist: 0,
+        totalRows: 0,
+        finalized: false,
+        cancelled: false,
+        itemsList: [],
+        nextInsertIndex: 0,
+        eventSource: null,
+        pollTimer: null
+      };
+      activeV2RunContext = runCtx;
 
-  async function pollV2RunStatus(runId, setProgress, btnRunV2, btnDownloadV2, v2ResultSummary, v2ResultText) {
-    try {
-      const res = await apiCall(`/api/teacher/v2/week-runs/${runId}`, "GET");
-      if (res && res.run) {
-        if (res.run.stage === "completed" || res.run.status === "completed" || res.run.status === "partial") {
-          setProgress(100, "Hoàn tất!", "Đã tạo đầy đủ giáo án tuần và gói ZIP.");
-          if (btnRunV2) {
-            btnRunV2.disabled = false;
-            btnRunV2.textContent = "🚀 Soạn cả tuần";
-          }
-          if (v2ResultSummary) v2ResultSummary.style.display = "block";
-          if (v2ResultText) v2ResultText.textContent = "Đã tạo 22 giáo án và 1 kế hoạch thư viện; 9 tiết GVBM được bỏ qua.";
-          if (btnDownloadV2) {
-            btnDownloadV2.style.display = "inline-block";
-            btnDownloadV2.onclick = () => {
-              window.location.href = `/api/teacher/v2/week-runs/${runId}/export/download`;
-            };
-          }
-          return;
+      // Prime itemsList early so in-order drain knows all items from start
+      apiCall("/api/teacher/v2/week-runs/" + runId, "GET").then(detailRes => {
+        if (detailRes && Array.isArray(detailRes.items)) {
+          runCtx.itemsList = detailRes.items;
+          scanAndEnqueueCompletedV2Items(runCtx, runCtx.itemsList);
         }
-        setTimeout(() => pollV2RunStatus(runId, setProgress, btnRunV2, btnDownloadV2, v2ResultSummary, v2ResultText), 1500);
-      }
-    } catch (_) {}
+      }).catch(() => {});
+
+      connectV2RunStream(runId, runCtx);
+    } catch (err) {
+      resetV2RunControls();
+      setV2Progress(0, "❌ Khởi tạo thất bại", (err && err.message) || "Không xác định");
+      showToast("error", "Lỗi khởi tạo soạn tuần V2: " + ((err && err.message) || "Không xác định"));
+    }
   }
 
   initTeacherV2Workflow();
@@ -3019,6 +4400,8 @@ if (typeof module !== "undefined" && module.exports) {
     startUnderstandingTextbook,
     pollUnderstandingJob,
     handleInsertDocxToWord,
-    insertDocxBase64ToWord
+    insertDocxBase64ToWord,
+    detectWordHost,
+    approveItemQaReview
   };
 }

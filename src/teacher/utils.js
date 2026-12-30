@@ -177,16 +177,16 @@ function normalizeSubjectName(rawSubject) {
   if (!rawSubject || typeof rawSubject !== "string") return "";
   const s = rawSubject.trim().replace(/\s+/g, " ");
 
-  // Tiếng Việt family (bao gồm Tiếng Việt( TC), T.Việt-TC, T.Việt -TC, etc.)
-  if (/^(?:tiếng việt|t\.?\s*việt|tieng viet)(?:\s*\(.*?\)|[\s\-–—]+(?:tc|tăng cường).*?|[\s\-–—].*?)?$/i.test(s) || /^(?:luyện từ và câu|tập đọc|chính tả|kể chuyện)$/i.test(s)) {
+  // Tiếng Việt family (bao gồm Tiếng Việt( TC), T.Việt-TC, T.Việt -TC, Tăng cường Tiếng Việt, Tiếng Việt tăng cường, etc.)
+  if (/^(?:(?:tiếng việt|t\.?\s*việt|tieng viet)(?:\s*\(.*?\)|[\s\-–—]+(?:tc|tăng cường).*?|[\s\-–—].*?)?|(?:tc|tăng cường|tang cuong)\s*(?:tiếng việt|t\.?\s*việt|tieng viet).*?)$/i.test(s) || /^(?:luyện từ và câu|tập đọc|chính tả|kể chuyện)$/i.test(s)) {
     return "Tiếng Việt";
   }
-  // Toán family (bao gồm Toán (TC-AI), Toán(TC), Toán - TC, etc.)
-  if (/^(?:toán|toan)(?:\s*\(.*?\)|[\s\-–—]+(?:tc|tăng cường|ai).*?|[\s\-–—].*?)?$/i.test(s)) {
+  // Toán family (bao gồm Toán (TC-AI), Toán(TC), Toán - TC, Tăng cường Toán, Toán tăng cường, etc.)
+  if (/^(?:(?:toán|toan)(?:\s*\(.*?\)|[\s\-–—]+(?:tc|tăng cường|ai).*?|[\s\-–—].*?)?|(?:tc|tăng cường|tang cuong)\s*(?:toán|toan).*?)$/i.test(s)) {
     return "Toán";
   }
-  // Tự nhiên và Xã hội family
-  if (/^(?:tnxh|tự nhiên và xã hội|tự nhiên & xã hội|tu nhien va xa hoi)(?:\s*\(.*?\)|[\s\-–—].*?)?$/i.test(s)) {
+  // Tự nhiên và Xã hội family (bao gồm TNXH, Tự nhiên và Xã hội, Tự nhiên & Xã hội, Tự nhiên xã hội, etc.)
+  if (/^(?:tnxh|tự nhiên\s*(?:và|&)?\s*xã hội|tu nhien\s*(?:va|&)?\s*xa hoi)(?:\s*\(.*?\)|[\s\-–—].*?)?$/i.test(s)) {
     return "Tự nhiên và Xã hội";
   }
   // Hoạt động trải nghiệm family
@@ -232,6 +232,35 @@ function normalizeSubjectName(rawSubject) {
 
   return s;
 }
+/**
+ * Determines whether a subject or template label represents a reinforcement (tăng cường) subject.
+ * Distinguishes core subjects from reinforcement variants like "Toán (TC)", "T.Việt-TC",
+ * "Tăng cường Toán", "Mẫu giáo án tiếng việt tăng cường".
+ * Safely excludes GDTC (Giáo dục thể chất).
+ *
+ * @param {string} subject 
+ * @returns {boolean}
+ */
+function isReinforcementSubject(subject) {
+  if (!subject || typeof subject !== "string") return false;
+  const s = subject.trim().toLowerCase();
+  if (!s) return false;
+
+  // Exclude GDTC (Giáo dục thể chất)
+  if (/^gdtc\*?$/i.test(s) || s === "giáo dục thể chất" || s === "giao duc the chat") {
+    return false;
+  }
+
+  return (
+    /\btc\b/i.test(s) ||
+    /tăng\s*cường/i.test(s) ||
+    /tang\s*cuong/i.test(s) ||
+    /\(tc\b/i.test(s) ||
+    /-tc\b/i.test(s) ||
+    /_tc\b/i.test(s)
+  );
+}
+
 function slugifyVietnamese(text) {
   if (!text || typeof text !== "string") return "general";
   let str = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
@@ -396,6 +425,60 @@ function isPathInside(parentDir, candidatePath) {
   return !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
+/**
+ * Normalizes spacing around arithmetic operators (+, =, ×, ÷, and -, −, x in equations
+ * or one-sided spaced expressions) without altering dates, ranges, labels, decimals,
+ * phone prefixes (+84), or IDs (OBJ-1, ACT-1).
+ */
+function normalizeMathOperatorSpacing(text) {
+  if (!text || typeof text !== "string") return text || "";
+  const dates = [];
+  let marker = "__DATE_TOKEN_";
+  while (text.includes(marker)) {
+    marker += "_";
+  }
+  const masked = text.replace(
+    /(?<![\d-])(?:\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])|(?:0[1-9]|[12]\d|3[01])-(?:0[1-9]|1[0-2])-\d{4})(?![\d-])/g,
+    (match) => {
+      const idx = dates.length;
+      dates.push(match);
+      return `${marker}${idx}__`;
+    }
+  );
+  const normalized = masked
+    .replace(/(\d|\))\s*([+=×÷])\s*(?=\d|\()/g, "$1 $2 ")
+    .replace(/(\d|\))\s*([-−x])\s*(?=(?:\(\s*)*\d+(?:\s*\))*(?:\s*[+\-−×÷x]\s*(?:\(\s*)*\d+(?:\s*\))*)*\s*=)/g, "$1 $2 ")
+    .replace(/(\d)\s+([-−x])(?=\d)/g, "$1 $2 ")
+    .replace(/(\d)([-−])\s+(?=\d)/g, "$1 $2 ");
+  if (dates.length === 0) return normalized;
+  return normalized.replace(new RegExp(`${marker}(\\d+)__`, "g"), (_, idx) => dates[Number(idx)]);
+}
+
+/**
+ * Normalizes lesson plan text content:
+ * - Unicode NFC normalization
+ * - Replaces Unicode whitespace variants with regular spaces
+ * - Normalizes line endings (\r\n, \r -> \n)
+ * - Trims each line, removes blank lines, preserves dot lines (>= 10 dots)
+ * - Collapses repeated horizontal spaces/tabs and normalizes math operator spacing
+ */
+function normalizeLessonContentText(text) {
+  if (!text || typeof text !== "string") return "";
+  let norm = text.normalize("NFC");
+  norm = norm.replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, " ");
+  norm = norm.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = norm
+    .split("\n")
+    .map(line => {
+      const trimmed = line.trim();
+      if (!trimmed) return "";
+      if (/^\.{10,}$/.test(trimmed)) return trimmed;
+      return normalizeMathOperatorSpacing(trimmed.replace(/[ \t]{2,}/g, " "));
+    })
+    .filter(Boolean);
+  return lines.join("\n");
+}
+
 module.exports = {
   normalizePeriodLabel,
   normalizeLessonTitle,
@@ -406,10 +489,13 @@ module.exports = {
   slugifyVietnamese,
   isValidSlug,
   normalizeSubjectName,
+  isReinforcementSubject,
   sanitizeUploadFilename,
   validateFileSignature,
   getTextbookStatusPresentation,
   normalizeTextbookPageText,
+  normalizeMathOperatorSpacing,
+  normalizeLessonContentText,
   escapeHtml,
   escapeAttribute,
   formatSafeSearchSnippet,

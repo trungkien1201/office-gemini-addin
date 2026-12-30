@@ -49,7 +49,9 @@ function runPreflightReadiness({ profile, items = [], db = null } = {}) {
 
     // Check SGK configured for textbook-based items
     if (item.sourcePolicy === "textbook" || (!tags.includes("TC") && subject !== "HĐTN" && subject !== "Thư viện")) {
-      const bookCfg = books[subject];
+      const bookCfg = books[subject]
+        || (subject === "TNXH" ? books["Tự nhiên và Xã hội"] : null)
+        || (subject === "Tự nhiên và Xã hội" ? books["TNXH"] : null);
       if (!bookCfg || !bookCfg.series) {
         itemIssues.push({
           code: "TEXTBOOK_NOT_CONFIGURED",
@@ -57,7 +59,7 @@ function runPreflightReadiness({ profile, items = [], db = null } = {}) {
           subject,
           message: `Chưa cấu hình bộ sách cho môn ${subject}.`
         });
-      } else if (db) {
+      } else if (db && typeof db.getTextbookByGradeSubjectSeries === "function") {
         // Query database to check if textbook exists and is indexed
         try {
           const tb = db.getTextbookByGradeSubjectSeries(profile.grade, subject, bookCfg.series, bookCfg.volume || 1);
@@ -69,7 +71,7 @@ function runPreflightReadiness({ profile, items = [], db = null } = {}) {
               message: `Không tìm thấy SGK ${subject} lớp ${profile.grade} bộ "${bookCfg.series}" trong kho tài liệu.`
             });
           } else {
-            if (tb.index_status !== "completed") {
+            if (tb.index_status !== "indexed" && tb.index_status !== "completed") {
               itemIssues.push({
                 code: "TEXTBOOK_INDEX_PENDING",
                 itemId: item.id,

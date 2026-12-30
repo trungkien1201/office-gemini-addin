@@ -1,0 +1,872 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'">
+  <meta charset="UTF-8" />
+  <meta http-equiv="X-UA-Compatible" content="IE=Edge" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Soạn Giáo Án AI | Office Gemini</title>
+  <script src="vstoTeacherBridge.js" type="text/javascript"></script>
+  <script type="text/javascript">
+    if (typeof Office !== "undefined") {
+      Office.initialize = function () {};
+      if (Office.onReady) {
+        Office.onReady(function () {});
+      }
+    }
+  </script>
+  <link rel="stylesheet" href="teacher.css?v=3.0" />
+</head>
+<body>
+  <!-- Top Navigation Header -->
+  <header class="teacher-header">
+    <div class="header-brand">
+      <span>📝 SOẠN GIÁO ÁN AI</span>
+      <span class="badge">Word DOCX</span>
+    </div>
+    <div class="header-status">
+      <span id="save-status-badge" class="status-pill status-saved">✓ Sẵn sàng</span>
+      <button id="btn-api-settings" class="btn btn-outline btn-sm">⚙️ Cấu hình AI</button>
+      <button type="button" id="btn-back-to-addin" class="btn btn-outline btn-sm">Quay lại Office</button>
+    </div>
+  </header>
+
+  <!-- Quick Status Bar & Cards -->
+  <div class="status-bar-container">
+    <div class="profile-selectors">
+      <div class="profile-item">
+        <label>Bộ sách:</label>
+        <select id="select-global-book-series" class="form-control form-control-sm">
+          <option value="ket-noi-tri-thuc">Kết nối tri thức với cuộc sống</option>
+          <option value="canh-dieu">Cánh Diều</option>
+          <option value="chan-troi-sang-tao">Chân trời sáng tạo</option>
+        </select>
+      </div>
+      <div class="profile-item">
+        <label>Lớp:</label>
+        <select id="select-global-grade" class="form-control form-control-sm">
+          <option value="1">Lớp 1</option>
+          <option value="2">Lớp 2</option>
+          <option value="3" selected>Lớp 3</option>
+          <option value="4">Lớp 4</option>
+          <option value="5">Lớp 5</option>
+        </select>
+      </div>
+    </div>
+
+    <!-- 3 Quick Cards -->
+    <div class="quick-cards-grid">
+      <div class="quick-card" id="card-quick-sgk" title="Bấm để xem Thư viện SGK">
+        <span class="card-icon">📚</span>
+        <div class="card-info">
+          <span class="card-title">Thư viện SGK</span>
+          <span class="card-value" id="quick-sgk-val">Đang tải...</span>
+        </div>
+      </div>
+      <div class="quick-card" id="card-quick-templates" title="Bấm để xem Mẫu giáo án Word">
+        <span class="card-icon">📄</span>
+        <div class="card-info">
+          <span class="card-title">Mẫu giáo án</span>
+          <span class="card-value" id="quick-tpl-val">Đang tải...</span>
+        </div>
+      </div>
+      <div class="quick-card" id="card-quick-schedule" title="Bấm để xem Kế hoạch dạy học">
+        <span class="card-icon">📅</span>
+        <div class="card-info">
+          <span class="card-title">Kế hoạch tuần</span>
+          <span class="card-value" id="quick-sch-val">Chưa nạp</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 5-Step / Tab Process Bar -->
+  <nav class="step-nav">
+    <button class="step-item active" data-tab="tab-sgk" id="nav-step-1">
+      <span class="step-num">1</span>
+      <span>📚 Thư viện SGK</span>
+    </button>
+    <span class="step-arrow">→</span>
+    <button class="step-item" data-tab="tab-templates" id="nav-step-2">
+      <span class="step-num">2</span>
+      <span>📄 Mẫu giáo án</span>
+    </button>
+    <span class="step-arrow">→</span>
+    <button class="step-item" data-tab="tab-schedule" id="nav-step-3">
+      <span class="step-num">3</span>
+      <span>📅 Kế hoạch dạy học</span>
+    </button>
+    <span class="step-arrow">→</span>
+    <button class="step-item" data-tab="tab-generate" id="nav-step-4">
+      <span class="step-num">4</span>
+      <span>✨ Soạn giáo án</span>
+    </button>
+    <span class="step-arrow">→</span>
+    <button class="step-item" data-tab="tab-preview" id="nav-step-5">
+      <span class="step-num">5</span>
+      <span>👁 Xem &amp; Xuất Word</span>
+    </button>
+  </nav>
+
+  <!-- Main Content Stage -->
+  <main class="center-stage">
+    <!-- ==================== TAB 1: THƯ VIỆN SGK ==================== -->
+    <section class="stage-card tab-view active" id="view-tab-sgk">
+      <div class="section-header-row">
+        <div>
+          <h2>📚 Thư viện Sách giáo khoa</h2>
+          <p class="section-subtitle">Kho ngữ liệu số đối chiếu chính xác từng trang học liệu trước khi soạn bài.</p>
+        </div>
+        <div class="action-buttons">
+          <button id="btn-open-upload-sgk" class="btn btn-primary btn-sm">+ Tải SGK PDF</button>
+          <button id="btn-add-book-series" class="btn btn-outline btn-sm">+ Thêm bộ sách</button>
+        </div>
+      </div>
+
+      <div class="filter-toolbar">
+        <div class="filter-group">
+          <label>Bộ sách:</label>
+          <select id="filter-sgk-series" class="form-control form-control-sm"></select>
+        </div>
+        <div class="filter-group">
+          <label>Lớp:</label>
+          <select id="filter-sgk-grade" class="form-control form-control-sm">
+            <option value="">Tất cả</option>
+            <option value="1">Lớp 1</option>
+            <option value="2">Lớp 2</option>
+            <option value="3" selected>Lớp 3</option>
+            <option value="4">Lớp 4</option>
+            <option value="5">Lớp 5</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Bảng danh sách SGK -->
+      <div class="table-responsive">
+        <table class="app-table" id="table-sgk-list">
+          <thead>
+            <tr>
+              <th>Môn học</th>
+              <th>Tập</th>
+              <th>Tên sách</th>
+              <th>Số trang</th>
+              <th>Trạng thái</th>
+              <th style="text-align: right;">Thao tác</th>
+            </tr>
+          </thead>
+          <tbody id="tbody-sgk-list">
+            <tr>
+              <td colspan="6" class="text-center text-muted">Đang tải dữ liệu thư viện SGK...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: MẪU GIÁO ÁN THEO MÔN ==================== -->
+    <section class="stage-card tab-view" id="view-tab-templates" style="display: none;">
+      <div class="section-header-row">
+        <div>
+          <h2>📄 Mẫu Giáo Án Theo Từng Môn</h2>
+          <p class="section-subtitle">Tải mẫu Word một lần. AI sẽ học cách chia bảng GV | HS và bảo toàn định dạng font, margin.</p>
+        </div>
+        <div class="action-buttons">
+          <button id="btn-open-upload-template" class="btn btn-primary btn-sm">+ Tải mẫu Word mới</button>
+          <button id="btn-load-sample-templates" class="btn btn-outline btn-sm" style="border-color: #10b981; color: #34d399;" title="Nạp bộ 8 mẫu giáo án Word chuẩn Tiểu học Thu Trang">🧪 Nạp 8 mẫu Thu Trang</button>
+        </div>
+      </div>
+
+      <!-- Bảng danh sách Mẫu giáo án -->
+      <div class="table-responsive">
+        <table class="app-table" id="table-templates-list">
+          <thead>
+            <tr>
+              <th>Môn học</th>
+              <th>Tên mẫu Word</th>
+              <th>Cấu trúc nhận diện</th>
+              <th>Mặc định</th>
+              <th style="text-align: right;">Thao tác</th>
+            </tr>
+          </thead>
+          <tbody id="tbody-templates-list">
+            <tr>
+              <td colspan="5" class="text-center text-muted">Đang tải danh sách mẫu giáo án...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: KẾ HOẠCH DẠY HỌC TUẦN ==================== -->
+    <section class="stage-card tab-view" id="view-tab-schedule" style="display: none;">
+      <div class="section-header-row">
+        <div>
+          <h2>📅 Kế Hoạch Dạy Học Tuần</h2>
+          <p class="section-subtitle">Tải file Kế hoạch tuần (Word .docx hoặc .pdf) để AI tự động trích xuất lịch dạy.</p>
+        </div>
+        <div class="action-buttons">
+          <button id="btn-load-sample-schedule" class="btn btn-outline btn-sm" style="border-color: #3b82f6; color: #60a5fa;" title="DỮ LIỆU DEMO - Dùng dữ liệu mẫu có sẵn để kiểm tra giao diện. Không đọc file bằng AI.">🧪 Nạp dữ liệu demo Tuần 1</button>
+        </div>
+      </div>
+
+      <!-- Vùng Kéo Thả File -->
+      <div class="dropzone" id="schedule-dropzone">
+        <input type="file" id="input-schedule-file" accept=".docx,.pdf" style="display:none;" />
+        <div class="dropzone-icon">📥</div>
+        <div style="font-weight: 600; font-size: 16px;">Kéo thả tệp Kế hoạch tuần (.docx, .pdf) vào đây</div>
+        <div style="color: var(--text-muted); font-size: 13px; margin-top: 6px;">hoặc bấm để chọn tệp từ máy tính</div>
+      </div>
+
+      <!-- Thông tin kế hoạch hiện tại -->
+      <div id="schedule-info-box" class="info-banner" style="display: none; margin-top: 16px;">
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+          <div>
+            <h4 id="schedule-title-text" style="font-size: 14px; margin-bottom: 2px;">KẾ HOẠCH DẠY HỌC</h4>
+            <div id="schedule-meta-text" style="font-size: 12px; color: var(--text-muted);">Chưa có thông tin thời khóa biểu.</div>
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center;">
+            <button id="btn-parse-schedule" class="btn btn-outline btn-sm" style="border-color: #3b82f6; color: #60a5fa; display: none;">⚡ Đọc kế hoạch</button>
+            <button id="btn-goto-generate" class="btn btn-primary btn-sm">Xem danh sách tiết &amp; Soạn bài →</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Cấu hình Giáo viên Bộ môn (Tiết phụ - Môn chuyên biệt: Có nút thêm/xóa môn) -->
+      <div id="specialist-teachers-card" style="margin-top: 16px; background: rgba(15, 23, 42, 0.7); border: 1px solid #334155; border-radius: 8px; padding: 14px 16px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span style="font-size: 16px;">👥</span>
+            <strong style="font-size: 14px; color: #f1f5f9;">Phân công Giáo viên Bộ môn (Tiết phụ - Môn chuyên biệt)</strong>
+            <span class="badge" style="background: rgba(59, 130, 246, 0.2); color: #60a5fa; font-size: 11px; padding: 2px 6px;">Không soạn AI, chỉ ghi mẫu</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <span style="font-size: 12px; color: #94a3b8;">Tự động ghi vào đầu tiết: ([Tên] soạn giảng)</span>
+            <button type="button" id="btn-add-specialist-subject" class="btn btn-sm" style="background: #2563eb; color: #fff; font-size: 12px; font-weight: 600; padding: 4px 12px; border-radius: 4px; border: none; cursor: pointer;">
+              ＋ Thêm môn
+            </button>
+          </div>
+        </div>
+        <div id="specialist-teachers-list" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px;">
+          <!-- Danh sách môn và giáo viên được tạo động từ TeacherState.specialistTeachers -->
+        </div>
+      </div>
+
+      <!-- V2: Soạn cả tuần tự động trọn gói -->
+      <div id="v2-week-orchestration-card" style="margin-top: 16px; background: linear-gradient(135deg, rgba(30, 58, 138, 0.4), rgba(15, 23, 42, 0.8)); border: 1px solid #3b82f6; border-radius: 8px; padding: 16px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
+          <div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="badge" style="background: #2563eb; color: #fff; font-weight: 700; padding: 2px 8px; border-radius: 4px;">CHẾ ĐỘ V2</span>
+              <h3 style="margin: 0; font-size: 16px; color: #f8fafc;">Tự Động Soạn Cả Tuần 1 Chạm (AI → Word / ZIP)</h3>
+            </div>
+            <p style="margin: 4px 0 0 0; font-size: 13px; color: #94a3b8;">
+              Hỗ trợ báo bài tuần cả <strong>.docx</strong> và <strong>.pdf</strong>: tự động bỏ qua tiết GVBM, soạn giáo án tuần tự bằng AI thật và tự chèn thẳng vào tài liệu Word khi mở trong Add-in.
+            </p>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button id="btn-run-week-v2" class="btn btn-primary" style="background: #2563eb; font-weight: 700; padding: 8px 18px;">
+              🚀 Soạn cả tuần
+            </button>
+            <button id="btn-cancel-week-v2" class="btn btn-outline" style="display: none; border-color: #ef4444; color: #f87171;">
+              ⏹ Dừng soạn
+            </button>
+            <button id="btn-download-week-v2-zip" class="btn btn-success" style="display: none; padding: 8px 18px; font-weight: 700;">
+              ⬇ Tải trọn bộ ZIP tuần
+            </button>
+          </div>
+        </div>
+
+        <div id="v2-word-host-badge" style="margin-top: 10px; font-size: 12px; padding: 8px 12px; border-radius: 6px; background: rgba(59, 130, 246, 0.12); border: 1px solid #3b82f6; color: #93c5fd;">
+          🌐 Đang mở trên trình duyệt — Soạn xong sẽ đóng gói file Word/ZIP để tải về
+        </div>
+
+        <!-- Realtime V2 Progress Display -->
+        <div id="v2-progress-box" style="display: none; margin-top: 14px; background: rgba(15, 23, 42, 0.8); border: 1px solid #334155; border-radius: 6px; padding: 12px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+            <span id="v2-stage-text" style="font-weight: 600; color: #38bdf8;">Đang khởi tạo...</span>
+            <span id="v2-percent-text" style="font-weight: 700; color: #e2e8f0;">0%</span>
+          </div>
+          <div class="progress-bar-wrap" style="height: 8px; background: #334155; border-radius: 4px; overflow: hidden;">
+            <div id="v2-progress-bar" style="height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #22c55e); transition: width 0.3s ease;"></div>
+          </div>
+          <div id="v2-log-text" style="font-size: 12px; color: #94a3b8; margin-top: 6px;"></div>
+          <div id="v2-items-feed" style="display: none; margin-top: 10px; max-height: 220px; overflow-y: auto; border-top: 1px solid #334155; padding-top: 8px; font-size: 12px; flex-direction: column; gap: 4px;"></div>
+        </div>
+
+        <!-- V2 Results & Grouped Issues Banner -->
+        <div id="v2-result-summary" style="display: none; margin-top: 14px; background: rgba(15, 23, 42, 0.9); border: 1px solid #10b981; border-radius: 6px; padding: 12px;">
+          <div id="v2-result-text" style="font-size: 14px; color: #34d399; font-weight: 600;"></div>
+          <div id="v2-issues-container" style="display: none; margin-top: 10px;">
+            <div style="font-size: 13px; color: #fbbf24; font-weight: 600; margin-bottom: 6px;">Cần xác nhận thông tin:</div>
+            <table class="app-table" id="table-v2-issues" style="font-size: 12px;">
+              <thead>
+                <tr>
+                  <th>Tiết</th>
+                  <th>Môn học</th>
+                  <th>Tên bài</th>
+                  <th>Vấn đề</th>
+                  <th>Lựa chọn</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-v2-issues"></tbody>
+            </table>
+            <button id="btn-submit-v2-decisions" class="btn btn-outline btn-sm" style="margin-top: 8px; border-color: #fbbf24; color: #fbbf24;">
+              Xác nhận &amp; Tiếp tục
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: DUYỆT TIẾT & SOẠN GIÁO ÁN ==================== -->
+    <section class="stage-card tab-view" id="view-tab-generate" style="display: none;">
+      <div class="section-header-row">
+        <div>
+          <h2>✨ Bảng Duyệt Tiết &amp; Soạn Giáo Án</h2>
+          <p class="section-subtitle">Kiểm tra thông tin từng tiết học. Tiết "GVBM dạy" được tự động bỏ chọn.</p>
+        </div>
+        <div class="action-buttons" style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+          <div style="display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--text-muted);">
+            <span>Thời lượng:</span>
+            <select id="select-default-duration" class="form-control form-control-sm" style="width: 85px;">
+              <option value="35" selected>35 phút</option>
+              <option value="40">40 phút</option>
+              <option value="45">45 phút</option>
+            </select>
+          </div>
+          <button id="btn-select-all-items" class="btn btn-outline btn-sm">Chọn tất cả</button>
+          <button id="btn-deselect-all-items" class="btn btn-outline btn-sm">Bỏ chọn</button>
+          <button id="btn-resolve-schedule-lessons" class="btn btn-outline btn-sm" style="border-color: #10b981; color: #34d399;">🎯 Khớp bài SGK tự động</button>
+          <button id="btn-run-generate-plan" class="btn btn-primary" style="padding: 6px 16px; font-weight: 700;">
+            ✨ SOẠN TOÀN BỘ GIÁO ÁN (<span id="count-selected-items">0</span> bài)
+          </button>
+        </div>
+      </div>
+
+      <!-- Word Direct Integration Mode Notice -->
+      <div id="word-direct-mode-banner" class="mode-tip-banner" style="display: flex; align-items: center; justify-content: space-between; background: rgba(2, 132, 199, 0.12); border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 6px; padding: 8px 12px; margin-bottom: 10px; font-size: 12px; color: #bae6fd;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <span style="font-size: 16px;">📄</span>
+          <span><strong>Chế độ Word Add-in:</strong> Tự động soạn tuần tự từ Thứ Hai đến Thứ Sáu và chèn trực tiếp vào trang Word đang mở (không cần tạo file mới).</span>
+        </div>
+        <span class="badge-status badge-success" style="font-size: 11px;">Tự động ngắt trang</span>
+      </div>
+
+      <!-- Realtime Generation Progress Banner -->
+      <div id="generation-progress-box" class="progress-banner" style="display: none;">
+        <div style="display: flex; justify-content: space-between; margin-bottom: 8px;">
+          <span id="gen-progress-status-text" style="font-weight: 600;">Đang soạn giáo án...</span>
+          <span id="gen-progress-percent">0%</span>
+        </div>
+        <div class="progress-bar-wrap">
+          <div id="gen-progress-bar" class="progress-bar-fill" style="width: 0%;"></div>
+        </div>
+        <div id="gen-progress-item-log" style="font-size: 12px; color: var(--text-muted); margin-top: 6px;"></div>
+      </div>
+
+      <!-- Bảng Preview các tiết học -->
+      <div class="table-responsive" style="margin-top: 12px;">
+        <table class="app-table preview-table" id="table-schedule-preview">
+          <thead>
+            <tr>
+              <th style="width: 40px; text-align: center;">☑</th>
+              <th style="width: 60px;">Thứ</th>
+              <th style="width: 50px;">Tiết</th>
+              <th style="width: 100px;">Môn</th>
+              <th>Tên bài dạy</th>
+              <th style="width: 70px;">Tiết bài</th>
+              <th style="width: 90px;">SGK</th>
+              <th style="width: 90px;">Mẫu Word</th>
+              <th>Điều chỉnh</th>
+              <th style="width: 130px; text-align: center;">Giáo án AI</th>
+            </tr>
+          </thead>
+          <tbody id="tbody-schedule-items">
+            <tr>
+              <td colspan="10" class="text-center text-muted">Chưa có kế hoạch dạy học. Vui lòng nạp kế hoạch tuần ở Bước 3.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 5: XEM TRƯỚC & XUẤT WORD ==================== -->
+    <section class="stage-card tab-view" id="view-tab-preview" style="display: none;">
+      <div class="section-header-row">
+        <div>
+          <h2>👁 Xem Trước &amp; Xuất Word</h2>
+          <p class="section-subtitle">Kiểm tra kết quả soạn thảo của từng môn và xuất file Word DOCX theo mẫu chuẩn.</p>
+        </div>
+        <div class="action-buttons">
+          <button id="btn-export-current-docx" class="btn btn-outline btn-sm" disabled>📄 Xuất Word (.docx)</button>
+          <button id="btn-insert-current-word" class="btn btn-primary btn-sm" disabled style="background: #0284c7; border-color: #0284c7;" title="Chèn trực tiếp giáo án bài này vào tài liệu Word đang mở">📥 Chèn vào Word</button>
+          <button id="btn-export-week-zip" class="btn btn-success btn-sm" disabled title="Sẽ được kích hoạt ở Phase Xuất Word DOCX" style="opacity: 0.6; cursor: not-allowed;">📦 Tải toàn bộ tuần (.zip) <span class="badge" style="background: rgba(255,255,255,0.2); font-size: 10px; margin-left: 4px; padding: 2px 4px; border-radius: 3px;">Sắp có</span></button>
+        </div>
+      </div>
+
+      <div class="preview-layout-grid">
+        <!-- Danh sách bài đã soạn -->
+        <div class="preview-sidebar">
+          <h4 style="font-size: 13px; margin-bottom: 8px; color: #94a3b8;">DANH SÁCH BÀI ĐÃ SOẠN</h4>
+          <ul class="lesson-cards-list" id="list-generated-lessons">
+            <li class="text-muted" style="font-size: 12px; padding: 10px;">Chưa có bài nào được soạn xong.</li>
+          </ul>
+        </div>
+
+        <!-- Khung xem trước nội dung giáo án -->
+        <div class="preview-content-card" id="lesson-preview-display">
+          <div class="empty-state-notice">
+            <span>Chọn một bài học từ danh sách bên trái để xem trước nội dung chi tiết.</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bảng Thẩm định & Xuất trọn bộ giáo án tuần -->
+      <div class="week-export-section" style="margin-top: 24px; background: rgba(30, 41, 59, 0.5); border: 1px solid var(--border-color); border-radius: 8px; padding: 16px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px;">
+          <div>
+            <h3 style="font-size: 15px; font-weight: 600; color: #f8fafc; margin: 0;">📦 Xuất trọn bộ giáo án tuần (Word ZIP)</h3>
+            <p style="font-size: 12px; color: var(--text-muted); margin: 4px 0 0 0;">Thẩm định chất lượng từng tiết, bổ sung file Word còn thiếu và tải toàn bộ giáo án chuẩn nộp tổ chuyên môn.</p>
+          </div>
+          <div class="action-buttons" style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button id="btn-check-week-readiness" class="btn btn-outline btn-sm">🔍 Kiểm tra giáo án tuần</button>
+            <button id="btn-render-missing-words" class="btn btn-outline btn-sm" style="border-color: #3b82f6; color: #60a5fa;">📄 Tạo các Word còn thiếu</button>
+            <button id="btn-create-week-zip" class="btn btn-primary btn-sm">📦 Tạo bộ giáo án tuần</button>
+            <button id="btn-download-week-zip" class="btn btn-success btn-sm" style="display: none;">⬇ Tải ZIP</button>
+          </div>
+        </div>
+
+        <!-- Weekly Readiness Summary Badges -->
+        <div id="week-readiness-summary-bar" style="display: flex; gap: 16px; font-size: 12px; margin-bottom: 12px; padding: 8px 12px; background: rgba(15, 23, 42, 0.6); border-radius: 6px; flex-wrap: wrap;">
+          <span>Tổng số: <strong id="readiness-total-count">0</strong> tiết</span>
+          <span style="color: #34d399;">Sẵn sàng: <strong id="readiness-ready-count">0</strong></span>
+          <span style="color: #94a3b8;">GVBM (bỏ qua): <strong id="readiness-skipped-count">0</strong></span>
+          <span style="color: #f87171;">Chưa sẵn sàng: <strong id="readiness-blocked-count">0</strong></span>
+        </div>
+
+        <!-- Progress Box for Bulk Rendering / ZIP Export -->
+        <div id="week-export-progress-box" class="progress-banner" style="display: none; margin-bottom: 12px;">
+          <div style="display: flex; justify-content: space-between; margin-bottom: 6px;">
+            <span id="week-export-progress-text" style="font-weight: 600; font-size: 12px;">Đang xử lý...</span>
+            <span id="week-export-progress-percent" style="font-size: 12px;">0%</span>
+          </div>
+          <div class="progress-bar-wrap">
+            <div id="week-export-progress-bar" class="progress-bar-fill" style="width: 0%;"></div>
+          </div>
+        </div>
+
+        <!-- Readiness Table -->
+        <div class="table-responsive" style="max-height: 320px; overflow-y: auto;">
+          <table class="app-table" id="table-week-readiness">
+            <thead>
+              <tr>
+                <th style="width: 80px;">Tiết</th>
+                <th style="width: 110px;">Môn</th>
+                <th>Bài</th>
+                <th style="width: 140px;">Nội dung AI</th>
+                <th style="width: 130px;">Word</th>
+                <th style="width: 180px;">Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-week-readiness">
+              <tr>
+                <td colspan="6" class="text-center text-muted">Nhấn "Kiểm tra giáo án tuần" để thẩm định danh sách tiết học.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== MODAL: TẢI SGK ==================== -->
+  <div id="modal-upload-sgk" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width: 480px;">
+      <div class="modal-header">
+        <h3>+ Tải Sách Giáo Khoa PDF</h3>
+        <button class="btn-close" onclick="closeModal('modal-upload-sgk')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label>Bộ sách *</label>
+          <select id="modal-sgk-series" class="form-control"></select>
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+          <div class="form-row">
+            <label>Khối lớp *</label>
+            <select id="modal-sgk-grade" class="form-control">
+              <option value="1">Lớp 1</option>
+              <option value="2">Lớp 2</option>
+              <option value="3" selected>Lớp 3</option>
+              <option value="4">Lớp 4</option>
+              <option value="5">Lớp 5</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Môn học *</label>
+            <input type="text" id="modal-sgk-subject" class="form-control" placeholder="Toán, Tiếng Việt..." />
+          </div>
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+          <div class="form-row">
+            <label>Tập (Tùy chọn)</label>
+            <select id="modal-sgk-volume" class="form-control">
+              <option value="">Không chia tập</option>
+              <option value="1">Tập 1</option>
+              <option value="2">Tập 2</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>Năm xuất bản</label>
+            <input type="number" id="modal-sgk-year" class="form-control" value="2023" />
+          </div>
+        </div>
+        <div class="form-row">
+          <label>Tên sách</label>
+          <input type="text" id="modal-sgk-title" class="form-control" placeholder="Ví dụ: Tiếng Việt 3 - Tập 1" />
+        </div>
+        <div class="form-row">
+          <label>Tệp PDF SGK *</label>
+          <input type="file" id="modal-sgk-file" accept=".pdf" class="form-control" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline btn-sm" onclick="closeModal('modal-upload-sgk')">Hủy</button>
+        <button id="btn-submit-upload-sgk" class="btn btn-primary btn-sm">Tải lên &amp; Lưu</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: TẢI MẪU WORD ==================== -->
+  <div id="modal-upload-template" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width: 480px;">
+      <div class="modal-header">
+        <h3>+ Tải Mẫu Giáo Án Word</h3>
+        <button class="btn-close" onclick="closeModal('modal-upload-template')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label>Môn học *</label>
+          <input type="text" id="modal-tpl-subject" class="form-control" placeholder="Toán, Tiếng Việt, TNXH..." />
+        </div>
+        <div class="form-row">
+          <label>Tên gọi mẫu Word</label>
+          <input type="text" id="modal-tpl-name" class="form-control" placeholder="Ví dụ: Mẫu chuẩn 2 cột GV - HS" />
+        </div>
+        <div class="form-row">
+          <label>Tệp Word DOCX *</label>
+          <input type="file" id="modal-tpl-file" accept=".docx" class="form-control" />
+        </div>
+        <p style="font-size: 12px; color: var(--text-muted); margin-top: 8px;">
+          Hệ thống sẽ lưu mẫu Word. Việc phân tích cấu trúc cột và vùng dữ liệu chuyên sâu sẽ do Template Engine thực hiện.
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline btn-sm" onclick="closeModal('modal-upload-template')">Hủy</button>
+        <button id="btn-submit-upload-template" class="btn btn-primary btn-sm">Tải lên &amp; Lưu mẫu</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: CẤU HÌNH AI ==================== -->
+  <div id="modal-api-settings" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width: 460px;">
+      <div class="modal-header">
+        <h3>⚙️ Cấu hình Nhà cung cấp AI</h3>
+        <button class="btn-close" onclick="closeModal('modal-api-settings')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label>Nguồn AI</label>
+          <select id="setting-provider" class="form-control">
+            <option value="9router">9router / OpenAI-Compatible (Khuyên dùng)</option>
+            <option value="google">Google Gemini API</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label>API Key</label>
+          <input type="password" id="setting-api-key" class="form-control" placeholder="Nhập API Key..." />
+        </div>
+        <div class="form-row">
+          <label>Model</label>
+          <input type="text" id="setting-model" class="form-control" value="ag/gemini-3.8-flash-high" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline btn-sm" onclick="closeModal('modal-api-settings')">Đóng</button>
+        <button id="btn-save-api-settings" class="btn btn-primary btn-sm">Lưu cấu hình</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: THÊM BỘ SÁCH ==================== -->
+  <div id="modal-add-book-series" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width: 440px;">
+      <div class="modal-header">
+        <h3>+ Thêm Bộ Sách Giáo Khoa</h3>
+        <button class="btn-close" onclick="closeModal('modal-add-book-series')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label>Tên bộ sách *</label>
+          <input type="text" id="modal-series-name" class="form-control" placeholder="Ví dụ: Cùng khám phá" />
+        </div>
+        <div class="form-row">
+          <label>Mã định danh (Slug) *</label>
+          <input type="text" id="modal-series-slug" class="form-control" placeholder="cung-kham-pha" />
+          <small style="color: var(--text-muted); font-size: 11px;">Mã không dấu, viết thường, ngăn cách bằng gạch ngang.</small>
+        </div>
+        <div class="form-row">
+          <label>Nhà xuất bản</label>
+          <input type="text" id="modal-series-publisher" class="form-control" placeholder="Ví dụ: NXB Giáo dục Việt Nam" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline btn-sm" onclick="closeModal('modal-add-book-series')">Hủy</button>
+        <button id="btn-submit-add-series" class="btn btn-primary btn-sm">Thêm bộ sách</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: XEM CÁC TRANG SGK ==================== -->
+  <div id="modal-view-textbook-pages" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width: 720px; max-height: 85vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <h3 id="modal-textbook-pages-title">📖 Các trang sách giáo khoa</h3>
+        <button class="btn-close" onclick="closeModal('modal-view-textbook-pages')">&times;</button>
+      </div>
+      <div class="modal-body" style="overflow-y: auto; flex: 1;">
+        <div style="display: flex; gap: 8px; margin-bottom: 12px;">
+          <input type="text" id="input-search-textbook-pages" class="form-control" placeholder="Tìm từ khóa trong nội dung sách..." />
+          <button id="btn-search-textbook-pages" class="btn btn-outline btn-sm">Tìm kiếm</button>
+          <button id="btn-clear-search-pages" class="btn btn-outline btn-sm">Xem tất cả</button>
+        </div>
+        <div id="textbook-pages-list">
+          <!-- Danh sách trang -->
+        </div>
+        <div id="textbook-pages-pagination" style="display: flex; justify-content: space-between; align-items: center; margin-top: 12px;">
+          <button id="btn-prev-textbook-page" class="btn btn-outline btn-sm">← Trang trước</button>
+          <span id="textbook-pages-counter" style="font-size: 13px; color: var(--text-muted);"></span>
+          <button id="btn-next-textbook-page" class="btn btn-outline btn-sm">Trang sau →</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline btn-sm" onclick="closeModal('modal-view-textbook-pages')">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: QUẢN LÝ DANH MỤC BÀI HỌC (LESSON CATALOG) ==================== -->
+  <div id="modal-lesson-catalog" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width: 860px; max-height: 85vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <h3 id="modal-catalog-title">📑 Danh mục bài học Sách giáo khoa</h3>
+        <button class="btn-close" onclick="closeModal('modal-lesson-catalog')">&times;</button>
+      </div>
+      <div class="modal-body" style="overflow-y: auto; flex: 1;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 8px; flex-wrap: wrap;">
+          <div style="display: flex; gap: 8px;">
+            <button id="btn-catalog-build-auto" class="btn btn-primary btn-sm">🔍 Phân tích danh sách bài</button>
+            <button id="btn-toggle-add-catalog-form" class="btn btn-outline btn-sm">+ Thêm bài thủ công</button>
+          </div>
+          <div id="catalog-summary-info" style="font-size: 13px; color: var(--text-muted);">0 bài học</div>
+        </div>
+
+        <!-- Khung thêm bài thủ công (mặc định ẩn) -->
+        <div id="box-add-catalog-lesson" style="display: none; background: rgba(255,255,255,0.05); padding: 12px; border-radius: 6px; margin-bottom: 12px; border: 1px solid var(--border-color);">
+          <h4 style="font-size: 13px; margin-bottom: 8px;">Thêm bài học vào danh mục</h4>
+          <div style="display: grid; grid-template-columns: 1fr 2fr; gap: 8px; margin-bottom: 8px;">
+            <div>
+              <label style="font-size: 12px;">Số thứ tự bài (VD: 1, 2)</label>
+              <input type="number" id="input-catalog-lesson-num" class="form-control form-control-sm" placeholder="1" />
+            </div>
+            <div>
+              <label style="font-size: 12px;">Tên bài học *</label>
+              <input type="text" id="input-catalog-lesson-title" class="form-control form-control-sm" placeholder="Tên bài học..." />
+            </div>
+          </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 8px;">
+            <div>
+              <label style="font-size: 12px;">Trang PDF bắt đầu *</label>
+              <input type="number" id="input-catalog-start-page" class="form-control form-control-sm" placeholder="1" />
+            </div>
+            <div>
+              <label style="font-size: 12px;">Trang PDF kết thúc *</label>
+              <input type="number" id="input-catalog-end-page" class="form-control form-control-sm" placeholder="5" />
+            </div>
+            <div>
+              <label style="font-size: 12px;">Chủ đề (Tùy chọn)</label>
+              <input type="text" id="input-catalog-unit-title" class="form-control form-control-sm" placeholder="Chủ đề..." />
+            </div>
+          </div>
+          <div style="display: flex; justify-content: flex-end; gap: 8px;">
+            <button id="btn-cancel-add-catalog" class="btn btn-outline btn-sm">Hủy</button>
+            <button id="btn-submit-add-catalog" class="btn btn-primary btn-sm">Lưu bài học</button>
+          </div>
+        </div>
+
+        <!-- Bảng danh sách bài học trong Catalog -->
+        <div class="table-responsive">
+          <table class="app-table" id="table-catalog-lessons-list">
+            <thead>
+              <tr>
+                <th style="width: 50px;">Số</th>
+                <th>Tên bài học</th>
+                <th>Chủ đề</th>
+                <th style="width: 110px;">Trang PDF</th>
+                <th style="width: 90px;">Độ tin cậy</th>
+                <th style="width: 100px;">Trạng thái</th>
+                <th style="text-align: right; width: 140px;">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-catalog-lessons-list">
+              <tr>
+                <td colspan="7" class="text-center text-muted">Chưa có bài học nào trong danh mục. Bấm [Phân tích danh sách bài] để tự động bóc tách từ SGK.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline btn-sm" onclick="closeModal('modal-lesson-catalog')">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: XEM CHI TIẾT GIÁO ÁN ==================== -->
+  <div id="modal-view-lesson-plan" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width: 860px; max-height: 85vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <h3 id="modal-lesson-plan-title">📄 Kế Hoạch Bài Dạy</h3>
+        <button class="btn-close" onclick="closeModal('modal-view-lesson-plan')">&times;</button>
+      </div>
+      <div class="modal-body" style="overflow-y: auto; flex: 1;" id="modal-lesson-plan-body">
+        <!-- Nội dung giáo án -->
+      </div>
+      <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center;">
+        <div style="display: flex; gap: 8px;">
+          <button id="modal-btn-export-word" class="btn btn-outline btn-sm">📄 Xuất Word (.docx)</button>
+          <button id="modal-btn-insert-word" class="btn btn-primary btn-sm" style="background: #0284c7; border-color: #0284c7;" title="Chèn trực tiếp giáo án vào văn bản Word đang mở">📥 Chèn vào Word đang mở</button>
+        </div>
+        <button class="btn btn-outline btn-sm" onclick="closeModal('modal-view-lesson-plan')">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: CẤU HÌNH MAPPING MẪU GIÁO ÁN ==================== -->
+  <div id="modal-template-mapping" class="modal" style="display: none;">
+    <div class="modal-content" style="max-width: 820px; max-height: 85vh; display: flex; flex-direction: column;">
+      <div class="modal-header">
+        <h3 id="modal-mapping-title">📋 Cấu Hình Ánh Xạ Mẫu Word</h3>
+        <button class="btn-close" onclick="closeModal('modal-template-mapping')">&times;</button>
+      </div>
+      <div class="modal-body" style="overflow-y: auto; flex: 1;" id="modal-mapping-body">
+        <div id="mapping-summary-banner" class="info-banner" style="margin-bottom: 16px;"></div>
+
+        <div class="form-section">
+          <h4 style="font-size: 14px; margin-bottom: 8px; color: var(--text-heading); font-weight: 600;">1. Bảng Hoạt Động Dạy Học (Tiến trình GV | HS)</h4>
+          <div style="margin-bottom: 12px;">
+            <label style="font-size: 12px; font-weight: 600;">Chọn bảng hoạt động *</label>
+            <select id="select-mapping-table" class="form-control form-control-sm"></select>
+          </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+            <div>
+              <label style="font-size: 12px; font-weight: 600;">Cột Giáo viên (GV) *</label>
+              <select id="select-mapping-gv-col" class="form-control form-control-sm"></select>
+            </div>
+            <div>
+              <label style="font-size: 12px; font-weight: 600;">Cột Học sinh (HS) *</label>
+              <select id="select-mapping-hs-col" class="form-control form-control-sm"></select>
+            </div>
+          </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+            <div>
+              <label style="font-size: 12px;">Cột Tiến trình / Hoạt động (Tùy chọn)</label>
+              <select id="select-mapping-phase-col" class="form-control form-control-sm"></select>
+            </div>
+            <div>
+              <label style="font-size: 12px;">Cột Sản phẩm dự kiến (Tùy chọn)</label>
+              <select id="select-mapping-product-col" class="form-control form-control-sm"></select>
+            </div>
+          </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
+            <div>
+              <label style="font-size: 12px;">Hàng tiêu đề bảng</label>
+              <select id="select-mapping-header-row" class="form-control form-control-sm"></select>
+            </div>
+            <div>
+              <label style="font-size: 12px;">Hàng mẫu nội dung hoạt động (Prototype Row)</label>
+              <select id="select-mapping-proto-row" class="form-control form-control-sm"></select>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-section" style="margin-top: 16px; border-top: 1px solid var(--border-color); padding-top: 12px;">
+          <h4 style="font-size: 14px; margin-bottom: 8px; color: var(--text-heading); font-weight: 600;">2. Vị Trí Tiêu Đề &amp; Các Mục Nhận Diện Được</h4>
+          <div id="mapping-sections-info" style="font-size: 13px; line-height: 1.6;"></div>
+        </div>
+      </div>
+      <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center;">
+        <div id="mapping-save-status" style="font-size: 12px; color: var(--text-muted);"></div>
+        <div style="display: flex; gap: 8px;">
+          <button class="btn btn-outline btn-sm" onclick="closeModal('modal-template-mapping')">Đóng</button>
+          <button id="btn-save-template-mapping" class="btn btn-primary btn-sm">💾 Lưu mapping</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: SỬA BÀI HỌC DANH MỤC (EDIT CATALOG LESSON) ==================== -->
+  <div id="modal-edit-catalog-lesson" class="modal" style="display: none; z-index: 1040;">
+    <div class="modal-content" style="max-width: 440px;">
+      <div class="modal-header">
+        <h3>✏ Chỉnh Sửa Bài Học Danh Mục</h3>
+        <button class="btn-close" onclick="closeModal('modal-edit-catalog-lesson')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="edit-catalog-lesson-id" value="" />
+        <div class="form-row">
+          <label>Tên bài học *</label>
+          <input type="text" id="edit-catalog-lesson-title" class="form-control" placeholder="Nhập tên bài học..." />
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+          <div class="form-row">
+            <label>Trang PDF bắt đầu *</label>
+            <input type="number" id="edit-catalog-start-page" class="form-control" min="1" />
+          </div>
+          <div class="form-row">
+            <label>Trang PDF kết thúc *</label>
+            <input type="number" id="edit-catalog-end-page" class="form-control" min="1" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline btn-sm" onclick="closeModal('modal-edit-catalog-lesson')">Hủy</button>
+        <button id="btn-submit-edit-catalog" class="btn btn-primary btn-sm">💾 Lưu thay đổi</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: XÁC NHẬN (CONFIRM DIALOG) ==================== -->
+  <div id="modal-confirm-dialog" class="modal" style="display: none; z-index: 1050;">
+    <div class="modal-content" style="max-width: 420px;">
+      <div class="modal-header">
+        <h3 id="modal-confirm-title" style="margin: 0; font-size: 16px;">Xác nhận</h3>
+        <button class="btn-close" id="modal-confirm-btn-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="modal-confirm-message" style="margin: 0; font-size: 14px; line-height: 1.5; color: var(--text-color); white-space: pre-line;"></p>
+      </div>
+      <div class="modal-footer" style="display: flex; justify-content: flex-end; gap: 8px;">
+        <button class="btn btn-outline btn-sm" id="modal-confirm-cancel">Hủy</button>
+        <button class="btn btn-danger btn-sm" id="modal-confirm-ok">Đồng ý</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="teacher.js?v=3.2"></script>
+</body>
+</html>

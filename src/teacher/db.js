@@ -12,6 +12,7 @@ const {
   getTemplateGradeSpecificity,
   getTemplateResolutionType,
   normalizeSubjectName,
+  isReinforcementSubject,
   slugifyVietnamese,
   isValidSlug,
   isPathInside
@@ -157,6 +158,14 @@ class TeacherDatabase {
       });
       currentVersion = 11;
     }
+
+    // Safe forward-compatible column check for existing v11 databases
+    try {
+      const wriCols = this.getTableColumns("week_run_items");
+      if (wriCols.length > 0 && !wriCols.includes("metadata_json")) {
+        this.db.exec("ALTER TABLE week_run_items ADD COLUMN metadata_json TEXT;");
+      }
+    } catch (_) {}
   }
 
   executeAtomicMigration(targetVersion, migrationFn) {
@@ -869,6 +878,7 @@ class TeacherDatabase {
         attempts INTEGER DEFAULT 0,
         blocked_reason TEXT,
         input_signature TEXT,
+        metadata_json TEXT,
         created_at TEXT,
         updated_at TEXT,
         FOREIGN KEY(run_id) REFERENCES week_runs(id) ON DELETE CASCADE
@@ -1400,6 +1410,104 @@ class TeacherDatabase {
 
   getTextbooks(filter = {}) {
     return this.listTextbooks(filter);
+  }
+
+  getTextbookByGradeSubjectSeries(grade, subject, seriesIdOrName, volume = null) {
+    if (grade === undefined || grade === null || grade === "" || !subject) {
+      return null;
+    }
+    const targetGrade = Number(grade);
+    if (!Number.isFinite(targetGrade)) return null;
+
+    const normTargetSubj = normalizeSubjectName(String(subject)).toLowerCase();
+    const rawTargetSubj = String(subject).trim().toLowerCase();
+
+    const rawSeries = seriesIdOrName !== undefined && seriesIdOrName !== null
+      ? String(seriesIdOrName).trim()
+      : "";
+    const lowerSeries = rawSeries.toLowerCase();
+    const slugSeries = rawSeries ? slugifyVietnamese(rawSeries) : "";
+    const targetVolume = (volume !== undefined && volume !== null && volume !== "")
+      ? Number(volume)
+      : null;
+
+    const textbooks = this.listTextbooks();
+    const allSeries = this.listBookSeries();
+    const seriesById = new Map(allSeries.map(s => [s.id, s]));
+
+    const matches = textbooks.filter(tb => {
+      if (Number(tb.grade) !== targetGrade) return false;
+
+      const tbNormSubj = normalizeSubjectName(String(tb.subject || "")).toLowerCase();
+      const tbRawSubj = String(tb.subject || "").trim().toLowerCase();
+      if (tbNormSubj !== normTargetSubj && tbRawSubj !== rawTargetSubj) return false;
+
+      if (!rawSeries) return true;
+
+      const tbSeriesId = String(tb.book_series_id || "");
+      const tbSeriesIdLower = tbSeriesId.toLowerCase();
+      const tbSeriesName = String(tb.book_series_name || "");
+      const tbSeriesNameLower = tbSeriesName.toLowerCase();
+      const tbSeriesNameSlug = tbSeriesName ? slugifyVietnamese(tbSeriesName) : "";
+
+      if (
+        tbSeriesId === rawSeries
+        || tbSeriesIdLower === lowerSeries
+        || tbSeriesIdLower === slugSeries
+        || (tbSeriesName && (tbSeriesNameLower === lowerSeries || tbSeriesNameSlug === slugSeries))
+      ) {
+        return true;
+      }
+
+      const bs = seriesById.get(tb.book_series_id);
+      if (bs) {
+        const bsSlug = String(bs.slug || "").toLowerCase();
+        const bsName = String(bs.name || "");
+        const bsNameLower = bsName.toLowerCase();
+        const bsNameSlug = bsName ? slugifyVietnamese(bsName) : "";
+        if (
+          bs.id === rawSeries
+          || bsSlug === lowerSeries
+          || bsSlug === slugSeries
+          || bsNameLower === lowerSeries
+          || bsNameSlug === slugSeries
+        ) {
+          return true;
+        }
+        // Prefix match between full name slug and short series slug (e.g. "ket-noi-tri-thuc" vs "ket-noi-tri-thuc-voi-cuoc-song")
+        if (slugSeries.length >= 6 && bsSlug.length >= 6) {
+          if (slugSeries.startsWith(bsSlug) || bsSlug.startsWith(slugSeries)) {
+            return true;
+          }
+          if (bsNameSlug && (bsNameSlug.startsWith(slugSeries) || slugSeries.startsWith(bsNameSlug))) {
+            return true;
+          }
+        }
+      }
+
+      return false;
+    });
+
+    if (matches.length === 0) return null;
+
+    const scoreCandidate = (tb) => {
+      let score = 0;
+      if (tb.index_status === "indexed" || tb.index_status === "completed") score += 100;
+      if (targetVolume !== null && Number.isFinite(targetVolume) && Number(tb.volume) === targetVolume) score += 50;
+      if ((Number(tb.page_count) || 0) > 0) score += 10;
+      return score;
+    };
+
+    matches.sort((a, b) => {
+      const diff = scoreCandidate(b) - scoreCandidate(a);
+      if (diff !== 0) return diff;
+      const volA = a.volume !== null && a.volume !== undefined ? Number(a.volume) : 999;
+      const volB = b.volume !== null && b.volume !== undefined ? Number(b.volume) : 999;
+      if (volA !== volB) return volA - volB;
+      return String(b.uploaded_at || "").localeCompare(String(a.uploaded_at || ""));
+    });
+
+    return matches[0];
   }
 
   updateTextbook(id, updates = {}) {
@@ -2097,9 +2205,31 @@ class TeacherDatabase {
   }
 
   saveTeachingProfileV2(profile = {}) {
-    const v2 = createTeachingProfileV2(profile);
-    const profileId = v2.profileId || "default_profile";
-    const current = this.getTeachingProfileV2(profileId);
+    const profileId = (profile && profile.profileId) || "default_profile";
+    const current = this.getTeachingProfileV2(profileId) || {};
+    const effectiveSpecTeachers = (profile && profile.specialistTeachers !== undefined)
+      ? profile.specialistTeachers
+      : (current.specialistTeachers || {});
+    const effectiveOwnership = {
+      ...(current.subjectOwnership || {}),
+      ...((profile && profile.subjectOwnership) || {})
+    };
+    for (const k of Object.keys(effectiveSpecTeachers)) {
+      effectiveOwnership[k] = "specialist";
+    }
+
+    const merged = {
+      ...current,
+      ...profile,
+      grade: (profile.grade !== undefined && profile.grade !== null) ? profile.grade : current.grade,
+      specialistTeachers: effectiveSpecTeachers,
+      subjectOwnership: effectiveOwnership,
+      subjectBooks: (profile.subjectBooks && Object.keys(profile.subjectBooks).length > 0)
+        ? profile.subjectBooks
+        : (current.subjectBooks || {})
+    };
+    const v2 = createTeachingProfileV2(merged);
+    v2.profileId = profileId;
     const revision = (current && typeof current.revision === "number" ? current.revision : 0) + 1;
     v2.revision = revision;
     v2.updatedAt = new Date().toISOString();
@@ -2112,11 +2242,13 @@ class TeacherDatabase {
     `).run(id, profileId, revision, JSON.stringify(v2), now);
 
     try {
-      this.updateTeachingProfile({
-        defaultGrade: v2.grade,
-        defaultBookSeriesId: v2.subjectBooks && v2.subjectBooks["Toán"] ? v2.subjectBooks["Toán"].series : null,
-        subjectOverrides: v2.subjectBooks
-      });
+      if (v2.grade) {
+        this.updateTeachingProfile({
+          defaultGrade: v2.grade,
+          defaultBookSeriesId: v2.subjectBooks && v2.subjectBooks["Toán"] ? v2.subjectBooks["Toán"].series : null,
+          subjectOverrides: v2.subjectBooks
+        });
+      }
     } catch (_) {}
 
     return v2;
@@ -2182,75 +2314,91 @@ class TeacherDatabase {
   }
 
   getSubjectTemplateBySubject(subject, grade) {
-    const normSubject = normalizeSubjectName(subject);
-    const allRows = this.db.prepare("SELECT * FROM subject_templates").all();
-    const rows = allRows.filter(r => {
-      const rNorm = normalizeSubjectName(r.subject);
-      return rNorm === normSubject || r.subject === subject;
-    });
+    if (!subject || typeof subject !== "string") return null;
 
+    const normSubject = normalizeSubjectName(subject);
+    const targetIsReinforcement = isReinforcementSubject(subject);
     const hasGrade = grade !== undefined && grade !== null && grade !== "";
 
-    if (hasGrade) {
-      // 1. Tìm trong các template cùng môn có grade_scope phù hợp (specificity > 0)
-      const scored = rows
-        .map(r => ({ ...r, specificity: getTemplateGradeSpecificity(r.grade_scope, grade) }))
-        .filter(r => r.specificity > 0);
+    const allRows = this.db.prepare("SELECT * FROM subject_templates").all();
+    if (!allRows || allRows.length === 0) return null;
 
-      if (scored.length > 0) {
-        scored.sort((a, b) => {
-          if (b.specificity !== a.specificity) return b.specificity - a.specificity;
-          if (b.is_default !== a.is_default) return (b.is_default || 0) - (a.is_default || 0);
-          return (b.updated_at || "").localeCompare(a.updated_at || "");
-        });
+    let bestMatch = null;
+    let highestScore = -1;
 
-        const best = scored[0];
-        let analyzed = {};
-        try { if (best.analyzed_json) analyzed = JSON.parse(best.analyzed_json); } catch (_) {}
-        return { ...best, analyzed };
+    for (const row of allRows) {
+      const rNorm = normalizeSubjectName(row.subject);
+      const tplIsReinforcement = isReinforcementSubject(row.subject) || isReinforcementSubject(row.name);
+
+      // Rule 1: If target subject is core, NEVER select a reinforcement template!
+      if (!targetIsReinforcement && tplIsReinforcement) {
+        continue;
       }
 
-      // 2. KHÔNG fallback lấy template sai khối lớp của cùng môn.
-      // Thay vào đó, tìm mẫu chung (general/common) PHÙ HỢP khối lớp
-      const generalRows = allRows.filter(r => (r.subject && r.subject.toLowerCase().includes("chung")) || r.subject === "general");
-      const scoredGeneral = generalRows
-        .map(r => ({ ...r, specificity: getTemplateGradeSpecificity(r.grade_scope, grade) }))
-        .filter(r => r.specificity > 0);
-
-      if (scoredGeneral.length > 0) {
-        scoredGeneral.sort((a, b) => {
-          if (b.specificity !== a.specificity) return b.specificity - a.specificity;
-          if (b.is_default !== a.is_default) return (b.is_default || 0) - (a.is_default || 0);
-          return (b.updated_at || "").localeCompare(a.updated_at || "");
-        });
-
-        const bestGen = scoredGeneral[0];
-        let analyzed = {};
-        try { if (bestGen.analyzed_json) analyzed = JSON.parse(bestGen.analyzed_json); } catch (_) {}
-        return { ...bestGen, analyzed };
+      // Check grade match
+      let gradeScore = 1;
+      if (hasGrade) {
+        const spec = getTemplateGradeSpecificity(row.grade_scope, grade);
+        if (spec <= 0) {
+          continue;
+        }
+        gradeScore = spec;
       }
 
-      // 3. Nếu không có mẫu nào phù hợp khối lớp -> return null
-      return null;
+      // Check subject match
+      let subjectScore = 0;
+      const isDirectMatch = (rNorm && normSubject && rNorm.toLowerCase() === normSubject.toLowerCase()) || (row.subject === subject);
+      const isTnxhMatch = (normSubject === "Tự nhiên và Xã hội") &&
+        (/tnxh|tự nhiên\s*(?:và|&)?\s*xã hội/i.test(row.subject) || /tnxh|tự nhiên\s*(?:và|&)?\s*xã hội/i.test(row.name));
+
+      if (isDirectMatch || isTnxhMatch) {
+        subjectScore = 100;
+        // Rule 2: If target subject is reinforcement, prioritize reinforcement template
+        if (targetIsReinforcement && tplIsReinforcement) {
+          subjectScore += 500;
+        }
+      } else {
+        // General fallback template check
+        const isGeneral = Boolean(
+          (row.subject && (row.subject.toLowerCase().includes("chung") || row.subject.toLowerCase() === "general")) ||
+          (row.name && row.name.toLowerCase().includes("chung"))
+        );
+        if (isGeneral && !targetIsReinforcement) {
+          subjectScore = 10;
+        } else {
+          continue;
+        }
+      }
+
+      const defaultScore = row.is_default ? 5 : 0;
+      const totalScore = (subjectScore * 10) + (gradeScore * 10) + defaultScore;
+
+      if (totalScore > highestScore) {
+        highestScore = totalScore;
+        bestMatch = row;
+      } else if (totalScore === highestScore && bestMatch) {
+        // If equal score, break tie with updated_at
+        if ((row.updated_at || "").localeCompare(bestMatch.updated_at || "") > 0) {
+          bestMatch = row;
+        }
+      }
     }
 
-    // Khi không truyền grade:
-    if (rows.length > 0) {
-      rows.sort((a, b) => (b.is_default || 0) - (a.is_default || 0));
-      let analyzed = {};
-      try { if (rows[0].analyzed_json) analyzed = JSON.parse(rows[0].analyzed_json); } catch (_) {}
-      return { ...rows[0], analyzed };
+    if (!bestMatch) return null;
+
+    let analyzed = {};
+    if (bestMatch.analyzed_json) {
+      try {
+        analyzed = typeof bestMatch.analyzed_json === "string" ? JSON.parse(bestMatch.analyzed_json) : bestMatch.analyzed_json;
+      } catch (_) {
+        analyzed = {};
+      }
     }
 
-    // Fallback mẫu chung khi không truyền grade
-    const general = allRows.find(r => (r.subject && r.subject.toLowerCase().includes("chung")) || r.subject === "general");
-    if (general) {
-      let analyzed = {};
-      try { if (general.analyzed_json) analyzed = JSON.parse(general.analyzed_json); } catch (_) {}
-      return { ...general, analyzed };
-    }
-
-    return null;
+    return {
+      ...bestMatch,
+      analyzed
+    };
   }
 
   listSubjectTemplates() {
@@ -2647,7 +2795,10 @@ class TeacherDatabase {
     const now = new Date().toISOString();
     const createdAt = data.created_at || now;
     const planJson = typeof data.plan === "object" ? JSON.stringify(data.plan) : (data.plan_json || "{}");
-    const warningsJson = typeof data.qa_warnings === "object" ? JSON.stringify(data.qa_warnings) : (data.qa_warnings_json || "[]");
+    const rawWarnings = data.qa_warnings !== undefined ? data.qa_warnings : data.qaWarnings;
+    const warningsJson = rawWarnings !== undefined && rawWarnings !== null && typeof rawWarnings === "object"
+      ? JSON.stringify(rawWarnings)
+      : (data.qa_warnings_json || "[]");
     const qaStatus = data.qa_status !== undefined
       ? data.qa_status
       : (data.qaStatus !== undefined ? data.qaStatus : "passed");
@@ -2988,14 +3139,64 @@ class TeacherDatabase {
   createWeekRunItem(data = {}) {
     const id = data.id || crypto.randomUUID();
     const now = new Date().toISOString();
+
+    let existingMeta = {};
+    if (data.metadata && typeof data.metadata === "object") {
+      existingMeta = { ...data.metadata };
+    } else if (typeof data.metadata_json === "string" && data.metadata_json.trim()) {
+      try { existingMeta = JSON.parse(data.metadata_json); } catch (_) {}
+    }
+
+    const status = data.status || "pending";
+    const lessonTitle = data.lessonTitle || data.lesson_title || "";
+    const metadataObj = {
+      ...existingMeta,
+      tags: Array.isArray(data.tags)
+        ? [...data.tags]
+        : (Array.isArray(existingMeta.tags) ? [...existingMeta.tags] : []),
+      parsedAdjustments: data.parsedAdjustments !== undefined
+        ? data.parsedAdjustments
+        : (existingMeta.parsedAdjustments !== undefined ? existingMeta.parsedAdjustments : null),
+      lessonNumber: data.lessonNumber !== undefined
+        ? data.lessonNumber
+        : (data.lesson_number !== undefined
+            ? data.lesson_number
+            : (existingMeta.lessonNumber !== undefined ? existingMeta.lessonNumber : null)),
+      sourcePolicy: data.sourcePolicy !== undefined
+        ? data.sourcePolicy
+        : (data.source_policy !== undefined
+            ? data.source_policy
+            : (existingMeta.sourcePolicy !== undefined ? existingMeta.sourcePolicy : null)),
+      generationPolicy: data.generationPolicy !== undefined
+        ? data.generationPolicy
+        : (data.generation_policy !== undefined
+            ? data.generation_policy
+            : (existingMeta.generationPolicy !== undefined
+                ? existingMeta.generationPolicy
+                : (status === "skipped_specialist" ? "SKIP_SPECIALIST" : "GENERATE"))),
+      originalLessonTitle: data.originalLessonTitle !== undefined
+        ? data.originalLessonTitle
+        : (data.original_lesson_title !== undefined
+            ? data.original_lesson_title
+            : (existingMeta.originalLessonTitle !== undefined ? existingMeta.originalLessonTitle : lessonTitle)),
+      rawAdjustment: data.rawAdjustment !== undefined
+        ? data.rawAdjustment
+        : (data.rawAdjustments !== undefined
+            ? data.rawAdjustments
+            : (data.raw_adjustment !== undefined
+                ? data.raw_adjustment
+                : (existingMeta.rawAdjustment !== undefined ? existingMeta.rawAdjustment : "")))
+    };
+    const metadataJson = JSON.stringify(metadataObj);
+
     this.db.prepare(`
       INSERT INTO week_run_items (
         id, run_id, schedule_item_id, teaching_date, day_of_week,
         schedule_period, canonical_subject, original_subject, lesson_title,
         lesson_part, lesson_type, status, source_bundle_json,
         lesson_blueprint_json, generated_plan_id, docx_artifact_id,
-        attempts, blocked_reason, input_signature, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        attempts, blocked_reason, input_signature, metadata_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       data.runId || data.run_id,
@@ -3005,10 +3206,10 @@ class TeacherDatabase {
       data.schedulePeriod || data.schedule_period || null,
       data.canonicalSubject || data.canonical_subject || "",
       data.originalSubject || data.original_subject || "",
-      data.lessonTitle || data.lesson_title || "",
+      lessonTitle,
       data.lessonPart || data.lesson_part || null,
       data.lessonType || data.lesson_type || "concept",
-      data.status || "pending",
+      status,
       data.sourceBundle ? JSON.stringify(data.sourceBundle) : (data.source_bundle_json || null),
       data.lessonBlueprint ? JSON.stringify(data.lessonBlueprint) : (data.lesson_blueprint_json || null),
       data.generatedPlanId || data.generated_plan_id || null,
@@ -3016,6 +3217,7 @@ class TeacherDatabase {
       data.attempts || 0,
       data.blockedReason || data.blocked_reason || null,
       data.inputSignature || data.input_signature || null,
+      metadataJson,
       now,
       now
     );
@@ -3026,8 +3228,19 @@ class TeacherDatabase {
     if (!row) return null;
     let sourceBundle = null;
     let lessonBlueprint = null;
+    let metadata = {};
     try { if (row.source_bundle_json) sourceBundle = JSON.parse(row.source_bundle_json); } catch (_) {}
     try { if (row.lesson_blueprint_json) lessonBlueprint = JSON.parse(row.lesson_blueprint_json); } catch (_) {}
+    try { if (row.metadata_json) metadata = JSON.parse(row.metadata_json); } catch (_) {}
+
+    const tags = Array.isArray(metadata.tags) ? metadata.tags : [];
+    const parsedAdjustments = metadata.parsedAdjustments !== undefined ? metadata.parsedAdjustments : null;
+    const lessonNumber = metadata.lessonNumber !== undefined ? metadata.lessonNumber : null;
+    const sourcePolicy = metadata.sourcePolicy !== undefined ? metadata.sourcePolicy : null;
+    const generationPolicy = metadata.generationPolicy || (row.status === "skipped_specialist" ? "SKIP_SPECIALIST" : "GENERATE");
+    const originalLessonTitle = metadata.originalLessonTitle || row.lesson_title || "";
+    const rawAdjustment = metadata.rawAdjustment || "";
+
     return {
       ...row,
       runId: row.run_id,
@@ -3039,13 +3252,22 @@ class TeacherDatabase {
       originalSubject: row.original_subject,
       lessonTitle: row.lesson_title,
       normalizedLessonTitle: row.lesson_title,
+      originalLessonTitle,
+      lessonNumber,
       lessonPart: row.lesson_part,
       lessonType: row.lesson_type,
       generatedPlanId: row.generated_plan_id,
       docxArtifactId: row.docx_artifact_id,
       blockedReason: row.blocked_reason,
       inputSignature: row.input_signature,
-      tags: [],
+      tags,
+      parsedAdjustments,
+      sourcePolicy,
+      source_policy: sourcePolicy,
+      generationPolicy,
+      generation_policy: generationPolicy,
+      rawAdjustment,
+      isSpecialist: generationPolicy === "SKIP_SPECIALIST" || row.status === "skipped_specialist",
       sourceBundle,
       lessonBlueprint
     };
@@ -3057,8 +3279,55 @@ class TeacherDatabase {
   }
 
   getWeekRunItems(runId) {
-    const rows = this.db.prepare("SELECT * FROM week_run_items WHERE run_id = ? ORDER BY schedule_period ASC, created_at ASC").all(runId);
-    return rows.map(r => this._formatWeekRunItemRow(r));
+    const rows = this.db.prepare("SELECT rowid AS _rowid, * FROM week_run_items WHERE run_id = ?").all(runId);
+
+    const getDayRank = (dayStr) => {
+      if (!dayStr || typeof dayStr !== "string") return 99;
+      const d = dayStr.normalize("NFC").toLowerCase().trim();
+      if (/^(?:thứ\s*(?:hai|2)|t2|hai|monday)\b/.test(d)) return 1;
+      if (/^(?:thứ\s*(?:ba|3)|t3|ba|tuesday)\b/.test(d)) return 2;
+      if (/^(?:thứ\s*(?:tư|tu|4)|t4|tư|tu|wednesday)\b/.test(d)) return 3;
+      if (/^(?:thứ\s*(?:năm|nam|5)|t5|năm|nam|thursday)\b/.test(d)) return 4;
+      if (/^(?:thứ\s*(?:sáu|sau|6)|t6|sáu|sau|friday)\b/.test(d)) return 5;
+      if (/^(?:thứ\s*(?:bảy|bay|7)|t7|bảy|bay|saturday)\b/.test(d)) return 6;
+      if (/^(?:chủ\s*nhật|chu\s*nhat|cn|sunday)\b/.test(d)) return 7;
+      return 99;
+    };
+
+    const normalizeDateKey = (dateStr) => {
+      if (!dateStr || typeof dateStr !== "string") return "";
+      const s = dateStr.trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+      const m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+      if (m) {
+        return `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+      }
+      return "";
+    };
+
+    rows.sort((a, b) => {
+      const dateA = normalizeDateKey(a.teaching_date);
+      const dateB = normalizeDateKey(b.teaching_date);
+      if (dateA && dateB && dateA !== dateB) {
+        return dateA.localeCompare(dateB);
+      }
+      const rankA = getDayRank(a.day_of_week);
+      const rankB = getDayRank(b.day_of_week);
+      if (rankA !== rankB) {
+        return rankA - rankB;
+      }
+      const periodA = Number(a.schedule_period) || 0;
+      const periodB = Number(b.schedule_period) || 0;
+      if (periodA !== periodB) {
+        return periodA - periodB;
+      }
+      return (a._rowid || 0) - (b._rowid || 0);
+    });
+
+    return rows.map(r => {
+      const { _rowid, ...cleanRow } = r;
+      return this._formatWeekRunItemRow(cleanRow);
+    });
   }
 
   updateWeekRunItem(id, updates = {}) {
@@ -3074,16 +3343,19 @@ class TeacherDatabase {
     const attempts = updates.attempts !== undefined ? updates.attempts : existing.attempts;
     const blockedReason = updates.blockedReason !== undefined ? updates.blockedReason : existing.blocked_reason;
     const inputSignature = updates.inputSignature !== undefined ? updates.inputSignature : existing.input_signature;
+    const metadataJson = updates.metadata !== undefined
+      ? JSON.stringify(updates.metadata)
+      : (updates.metadata_json !== undefined ? updates.metadata_json : existing.metadata_json);
 
     this.db.prepare(`
       UPDATE week_run_items SET
         status = ?, source_bundle_json = ?, lesson_blueprint_json = ?,
         generated_plan_id = ?, docx_artifact_id = ?, attempts = ?,
-        blocked_reason = ?, input_signature = ?, updated_at = ?
+        blocked_reason = ?, input_signature = ?, metadata_json = ?, updated_at = ?
       WHERE id = ?
     `).run(
       status, sourceBundleJson, lessonBlueprintJson, generatedPlanId,
-      docxArtifactId, attempts, blockedReason, inputSignature, now, id
+      docxArtifactId, attempts, blockedReason, inputSignature, metadataJson, now, id
     );
 
     return this.getWeekRunItem(id);

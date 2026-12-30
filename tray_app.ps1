@@ -1,7 +1,7 @@
-Add-Type -AssemblyName System.Windows.Forms
+﻿Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-$workDir = "C:\Users\Admin\.gemini\antigravity-ide\scratch\office-gemini-addin"
+$workDir = "D:\office-gemini-addin"
 Set-Location $workDir
 
 # Start node server if not running

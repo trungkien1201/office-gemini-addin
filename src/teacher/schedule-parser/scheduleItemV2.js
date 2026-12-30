@@ -170,6 +170,23 @@ function parseAdjustmentsV2(rawAdjustment = "") {
 }
 
 /**
+ * Checks whether candidate subject matches a specialist subject or its known aliases.
+ */
+function matchesSpecialistSubject(candidateSubject, targetSubject) {
+  if (!candidateSubject || !targetSubject) return false;
+  const c = String(candidateSubject).trim().toLowerCase();
+  const t = String(targetSubject).trim().toLowerCase();
+  if (c === t) return true;
+  if ((c.includes("thư viện") || c.includes("thu vien")) && (t.includes("thư viện") || t.includes("thu vien"))) return true;
+  if ((c.includes("tiếng anh") || c.includes("tieng anh") || c === "anh") && (t.includes("tiếng anh") || t.includes("tieng anh") || t === "anh")) return true;
+  if ((c.includes("tin học") || c === "tin") && (t.includes("tin học") || t === "tin")) return true;
+  if ((c.includes("âm nhạc") || c === "nhạc") && (t.includes("âm nhạc") || t === "nhạc")) return true;
+  if ((c.includes("mĩ thuật") || c.includes("mỹ thuật")) && (t.includes("mĩ thuật") || t.includes("mỹ thuật"))) return true;
+  if ((c.includes("thể dục") || c.includes("gdtc") || c.includes("thể chất")) && (t.includes("thể dục") || t.includes("gdtc") || t.includes("thể chất"))) return true;
+  return false;
+}
+
+/**
  * Factory creating ScheduleItemV2 with complete preservation of raw data.
  */
 function createScheduleItemV2({
@@ -201,17 +218,33 @@ function createScheduleItemV2({
   const parsedAdjustments = parseAdjustmentsV2(rawAdjustment);
 
   // 4. Specialist determination:
-  // Marker GVBM takes precedence, followed by profile.subjectOwnership
+  // Marker GVBM takes precedence, followed by profile.specialistTeachers and profile.subjectOwnership
   const isSpecialistMarker = detectSpecialistMarker(rawTitle) || detectSpecialistMarker(rawAdjustment) || detectSpecialistMarker(rawSubject) || /gvbm\s*dạy/i.test(rawTitle);
   let isSpecialist = Boolean(isSpecialistMarker);
 
   let specialistReasonCode = "";
   let specialistReasonMessage = "";
 
+  const specTeachers = (profile && profile.specialistTeachers) || {};
+  const specKeys = Object.keys(specTeachers);
+  const matchedSpecKey = specKeys.find(k =>
+    matchesSpecialistSubject(k, canonicalSubject) ||
+    matchesSpecialistSubject(k, originalSubject) ||
+    matchesSpecialistSubject(k, rawSubject)
+  );
+
   if (isSpecialistMarker) {
     specialistReasonCode = "SPECIALIST_MARKER";
-    specialistReasonMessage = "Dòng ghi nhận giáo viên bộ môn phụ trách (GVBM dạy)";
-  } else if (profile && profile.subjectOwnership && profile.subjectOwnership[canonicalSubject] === "specialist") {
+    specialistReasonMessage = "Dòng ghi nhận giáo viên bộ môn phụ trách (GVBM dạy / soạn giảng)";
+  } else if (matchedSpecKey) {
+    isSpecialist = true;
+    specialistReasonCode = "PROFILE_SPECIALIST_TEACHER_LIST";
+    specialistReasonMessage = `Môn ${canonicalSubject || matchedSpecKey} thuộc danh sách phân công GVBM (${specTeachers[matchedSpecKey] || "GVBM"})`;
+  } else if (profile && profile.subjectOwnership && (
+    profile.subjectOwnership[canonicalSubject] === "specialist" ||
+    profile.subjectOwnership[originalSubject] === "specialist" ||
+    profile.subjectOwnership[rawSubject] === "specialist"
+  )) {
     isSpecialist = true;
     specialistReasonCode = "PROFILE_SPECIALIST_OWNERSHIP";
     specialistReasonMessage = `Môn ${canonicalSubject} thuộc phân công giáo viên bộ môn theo hồ sơ dạy học`;
@@ -306,5 +339,6 @@ module.exports = {
   normalizeSubjectV2,
   extractLessonNumberAndPart,
   parseAdjustmentsV2,
+  matchesSpecialistSubject,
   createScheduleItemV2
 };

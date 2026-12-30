@@ -263,12 +263,15 @@ test("only the explicit adapter asset path is served from src", async () => {
   const handler = createRequestHandler(createConfig({ PORT: "3000" }));
   const allowed = await runRequest(handler, { method: "GET", url: "/src/dataTools.js" });
   const allowedScanner = await runRequest(handler, { method: "GET", url: "/src/workbookScanner.js" });
+  const allowedAgent = await runRequest(handler, { method: "GET", url: "/src/agent/officeAgentTools.js" });
   const denied = await runRequest(handler, { method: "GET", url: "/src/private.js" });
 
   assert.equal(allowed.statusCode, 200);
   assert.match(allowed.headers["content-type"], /^text\/javascript/);
   assert.equal(allowedScanner.statusCode, 200);
   assert.match(allowedScanner.headers["content-type"], /^text\/javascript/);
+  assert.equal(allowedAgent.statusCode, 200);
+  assert.match(allowedAgent.headers["content-type"], /^text\/javascript/);
   assert.equal(denied.statusCode, 404);
 });
 
@@ -321,4 +324,144 @@ test("/api/shared-config supports GET and POST to unify AI settings across Word,
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
   }
 });
+
+test("buildChatRequest formats tool_calls and messages correctly for both 9router and google", () => {
+  const config = createConfig();
+  const sampleMessages = [
+    { role: "system", content: "You are an agent." },
+    { role: "user", content: "Scan sheet" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "call_1", name: "scan_workspace", args: { host: "excel" } }]
+    },
+    { role: "tool", tool_call_id: "call_1", content: JSON.stringify({ success: true }) }
+  ];
+  const sampleTools = [{
+    type: "function",
+    function: { name: "scan_workspace", description: "Scan sheet", parameters: { type: "object" } }
+  }];
+
+  // 1. Test 9router format
+  const routerReq = buildChatRequest({
+    provider: "9router",
+    apiKey: "test-key",
+    model: "ag/gemini-3.7-flash-high",
+    messages: sampleMessages,
+    tools: sampleTools
+  }, config);
+
+  assert.equal(routerReq.url, config.routerBaseUrl + "/chat/completions");
+  assert.equal(routerReq.body.messages[2].role, "assistant");
+  assert.equal(routerReq.body.messages[2].content, null);
+  assert.equal(routerReq.body.messages[2].tool_calls[0].type, "function");
+  assert.equal(routerReq.body.messages[2].tool_calls[0].function.name, "scan_workspace");
+  assert.equal(typeof routerReq.body.messages[2].tool_calls[0].function.arguments, "string");
+  assert.equal(routerReq.body.tools[0].type, "function");
+
+  // 2. Test Google Gemini format
+  const googleReq = buildChatRequest({
+    provider: "google",
+    apiKey: "test-google-key",
+    model: "gemini-2.5-flash",
+    messages: sampleMessages,
+    tools: sampleTools
+  }, config);
+
+  assert.ok(googleReq.url.includes("models/gemini-2.5-flash:generateContent"));
+  assert.equal(googleReq.body.systemInstruction.parts[0].text, "You are an agent.");
+  assert.equal(googleReq.body.contents.length, 3); // user, model (functionCall), user (functionResponse)
+  assert.equal(googleReq.body.contents[1].role, "model");
+  assert.equal(googleReq.body.contents[1].parts[0].functionCall.name, "scan_workspace");
+  assert.equal(googleReq.body.tools[0].functionDeclarations[0].name, "scan_workspace");
+});
+
+test("buildChatRequest injects attached files into messages for AI Agent mode (9router and google)", () => {
+  const config = createConfig();
+  const sampleMessages = [
+    { role: "system", content: "You are an office agent." },
+    { role: "user", content: "đây ảnh đây" }
+  ];
+  const sampleFiles = [
+    { name: "photo.jpg", mime: "image/jpg", base64: "data:image/jpg;base64,SGVsbG8=" },
+    { name: "doc.png", mime: "image/png", base64: "data:image/png;base64,V29ybGQ=" }
+  ];
+
+  // 1. 9router should convert user message content into multipart array with text + image_url
+  const routerReq = buildChatRequest({
+    provider: "9router",
+    apiKey: "test-key",
+    model: "ag/gemini-3.8-flash-high",
+    messages: sampleMessages,
+    files: sampleFiles
+  }, config);
+
+  const userMsg = routerReq.body.messages.find((m) => m.role === "user");
+  assert.ok(Array.isArray(userMsg.content), "9router user content must be multipart array when files are attached");
+  assert.equal(userMsg.content.length, 3);
+  assert.deepEqual(userMsg.content[0], { type: "text", text: "đây ảnh đây" });
+  assert.equal(userMsg.content[1].type, "image_url");
+  assert.equal(userMsg.content[1].image_url.url, "data:image/jpeg;base64,SGVsbG8=");
+  assert.equal(userMsg.content[2].type, "image_url");
+  assert.equal(userMsg.content[2].image_url.url, "data:image/png;base64,V29ybGQ=");
+
+  // 2. Google should inject inline_data into the first user content parts
+  const googleReq = buildChatRequest({
+    provider: "google",
+    apiKey: "test-google-key",
+    model: "gemini-2.5-flash",
+    messages: sampleMessages,
+    files: sampleFiles
+  }, config);
+
+  assert.equal(googleReq.body.contents.length, 1);
+  assert.equal(googleReq.body.contents[0].role, "user");
+  assert.equal(googleReq.body.contents[0].parts.length, 3);
+  assert.deepEqual(googleReq.body.contents[0].parts[0], { text: "đây ảnh đây" });
+  assert.deepEqual(googleReq.body.contents[0].parts[1], {
+    inline_data: { mime_type: "image/jpeg", data: "SGVsbG8=" }
+  });
+  assert.deepEqual(googleReq.body.contents[0].parts[2], {
+    inline_data: { mime_type: "image/png", data: "V29ybGQ=" }
+  });
+});
+
+test("server API POST /api/render-docx generates Base64 DOCX from semantic blocks", async () => {
+  const config = createConfig({ PORT: "3000" });
+  const handler = createRequestHandler(config);
+
+  const payload = {
+    blocks: [
+      { type: "header_table", quocHieu: "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", tieuNgu: "Độc lập - Tự do - Hạnh phúc" },
+      { type: "title", text: "ĐƠN KHIẾU NẠI" },
+      { type: "form_field", label: "Tôi là:" },
+      { type: "signature_table", signerTitle: "Người làm đơn" }
+    ]
+  };
+
+  const response = await runRequest(handler, {
+    method: "POST",
+    url: "/api/render-docx",
+    headers: { origin: "https://localhost:3000" },
+    body: JSON.stringify(payload)
+  });
+
+  assert.equal(response.statusCode, 200);
+  const data = JSON.parse(response.body);
+  assert.equal(data.ok, true);
+  assert.equal(typeof data.base64, "string");
+  assert.ok(data.base64.length > 5000);
+  assert.equal(data.blocksCount, 4);
+
+  // Kiểm tra lỗi 400 khi không có blocks và không có text
+  const badResponse = await runRequest(handler, {
+    method: "POST",
+    url: "/api/render-docx",
+    headers: { origin: "https://localhost:3000" },
+    body: JSON.stringify({ blocks: [] })
+  });
+  assert.equal(badResponse.statusCode, 400);
+});
+
+
 

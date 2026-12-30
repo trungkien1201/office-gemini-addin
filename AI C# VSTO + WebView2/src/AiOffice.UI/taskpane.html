@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'">
+  <meta charset="UTF-8" />
+  <meta http-equiv="X-UA-Compatible" content="IE=Edge" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gemini Office Suite VSTO</title>
+  <script src="vstoBridge.js?v=20261130-5" type="text/javascript"></script>
+  <link rel="stylesheet" href="taskpane.css?v=20261218-smart-template" />
+</head>
+<body class="theme-dark">
+  <div class="app-container">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="brand">
+        <div class="logo-badge">✦</div>
+        <div class="brand-info">
+          <h1>Gemini Suite</h1>
+          <span id="host-badge" class="badge">Excel</span>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="btn-reload" class="icon-btn" title="Tải lại add-in" onclick="location.reload()" style="margin-right:4px;">🔄</button>
+        <button id="btn-theme" class="icon-btn" title="Chuyển chế độ sáng/tối">🌓</button>
+      </div>
+    </header>
+
+    <!-- Navigation Tabs -->
+    <nav class="nav-tabs">
+      <button class="tab-btn active" data-tab="tab-chat">💬 Chat</button>
+      <button class="tab-btn" data-tab="tab-teacher">👩‍🏫 Soạn Bài</button>
+      <button class="tab-btn" data-tab="tab-settings">⚙️ Cài Đặt</button>
+    </nav>
+
+    <script>
+      function switchToTeacherTab() {
+        var btn = document.querySelector(".nav-tabs .tab-btn[data-tab='tab-teacher']");
+        if (btn) btn.click();
+      }
+      function openTeacherWorkspace() {
+        if (typeof window.__vstoCall === "function") {
+          window.__vstoCall("open_teacher_window", {}).catch(function () {
+            try { window.open("/teacher/index.html?v=3.0", "_blank"); } catch (_) {}
+          });
+          return;
+        }
+        try { window.open("/teacher/index.html?v=3.0", "_blank"); } catch (_) {}
+      }
+      window.openTeacherWorkspace = openTeacherWorkspace;
+      window.switchToTeacherTab = switchToTeacherTab;
+      window.addEventListener("message", function(e) {
+        if (e && e.data && e.data.action === "switchTab" && e.data.tab) {
+          var targetBtn = document.querySelector(".nav-tabs .tab-btn[data-tab='" + e.data.tab + "']");
+          if (targetBtn) targetBtn.click();
+        }
+      });
+    </script>
+
+    <!-- Tab 1: Chat -->
+    <section id="tab-chat" class="tab-content active">
+      <div class="chat-container">
+        <div id="chat-messages" class="chat-messages">
+          <div class="chat-msg ai-msg">
+            <div class="msg-bubble">
+              Xin chào! Tôi có thể hỗ trợ bạn giải quyết mọi tác vụ tính toán Excel, soạn thảo Word, phân tích dữ liệu hoặc lập trình công thức.
+            </div>
+          </div>
+        </div>
+        
+        <div class="chat-context-toggle">
+          <label style="display: flex; align-items: center; gap: 4px; cursor: pointer; color: var(--primary); font-weight: 600;" title="Kích hoạt chế độ AI Agent tự hành (ReAct Loop) tự phân tích, gọi công cụ và tự sửa lỗi">
+            <input type="checkbox" id="cb-agent-mode" checked />
+            <span>🤖 AI Agent</span>
+          </label>
+          <label style="display: flex; align-items: center; gap: 4px;" title="Tự áp dụng các chỉnh sửa được phép trong tài liệu đang chat. Thay thế toàn bộ tài liệu và đọc file nguồn khác vẫn cần xác nhận.">
+            <input type="checkbox" id="cb-agent-auto-apply" checked />
+            <span>Toàn quyền Agent</span>
+          </label>
+          <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;" title="Chỉ gửi vùng đang chọn trong lần Chat thường này.">
+            <input type="checkbox" id="cb-include-doc-context" />
+            <span>🔗 Gửi vùng chọn</span>
+          </label>
+          <button id="btn-chat-attach" class="btn-sm btn-outline" style="font-size: 11px;" title="Tải ảnh hoặc tệp lên để AI đọc và làm theo yêu cầu">📎 Tệp/Ảnh</button>
+          <button id="btn-clear-chat" class="btn-sm btn-outline" style="font-size: 11px;" title="Xóa cuộc trò chuyện của file này">🗑️ Xóa</button>
+          <button id="btn-open-history" class="btn-sm btn-outline" style="margin-left: auto; font-size: 11px;" title="Xem lịch sử các thao tác đã áp dụng">📜 Lịch sử</button>
+        </div>
+
+        <details id="office-presets" class="office-presets">
+          <summary>Lệnh mẫu</summary>
+          <div class="preset-controls">
+            <select id="preset-list" aria-label="Lệnh mẫu theo ứng dụng"></select>
+            <button type="button" id="preset-run" class="btn-primary">Chạy</button>
+            <button type="button" id="preset-new">Tạo</button>
+            <button type="button" id="preset-edit">Sửa</button>
+            <button type="button" id="preset-delete">Xóa</button>
+          </div>
+          <div id="preset-form" hidden>
+            <label>Tên <input id="preset-name" maxlength="80"></label>
+            <label>Loại <select id="preset-action"><option value="chat">Lệnh AI</option>
+              <option value="quality">Kiểm tra Excel</option><option value="wordSummary">Tóm tắt vùng chọn</option></select></label>
+            <label id="preset-prompt-label">Lệnh <textarea id="preset-prompt" maxlength="2000" rows="2"></textarea></label>
+            <fieldset id="preset-quality-options" hidden>
+              <legend>Phạm vi và quy tắc</legend>
+              <label>Phạm vi <select id="quality-scope"><option value="selection">Vùng chọn</option>
+                <option value="sheet">Sheet đang mở</option><option value="range">Địa chỉ ô</option></select></label>
+              <label>Địa chỉ vùng <input id="quality-address" placeholder="A1:D50" maxlength="40"></label>
+              <label>Dòng tiêu đề, 0 nếu không có <input id="quality-header" type="number" min="0" max="1048576" value="0"></label>
+              <label>Cột bắt buộc <input id="quality-required" placeholder="A,C"></label>
+              <label>Cột khóa <input id="quality-keys" placeholder="B"></label>
+              <label><input id="quality-formulas" type="checkbox" checked> Kiểm tra lỗi công thức</label>
+            </fieldset>
+            <button type="button" id="preset-save" class="btn-primary">Lưu</button>
+            <button type="button" id="preset-close">Đóng</button>
+          </div>
+          <p id="preset-status" role="status"></p>
+          <button type="button" id="quality-cancel" hidden>Dừng quét</button>
+          <div id="quality-results" hidden></div>
+        </details>
+        <details id="smart-template" class="office-presets smart-template" hidden>
+          <summary>Điền mẫu từ Excel</summary>
+          <div id="smart-template-ui"></div>
+        </details>
+        <details id="word-review" class="office-presets smart-template" hidden>
+          <summary>Rà soát văn bản</summary>
+          <div id="word-review-ui"></div>
+        </details>
+
+        <!-- Khay tệp đính kèm chờ gửi -->
+        <div id="chat-attachment-tray" class="chat-attachment-tray" style="display: none;"></div>
+        <input type="file" id="chat-file-input" multiple accept="image/jpeg,image/png,image/webp,image/gif,application/pdf,.pdf,.txt,.csv,.tsv,.json,.md,.xml,.log,.xlsx,.xls,.docx,.doc" style="display: none;" />
+
+        <div class="chat-input-box">
+          <button id="btn-chat-attach-icon" class="icon-btn" title="Đính kèm ảnh hoặc tệp (hoặc kéo thả / dán Ctrl+V)">📎</button>
+          <textarea id="input-chat" rows="2" placeholder="Nhập yêu cầu hoặc dán ảnh…" aria-label="Nhập yêu cầu hoặc dán ảnh (Ctrl+V)"></textarea>
+          <button id="btn-send-chat" class="btn-primary">Gửi</button>
+          <button id="btn-stop-agent" type="button" class="btn-secondary" hidden>Dừng</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Soạn Giáo Án AI -->
+    <section id="tab-teacher" class="tab-content">
+      <div class="teacher-toolbar" style="padding: 6px 10px; background: var(--bg-card); border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; flex-shrink: 0;">
+        <div style="display: flex; align-items: center; gap: 6px;">
+          <span style="font-weight: 700; font-size: 12px; color: var(--primary);">👩‍🏫 Soạn Giáo Án AI</span>
+        </div>
+        <div class="teacher-toolbar-actions" style="display: flex; gap: 6px;">
+          <button id="btn-refresh-teacher-frame" class="btn-sm btn-outline" style="padding: 3px 8px; font-size: 11px;" title="Tải lại trang soạn giáo án" onclick="var f=document.getElementById('teacher-frame'); if(f) f.src = f.src;">🔄 Làm mới</button>
+          <button class="btn-sm btn-primary" style="padding: 3px 8px; font-size: 11px;" title="Mở toàn màn hình trong trình duyệt" onclick="openTeacherWorkspace()">↗ Toàn màn hình</button>
+        </div>
+      </div>
+      <iframe id="teacher-frame" src="/teacher/index.html?v=3.0" title="Soạn giáo án AI" allow="clipboard-read; clipboard-write"></iframe>
+    </section>
+
+    <!-- Tab 4: Settings -->
+    <section id="tab-settings" class="tab-content">
+      <div class="settings-form">
+        <div class="form-group">
+          <label>Nguồn API (Provider)</label>
+          <select id="setting-provider">
+            <option value="9router">9router (GPT, Gemini và các model khác)</option>
+            <option value="google">Google AI Studio (Gemini chính hãng)</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label>API Key <span class="required">*</span></label>
+          <div class="password-input">
+            <input type="password" id="setting-api-key" placeholder="Dán API Key..." />
+            <button id="btn-toggle-key-visibility" class="btn-sm btn-outline">👁</button>
+          </div>
+          <small class="hint" id="key-hint">Key được lưu cục bộ trên máy này.</small>
+        </div>
+
+        <div class="form-group">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+            <label style="margin: 0;">Model AI</label>
+            <button id="btn-fetch-models" type="button" class="btn-sm btn-outline" style="font-size: 11px; padding: 2px 8px;" title="Lấy danh sách model khả dụng từ 9router">🔄 Tải model từ 9router</button>
+          </div>
+          <div id="model-select-wrapper">
+            <input type="text" id="setting-model-custom" list="router-models-datalist" value="ag/gemini-3.8-flash-high" placeholder="Chọn hoặc nhập model 9router..." autocomplete="off" />
+            <datalist id="router-models-datalist"></datalist>
+            <select id="setting-model-select" style="display: none;">
+              <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+              <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
+              <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+            </select>
+          </div>
+          <small class="hint" id="model-hint">Bấm "Tải model từ 9router" hoặc gõ để chọn từ danh sách model thực tế đang có.</small>
+        </div>
+
+        <div class="form-group">
+          <label>Nhiệt độ sáng tạo (Temperature): <span id="val-temp">0.1</span></label>
+          <input type="range" id="setting-temperature" min="0" max="1" step="0.1" value="0.1" />
+          <small class="hint">Khuyên dùng 0.0 - 0.1 để AI tính toán công thức và lập quy tắc Excel chính xác nhất, chống chém gió.</small>
+        </div>
+
+        <div class="form-actions">
+          <button id="btn-save-settings" class="btn-primary">💾 Lưu cài đặt</button>
+          <button id="btn-test-connection" class="btn-outline">🧪 Kiểm tra kết nối</button>
+        </div>
+        <label><input type="checkbox" id="setting-optimize-tools" checked> Tinh gọn tool Agent</label>
+        <div id="settings-status" class="status-msg"></div>
+
+        <div class="info-card">
+          <small>📁 <b>Chế độ chạy thuần C# VSTO + WebView2 (không Node.js):</b><br>
+          <code>D:\office-gemini-addin\AI C# VSTO + WebView2</code></small>
+        </div>
+      </div>
+    </section>
+
+    <!-- Global Loading Overlay -->
+    <div id="loading-overlay" class="loading-overlay hidden">
+      <div class="spinner"></div>
+      <span id="loading-text">Gemini đang xử lý...</span>
+    </div>
+  </div>
+
+  <script src="src/dataTools.js" type="text/javascript"></script>
+  <script src="src/excelAdapter.js" type="text/javascript"></script>
+  <script src="src/wordAdapter.js" type="text/javascript"></script>
+  <script src="src/actionSchema.js?v=word-layout-v1" type="text/javascript"></script>
+  <script src="src/workbookScanner.js?v=office-intent-v2" type="text/javascript"></script>
+  <script src="assets/mermaid.min.js?v=8.14.0" type="text/javascript"></script>
+  <script src="vstoAdapters.js?v=word-layout-v1" type="text/javascript"></script>
+  <script src="officePresets.js" type="text/javascript"></script>
+  <script src="smartTemplate.js" type="text/javascript"></script>
+  <script src="wordReview.js" type="text/javascript"></script>
+  <script src="taskpane.js?v=word-layout-v1" type="text/javascript"></script>
+
+    <!-- Modal Lịch Sử Thao Tác -->
+    <div id="modal-action-history" class="modal" style="display: none;">
+      <div class="modal-content" style="max-width: 440px;">
+        <div class="modal-header">
+          <h3 style="margin: 0; font-size: 14px;">📜 LỊCH SỬ THAO TÁC CỤC BỘ</h3>
+          <button id="btn-close-history" class="btn-close">&times;</button>
+        </div>
+        <div class="modal-body">
+          <p style="font-size: 12px; color: var(--color-text-muted); margin-top: 0; margin-bottom: 10px;">
+            Lưu vết 20 thao tác gần nhất AI đã ghi vào file. Với Word dùng <strong>Ctrl+Z</strong> để hoàn tác; Với Excel có thể bấm nút Khôi phục bên dưới.
+          </p>
+          <div id="history-list" class="history-list" style="max-height: 260px; overflow-y: auto; border: 1px solid var(--color-border); border-radius: 6px; padding: 4px;">
+            <div style="padding: 16px; text-align: center; color: var(--color-text-muted); font-size: 12px;">Chưa có thao tác nào được áp dụng.</div>
+          </div>
+          <div style="margin-top: 12px; display: flex; justify-content: space-between;">
+            <button id="btn-clear-history" class="btn-sm btn-outline">Xóa lịch sử</button>
+            <button id="btn-close-history-2" class="btn-sm btn-primary">Đóng</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal Xem Trước Tệp OCR / PDF Toàn Màn Hình -->
+    <div id="modal-ocr-preview" class="modal" style="display: none;">
+      <div class="modal-content ocr-preview-modal-content">
+        <div class="modal-header">
+          <div class="modal-title-wrap">
+            <span id="modal-ocr-icon">🖼️</span>
+            <span id="modal-ocr-title" class="modal-title-text">Tệp xem trước</span>
+            <span id="modal-ocr-counter" class="modal-counter"></span>
+          </div>
+          <button id="btn-close-ocr-preview" class="btn-close">&times;</button>
+        </div>
+        <div class="modal-body ocr-modal-body">
+          <img id="modal-ocr-img" src="" alt="Ảnh xem trước" style="display: none;" />
+          <iframe id="modal-ocr-iframe" src="" style="display: none;"></iframe>
+        </div>
+        <div class="modal-footer ocr-modal-footer">
+          <div class="modal-nav-btns">
+            <button id="btn-modal-ocr-prev" class="btn-sm btn-outline">◀ Trước</button>
+            <button id="btn-modal-ocr-next" class="btn-sm btn-outline">Sau ▶</button>
+          </div>
+          <div class="modal-action-btns">
+            <button id="btn-modal-ocr-open-tab" class="btn-sm btn-outline" style="display: none;">↗️ Cửa sổ mới</button>
+            <button id="btn-modal-ocr-delete" class="btn-sm btn-outline btn-danger-text" title="Xóa tệp này khỏi danh sách">🗑️ Xóa tệp này</button>
+            <button id="btn-close-ocr-preview-2" class="btn-sm btn-primary">Đóng</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+</body>
+</html>

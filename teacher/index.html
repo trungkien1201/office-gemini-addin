@@ -171,7 +171,7 @@
         </div>
         <div class="action-buttons">
           <button id="btn-open-upload-template" class="btn btn-primary btn-sm">+ Tải mẫu Word mới</button>
-          <button id="btn-load-sample-templates" class="btn btn-outline btn-sm" disabled title="Sẽ được kích hoạt ở Phase sau" style="opacity: 0.6; cursor: not-allowed;">🧪 Nạp 8 mẫu Thu Trang <span class="badge" style="background: #334155; font-size: 10px; margin-left: 4px; padding: 2px 4px; border-radius: 3px;">Sắp có</span></button>
+          <button id="btn-load-sample-templates" class="btn btn-outline btn-sm" style="border-color: #10b981; color: #34d399;" title="Nạp bộ 8 mẫu giáo án Word chuẩn Tiểu học Thu Trang">🧪 Nạp 8 mẫu Thu Trang</button>
         </div>
       </div>
 
@@ -230,26 +230,53 @@
         </div>
       </div>
 
+      <!-- Cấu hình Giáo viên Bộ môn (Tiết phụ - Môn chuyên biệt: Có nút thêm/xóa môn) -->
+      <div id="specialist-teachers-card" style="margin-top: 16px; background: rgba(15, 23, 42, 0.7); border: 1px solid #334155; border-radius: 8px; padding: 14px 16px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span style="font-size: 16px;">👥</span>
+            <strong style="font-size: 14px; color: #f1f5f9;">Phân công Giáo viên Bộ môn (Tiết phụ - Môn chuyên biệt)</strong>
+            <span class="badge" style="background: rgba(59, 130, 246, 0.2); color: #60a5fa; font-size: 11px; padding: 2px 6px;">Không soạn AI, chỉ ghi mẫu</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <span style="font-size: 12px; color: #94a3b8;">Tự động ghi vào đầu tiết: ([Tên] soạn giảng)</span>
+            <button type="button" id="btn-add-specialist-subject" class="btn btn-sm" style="background: #2563eb; color: #fff; font-size: 12px; font-weight: 600; padding: 4px 12px; border-radius: 4px; border: none; cursor: pointer;">
+              ＋ Thêm môn
+            </button>
+          </div>
+        </div>
+        <div id="specialist-teachers-list" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px;">
+          <!-- Danh sách môn và giáo viên được tạo động từ TeacherState.specialistTeachers -->
+        </div>
+      </div>
+
       <!-- V2: Soạn cả tuần tự động trọn gói -->
       <div id="v2-week-orchestration-card" style="margin-top: 16px; background: linear-gradient(135deg, rgba(30, 58, 138, 0.4), rgba(15, 23, 42, 0.8)); border: 1px solid #3b82f6; border-radius: 8px; padding: 16px;">
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
           <div>
             <div style="display: flex; align-items: center; gap: 8px;">
               <span class="badge" style="background: #2563eb; color: #fff; font-weight: 700; padding: 2px 8px; border-radius: 4px;">CHẾ ĐỘ V2</span>
-              <h3 style="margin: 0; font-size: 16px; color: #f8fafc;">Tự Động Soạn Cả Tuần &amp; Đóng Gói ZIP</h3>
+              <h3 style="margin: 0; font-size: 16px; color: #f8fafc;">Tự Động Soạn Cả Tuần 1 Chạm (AI → Word / ZIP)</h3>
             </div>
             <p style="margin: 4px 0 0 0; font-size: 13px; color: #94a3b8;">
-              Tự động phân loại 32 tiết, bỏ qua 9 GVBM, khớp SGK, nhóm bài nhiều tiết, soạn theo chiến lược môn và đóng gói trọn gói ZIP.
+              Hỗ trợ báo bài tuần cả <strong>.docx</strong> và <strong>.pdf</strong>: tự động bỏ qua tiết GVBM, soạn giáo án tuần tự bằng AI thật và tự chèn thẳng vào tài liệu Word khi mở trong Add-in.
             </p>
           </div>
-          <div style="display: flex; gap: 8px;">
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
             <button id="btn-run-week-v2" class="btn btn-primary" style="background: #2563eb; font-weight: 700; padding: 8px 18px;">
               🚀 Soạn cả tuần
+            </button>
+            <button id="btn-cancel-week-v2" class="btn btn-outline" style="display: none; border-color: #ef4444; color: #f87171;">
+              ⏹ Dừng soạn
             </button>
             <button id="btn-download-week-v2-zip" class="btn btn-success" style="display: none; padding: 8px 18px; font-weight: 700;">
               ⬇ Tải trọn bộ ZIP tuần
             </button>
           </div>
+        </div>
+
+        <div id="v2-word-host-badge" style="margin-top: 10px; font-size: 12px; padding: 8px 12px; border-radius: 6px; background: rgba(59, 130, 246, 0.12); border: 1px solid #3b82f6; color: #93c5fd;">
+          🌐 Đang mở trên trình duyệt — Soạn xong sẽ đóng gói file Word/ZIP để tải về
         </div>
 
         <!-- Realtime V2 Progress Display -->
@@ -262,6 +289,7 @@
             <div id="v2-progress-bar" style="height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #22c55e); transition: width 0.3s ease;"></div>
           </div>
           <div id="v2-log-text" style="font-size: 12px; color: #94a3b8; margin-top: 6px;"></div>
+          <div id="v2-items-feed" style="display: none; margin-top: 10px; max-height: 220px; overflow-y: auto; border-top: 1px solid #334155; padding-top: 8px; font-size: 12px; flex-direction: column; gap: 4px;"></div>
         </div>
 
         <!-- V2 Results & Grouped Issues Banner -->
@@ -312,6 +340,15 @@
             ✨ SOẠN TOÀN BỘ GIÁO ÁN (<span id="count-selected-items">0</span> bài)
           </button>
         </div>
+      </div>
+
+      <!-- Word Direct Integration Mode Notice -->
+      <div id="word-direct-mode-banner" class="mode-tip-banner" style="display: flex; align-items: center; justify-content: space-between; background: rgba(2, 132, 199, 0.12); border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 6px; padding: 8px 12px; margin-bottom: 10px; font-size: 12px; color: #bae6fd;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <span style="font-size: 16px;">📄</span>
+          <span><strong>Chế độ Word Add-in:</strong> Tự động soạn tuần tự từ Thứ Hai đến Thứ Sáu và chèn trực tiếp vào trang Word đang mở (không cần tạo file mới).</span>
+        </div>
+        <span class="badge-status badge-success" style="font-size: 11px;">Tự động ngắt trang</span>
       </div>
 
       <!-- Realtime Generation Progress Banner -->
@@ -778,6 +815,37 @@
     </div>
   </div>
 
+  <!-- ==================== MODAL: SỬA BÀI HỌC DANH MỤC (EDIT CATALOG LESSON) ==================== -->
+  <div id="modal-edit-catalog-lesson" class="modal" style="display: none; z-index: 1040;">
+    <div class="modal-content" style="max-width: 440px;">
+      <div class="modal-header">
+        <h3>✏ Chỉnh Sửa Bài Học Danh Mục</h3>
+        <button class="btn-close" onclick="closeModal('modal-edit-catalog-lesson')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="edit-catalog-lesson-id" value="" />
+        <div class="form-row">
+          <label>Tên bài học *</label>
+          <input type="text" id="edit-catalog-lesson-title" class="form-control" placeholder="Nhập tên bài học..." />
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+          <div class="form-row">
+            <label>Trang PDF bắt đầu *</label>
+            <input type="number" id="edit-catalog-start-page" class="form-control" min="1" />
+          </div>
+          <div class="form-row">
+            <label>Trang PDF kết thúc *</label>
+            <input type="number" id="edit-catalog-end-page" class="form-control" min="1" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline btn-sm" onclick="closeModal('modal-edit-catalog-lesson')">Hủy</button>
+        <button id="btn-submit-edit-catalog" class="btn btn-primary btn-sm">💾 Lưu thay đổi</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ==================== MODAL: XÁC NHẬN (CONFIRM DIALOG) ==================== -->
   <div id="modal-confirm-dialog" class="modal" style="display: none; z-index: 1050;">
     <div class="modal-content" style="max-width: 420px;">
@@ -798,6 +866,6 @@
   <!-- Toast Notification Container -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script src="teacher.js?v=3.1"></script>
+  <script src="teacher.js?v=3.2"></script>
 </body>
 </html>

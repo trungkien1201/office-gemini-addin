@@ -14,8 +14,14 @@
 
   function formatInlineText(str) {
     if (!str) return "";
-    return String(str)
+    var underscores = [];
+    var safe = String(str)
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/_{3,}/g, function (m) {
+        var idx = underscores.length;
+        underscores.push(m);
+        return "\u0000UFILL" + idx + "\u0000";
+      })
       .replace(/\*\*\*([^*]+)\*\*\*/g, "<b><i>$1</i></b>")
       .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
       .replace(/__([^_]+)__/g, "<b>$1</b>")
@@ -23,6 +29,78 @@
       .replace(/_([^_]+)_/g, "<i>$1</i>")
       .replace(/`([^`]+)`/g, "<code>$1</code>")
       .replace(/&lt;br\s*\/?&gt;/gi, "<br />");
+    if (underscores.length) {
+      safe = safe.replace(/\u0000UFILL(\d+)\u0000/g, function (_, idx) {
+        return underscores[Number(idx)];
+      });
+    }
+    return safe;
+  }
+
+  function replaceUnderscoreFillWithDots(str, minLen) {
+    if (!str) return "";
+    var threshold = minLen || 5;
+    var re = new RegExp("_{" + threshold + ",}", "g");
+    return String(str).replace(re, function (m) {
+      return new Array(m.length + 1).join(".");
+    });
+  }
+
+  function isDecoratorLine(str) {
+    if (!str || typeof str !== "string") return false;
+    var t = str.trim();
+    if (!t) return false;
+    // Bắt triệt để các dạng dòng trang trí o0o: ---o0o---, --- o0o ---, — o0o —, – o0o –, o0o
+    if (/^[\-\–\—\―\─\═\*\=_~\s]*o\s*0\s*o[\-\–\—\―\─\═\*\=_~\s]*$/i.test(t)) {
+      return true;
+    }
+    // Bắt các đường kẻ phân cách rác dài >= 5 ký tự (không chứa chữ hoặc dấu chấm điền biểu mẫu)
+    if (/^[\-\–\—\―\─\═\*\=_~o0\s]{5,}$/i.test(t)) {
+      return true;
+    }
+    return false;
+  }
+
+  function mergeBrokenLabelParagraphsInHtml(html) {
+    var pRegex = /<p\b[^>]*>([\s\S]*?)<\/p>/gi;
+    var matches = [];
+    var m;
+    while ((m = pRegex.exec(html)) !== null) {
+      matches.push({
+        start: m.index,
+        end: m.index + m[0].length,
+        full: m[0],
+        body: m[1]
+      });
+    }
+    if (matches.length < 2) return html;
+    var out = "";
+    var cursor = 0;
+    for (var idx = 0; idx < matches.length; idx++) {
+      var cur = matches[idx];
+      if (idx + 1 < matches.length) {
+        var nxt = matches[idx + 1];
+        var between = html.slice(cur.end, nxt.start);
+        if (/^\s*$/.test(between)) {
+          var curPlain = cur.body.replace(/<[^>]+>/g, "").replace(/&nbsp;/gi, " ").trim();
+          var nxtPlain = nxt.body.replace(/<[^>]+>/g, "").replace(/&nbsp;/gi, " ").trim();
+          if (curPlain.length > 0 && curPlain.length < 90 && /:\s*$/.test(curPlain) &&
+              nxtPlain.length >= 5 && /^[\.\s_…\-]+$/.test(nxtPlain)) {
+            var normDots = replaceUnderscoreFillWithDots(nxtPlain, 5);
+            out += html.slice(cursor, cur.start);
+            out += '<p style="font-family:&quot;Times New Roman&quot;, Times, serif; font-size:13pt; line-height:1.35; color:#000000; margin-top:4pt; margin-bottom:4pt; text-align:left; text-indent:0;">' +
+              cur.body.replace(/\s+$/, "") + " " + normDots + "</p>";
+            cursor = nxt.end;
+            idx++;
+            continue;
+          }
+        }
+      }
+      out += html.slice(cursor, cur.end);
+      cursor = cur.end;
+    }
+    out += html.slice(cursor);
+    return out;
   }
 
   function cleanListPrefix(text) {
@@ -36,28 +114,158 @@
            /<\/(?:table|div|p|section|article|span|td|tr|ul|ol)>/i.test(trimmed);
   }
 
+  function unescapeNewlines(str) {
+    if (!str || typeof str !== "string") return "";
+    return str.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\\t/g, "\t");
+  }
+
   function isInlineSnippet(text) {
     if (!text || typeof text !== "string") return true;
     var trimmed = text.trim();
-    if (trimmed.indexOf("\n") !== -1) return false;
+    if (trimmed.length > 120) return false;
+    if (trimmed.indexOf("\n") !== -1 || trimmed.indexOf("\\n") !== -1) return false;
     if (/^\|.*\|$/.test(trimmed)) return false;
     if (/^#{1,6}\s/.test(trimmed)) return false;
     if (isHtmlContent(trimmed)) return false;
     return true;
   }
 
+  function sanitizeWordHtml(html) {
+    if (!html || typeof html !== "string") return "";
+    var sanitized = html.replace(/[\u000B\v]/g, "\n");
+
+    // 1. Chuyển các thẻ <br> / <br /> nằm bên trong <p ...>...</p> thành ngắt đoạn chuẩn
+    var paraBreak = '</p><p style="font-family:&quot;Times New Roman&quot;, Times, serif; font-size:13pt; line-height:1.35; color:#000000; margin-top:4pt; margin-bottom:4pt; text-align:left; text-indent:0;">';
+    sanitized = sanitized.replace(/(<p\b[^>]*>)([\s\S]*?)(<\/p>)/gi, function (match, pOpen, pBody, pClose) {
+      var bodyReplaced = pBody.replace(/<br\s*\/?>/gi, paraBreak);
+      return pOpen + bodyReplaced + pClose;
+    });
+
+    // 1b. Gộp các đoạn nhãn bị tách rời trong HTML (BROKEN_LABEL_LINE) trước khi lọc decorator
+    sanitized = mergeBrokenLabelParagraphsInHtml(sanitized);
+
+    // 1c. Xóa các đoạn chỉ chứa decorator o0o hoặc dòng kẻ rác
+    sanitized = sanitized.replace(/(<p\b[^>]*>)([\s\S]*?)(<\/p>)/gi, function (match, pOpen, pBody, pClose) {
+      var plain = pBody.replace(/<[^>]+>/g, "").replace(/&nbsp;/gi, " ").trim();
+      if (plain && isDecoratorLine(plain)) {
+        return "";
+      }
+      return match;
+    });
+
+    // 2. Chuẩn hóa từng thẻ <p ...>...</p> tránh lỗi kéo toạc lề 2 bên và chuẩn hóa gạch dưới dài _{8,}
+    sanitized = sanitized.replace(/(<p\b)([^>]*)(>)([\s\S]*?)(<\/p>)/gi, function (match, pStart, pAttrs, pCloseTag, pContent, pEnd) {
+      var plainText = pContent.replace(/<[^>]+>/g, "").replace(/&nbsp;/gi, " ").trim();
+      if (/[^\s_]/.test(plainText) && /_{8,}/.test(plainText)) {
+        pContent = pContent.replace(/(^|>)([^<]+)/g, function (_, prefix, txt) {
+          return prefix + replaceUnderscoreFillWithDots(txt, 8);
+        });
+        plainText = pContent.replace(/<[^>]+>/g, "").replace(/&nbsp;/gi, " ").trim();
+      }
+      var hasFormDots = /(?:\.\s*){3,}|_{3,}|…{2,}/.test(plainText);
+      var hasLongDots = /(?:\.\s*){5,}/.test(plainText);
+      var hasColonWithDots = /:\s*(?:(?:\.\s*){2,}|-{5,})/.test(plainText);
+      var endsWithColon = /:\s*$/.test(plainText);
+      var isParenNote = /^\([^)]+\):?$/.test(plainText);
+      var isKinhGui = /^Kính\s+gửi/i.test(plainText);
+
+      if (hasFormDots || hasLongDots || hasColonWithDots || endsWithColon || isParenNote || isKinhGui) {
+        var newAttrs = pAttrs;
+        // Xóa thuộc tính align="justify" nếu có
+        newAttrs = newAttrs.replace(/\balign\s*=\s*["']?justify["']?/gi, 'align="left"');
+        if (/style\s*=\s*["'][^"']*["']/i.test(newAttrs)) {
+          newAttrs = newAttrs.replace(/style\s*=\s*(["'])([^"']*)(["'])/i, function (sMatch, q1, sVal, q2) {
+            var updatedStyle = sVal;
+            if (/text-align\s*:\s*justify/i.test(updatedStyle)) {
+              updatedStyle = updatedStyle.replace(/text-align\s*:\s*justify/gi, "text-align:left");
+            } else if (!/text-align\s*:\s*/i.test(updatedStyle)) {
+              updatedStyle += "; text-align:left";
+            }
+            if (/text-indent\s*:\s*[^;"]+/i.test(updatedStyle)) {
+              updatedStyle = updatedStyle.replace(/text-indent\s*:\s*[^;"]+/gi, "text-indent:0");
+            } else {
+              updatedStyle += "; text-indent:0";
+            }
+            return 'style=' + q1 + updatedStyle + q2;
+          });
+        } else {
+          newAttrs += ' style="text-align:left; text-indent:0;"';
+        }
+        return pStart + newAttrs + pCloseTag + pContent + pEnd;
+      }
+      return pStart + pAttrs + pCloseTag + pContent + pEnd;
+    });
+
+    // 3. Bọc bằng <div> với text-align:left; color:#000000; (TUYỆT ĐỐI KHÔNG để text-align:justify; trên wrapper <div>)
+    sanitized = sanitized.replace(/(<div\b[^>]*style\s*=\s*["'][^"']*)text-align\s*:\s*justify;?/gi, "$1text-align:left;");
+
+    var trimmed = sanitized.trim();
+    if (!/<div style="font-family/i.test(trimmed)) {
+      return '<div style="font-family:&quot;Times New Roman&quot;, Times, serif; mso-ascii-font-family:&quot;Times New Roman&quot;; mso-hansi-font-family:&quot;Times New Roman&quot;; font-size:13pt; line-height:1.35; color:#000000; text-align:left;">' + trimmed + '</div>';
+    }
+    return trimmed;
+  }
+
   function textToWordHtml(raw) {
     if (!raw) return "";
+    raw = unescapeNewlines(raw);
     if (isHtmlContent(raw)) {
-      var trimmedRaw = String(raw).trim();
-      if (!/<div style="font-family/i.test(trimmedRaw)) {
-        return '<div style="font-family:&quot;Times New Roman&quot;, Times, serif; mso-ascii-font-family:&quot;Times New Roman&quot;; mso-hansi-font-family:&quot;Times New Roman&quot;; font-size:13pt; line-height:1.35; color:#000000;">' + trimmedRaw + '</div>';
-      }
-      return trimmedRaw;
+      return sanitizeWordHtml(raw);
     }
-    var lines = String(raw).split(/\r?\n/);
-    var html = '<div style="font-family:&quot;Times New Roman&quot;, Times, serif; mso-ascii-font-family:&quot;Times New Roman&quot;; mso-hansi-font-family:&quot;Times New Roman&quot;; font-size:13pt; line-height:1.35; color:#000000; text-align:justify;">';
+    // Bảo vệ <br> trong dòng bảng Markdown | ... | để không làm vỡ cấu trúc bảng
+    var protectedRaw = String(raw).replace(/^(\|.*\|)$/gm, function (tblLine) {
+      return tblLine.replace(/<br\s*\/?>/gi, "__MD_TABLE_BR__");
+    });
+    protectedRaw = protectedRaw.replace(/[\u000B\v]/g, "\n").replace(/<br\s*\/?>/gi, "\n");
+    var rawLines = protectedRaw.split(/\r?\n/);
+    var lines = [];
+
+    for (var lIdx = 0; lIdx < rawLines.length; lIdx++) {
+      var curL = rawLines[lIdx];
+      var curTrim = curL.trim();
+
+      // Bỏ dòng trang trí rác o0o
+      if (isDecoratorLine(curTrim)) {
+        continue;
+      }
+
+      // Gộp dòng nhãn bị tách rời (BROKEN_LABEL_LINE)
+      // nếu dòng i kết thúc bằng dấu : (ngắn < 90 ký tự) VÀ dòng kế tiếp i + 1 CHỈ chứa toàn dấu chấm/gạch dưới/khoảng trắng (^[\.\s_…\-]+$ dài >= 5 ký tự)
+      if (curTrim.length > 0 && curTrim.length < 90 && /:\s*$/.test(curTrim) && lIdx + 1 < rawLines.length) {
+        var nextImmediate = rawLines[lIdx + 1].trim();
+        var mergedIdx = -1;
+        if (nextImmediate.length >= 5 && /^[\.\s_…\-]+$/.test(nextImmediate)) {
+          mergedIdx = lIdx + 1;
+        } else if (!nextImmediate) {
+          var nIdx = lIdx + 2;
+          while (nIdx < rawLines.length && !rawLines[nIdx].trim()) {
+            nIdx++;
+          }
+          if (nIdx < rawLines.length) {
+            var nextNonEmpty = rawLines[nIdx].trim();
+            if (nextNonEmpty.length >= 5 && /^[\.\s_…]+$/.test(nextNonEmpty)) {
+              mergedIdx = nIdx;
+            }
+          }
+        }
+        if (mergedIdx !== -1) {
+          var normDots = replaceUnderscoreFillWithDots(rawLines[mergedIdx].trim(), 5);
+          curL = curTrim + " " + normDots;
+          lIdx = mergedIdx;
+        }
+      }
+
+      // Chuẩn hóa dòng chỉ có gạch dưới dài _{8,} kèm nhãn, giữ nguyên dấu chấm của bản gốc
+      if (/[^\s_]/.test(curL) && /_{8,}/.test(curL)) {
+        curL = replaceUnderscoreFillWithDots(curL, 8);
+      }
+
+      lines.push(curL);
+    }
+
+    var html = '<div style="font-family:&quot;Times New Roman&quot;, Times, serif; mso-ascii-font-family:&quot;Times New Roman&quot;; mso-hansi-font-family:&quot;Times New Roman&quot;; font-size:13pt; line-height:1.35; color:#000000; text-align:left;">';
     var tableRows = [];
+    var pFontBase = 'font-family:&quot;Times New Roman&quot;, Times, serif; color:#000000; ';
 
     function flushTable() {
       if (!tableRows.length) return "";
@@ -87,7 +295,8 @@
       var line = lines[i].trim();
 
       if (/^\|.*\|$/.test(line)) {
-        var cells = line.split("|").slice(1, -1);
+        var cleanTableLine = line.replace(/__MD_TABLE_BR__/g, "<br />");
+        var cells = cleanTableLine.split("|").slice(1, -1);
         for (var cIdx = 0; cIdx < cells.length; cIdx++) cells[cIdx] = cells[cIdx].trim();
         var isSep = true;
         for (var k = 0; k < cells.length; k++) {
@@ -101,6 +310,82 @@
       }
 
       if (!line) continue;
+
+      // 1. Quốc hiệu (Nghị định 30/2020/NĐ-CP: Cỡ 12-13pt, in hoa, in đậm, căn giữa)
+      if (/^CỘNG\s+HÒA\s+XÃ\s+HỘI\s+CHỦ\s+NGHĨA\s+VIỆT\s+NAM/i.test(line)) {
+        html += '<p style="' + pFontBase + 'font-size:12pt; font-weight:bold; text-align:center; margin-top:2pt; margin-bottom:2pt; letter-spacing:0.3pt;"><b>' + formatInlineText(line) + '</b></p>';
+        continue;
+      }
+
+      // 2. Tiêu ngữ (Nghị định 30/2020/NĐ-CP: Cỡ 13-14pt, in đậm, căn giữa, có gạch nối phân cách)
+      if (/^Độc\s+lập\s+[–\-—]\s*Tự\s+do\s+[–\-—]\s*Hạnh\s+phúc/i.test(line)) {
+        html += '<p style="' + pFontBase + 'font-size:13pt; font-weight:bold; text-align:center; margin-top:2pt; margin-bottom:4pt;"><b>' + formatInlineText(line) + '</b></p>';
+        html += '<p style="' + pFontBase + 'text-align:center; margin-top:0pt; margin-bottom:8pt; font-size:10pt;"><u>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</u></p>';
+        continue;
+      }
+
+      // 3. Đường kẻ trang trí hoặc phân cách rác: ----------o0o----------, — o0o —, o0o, v.v.
+      if (isDecoratorLine(line)) {
+        continue;
+      }
+
+      // 4. Địa danh và ngày tháng (Nghị định 30: in nghiêng, căn phải)
+      if (/^(?:[A-Za-zÀ-ỹ\s\.\,]+,\s*)?ngày\s+\d+\s+tháng\s+\d+\s+năm\s+\d+/i.test(line) ||
+          /^(?:[A-Za-zÀ-ỹ\s\.\,]+,\s*)?ngày\s+\.{2,}\s*tháng\s+\.{2,}\s*năm\s+\.{2,}/i.test(line)) {
+        html += '<p style="' + pFontBase + 'font-size:13pt; font-style:italic; text-align:right; margin-top:6pt; margin-bottom:12pt; padding-right:15pt;"><em>' + formatInlineText(line) + '</em></p>';
+        continue;
+      }
+
+      // 5. Tiêu đề văn bản: ĐƠN KHIẾU NẠI, ĐƠN XIN..., TỜ TRÌNH, QUYẾT ĐỊNH, BÁO CÁO... (in hoa đậm, 14-16pt, căn giữa)
+      var isDocTitle = /^(ĐƠN\s+[A-ZÀ-Ỹ\s]+|TỜ\s+TRÌNH|QUYẾT\s+ĐỊNH|BÁO\s+CÁO|BIÊN\s+BẢN|GIẤY\s+[A-ZÀ-Ỹ\s]+|THÔNG\s+BÁO|BẢN\s+CAM\s+KẾT|GIẤY\s+XÁC\s+NHẬN)\b/i.test(line);
+      if (isDocTitle && line.length < 100) {
+        html += '<p style="' + pFontBase + 'font-size:15pt; font-weight:bold; text-align:center; margin-top:14pt; margin-bottom:4pt; text-transform:uppercase;"><b>' + formatInlineText(line) + '</b></p>';
+        continue;
+      }
+
+      // 6. Trích yếu: (Về việc: ...) (in nghiêng, căn giữa)
+      if (/^\(Về\s+việc:?[^\)]+\)/i.test(line)) {
+        html += '<p style="' + pFontBase + 'font-size:12pt; font-style:italic; text-align:center; margin-top:0pt; margin-bottom:12pt;"><em>' + formatInlineText(line) + '</em></p>';
+        continue;
+      }
+
+      // 7. Kính gửi: (in đậm, căn trái, thụt lề nhẹ)
+      if (/^Kính\s+gửi\s*:?/i.test(line)) {
+        var kgMatch = line.match(/^Kính\s+gửi\s*:?\s*([–\-—]\s*.+)$/i);
+        if (kgMatch) {
+          html += '<p style="' + pFontBase + 'font-size:13pt; font-weight:bold; text-align:left; text-indent:0; margin-top:8pt; margin-bottom:3pt; padding-left:15pt;"><b>Kính gửi:</b></p>';
+          html += '<p style="' + pFontBase + 'margin-top:2pt; margin-bottom:2pt; margin-left:30pt; text-align:left; text-indent:0;">– ' + formatInlineText(kgMatch[1].replace(/^[–\-—]\s*/, "")) + '</p>';
+        } else {
+          html += '<p style="' + pFontBase + 'font-size:13pt; font-weight:bold; text-align:left; text-indent:0; margin-top:8pt; margin-bottom:4pt; padding-left:15pt;"><b>' + formatInlineText(line) + '</b></p>';
+        }
+        continue;
+      }
+
+      // 8. Chữ ký cuối đơn (Người làm đơn, Thủ trưởng... căn phải)
+      if (/^(Người\s+làm\s+đơn|Người\s+viết\s+đơn|Người\s+khiếu\s+nại|Người\s+cam\s+đoan|Thủ\s+trưởng\s+đơn\s+vị|Giám\s+đốc|Hiệu\s+trưởng|Xác\s+nhận\s+của)\b/i.test(line)) {
+        html += '<p style="' + pFontBase + 'font-size:13pt; font-weight:bold; text-align:right; margin-top:14pt; margin-bottom:2pt; padding-right:25pt;"><b>' + formatInlineText(line) + '</b></p>';
+        continue;
+      }
+      if (/^\(Ký(?:\s+tên)?(?:,\s*ghi\s+rõ\s+họ\s+tên)?\)/i.test(line) || /^\(Ký\s+và\s+ghi\s+rõ\s+họ\s+tên\)/i.test(line)) {
+        html += '<p style="' + pFontBase + 'font-size:11pt; font-style:italic; text-align:right; margin-top:2pt; margin-bottom:30pt; padding-right:15pt;"><em>' + formatInlineText(line) + '</em></p>';
+        continue;
+      }
+
+      // Chú thích trong ngoặc đơn (sau Về việc và Ký): căn trái, nghiêng, không thụt lề
+      if (/^\([^\)]+\):?$/.test(line)) {
+        html += '<p style="' + pFontBase + 'font-size:12pt; font-style:italic; text-align:left; text-indent:0; margin-top:2pt; margin-bottom:4pt;"><em>' + formatInlineText(line) + '</em></p>';
+        continue;
+      }
+
+      // 9. Dòng điền thông tin biểu mẫu có dấu chấm chấm / gạch chân / chuỗi chấm dài dính liền sau câu (căn trái thẳng hàng, không thụt lề)
+      // VD: "Kết quả khám sức khỏe của tôi như sau: ...................." hoặc "quân sự tại: ...................."
+      var hasFormDots = /(?:\.\s*){3,}|_{3,}|…{2,}/.test(line);
+      var hasLongDots = /(?:\.\s*){5,}/.test(line);
+      var hasColonWithDots = /:\s*(?:(?:\.\s*){2,}|-{5,})/.test(line);
+      if (hasLongDots || hasFormDots || hasColonWithDots) {
+        html += '<p style="text-align:left; text-indent:0; font-family:\'Times New Roman\', Times, serif; font-size:13pt; line-height:1.4; color:#000000; margin-top:4pt; margin-bottom:4pt;">' + formatInlineText(line) + '</p>';
+        continue;
+      }
 
       if (/^(\-{3,}|\*{3,}|_{3,})$/.test(line)) {
         html += '<hr style="border:0; border-top:1px solid #999; margin:8pt 0;" />';
@@ -116,14 +401,14 @@
       if (isLessonTitle) {
         var isSubject = /^(TIẾNG VIỆT|TOÁN|TỰ NHIÊN VÀ XÃ HỘI|ĐẠO ĐỨC|HOẠT ĐỘNG TRẢI NGHIỆM|LỊCH SỬ VÀ ĐỊA LÍ|KHOA HỌC|TIN HỌC|CÔNG NGHỆ|MĨ THUẬT|ÂM NHẠC|GIÁO DỤC THỂ CHẤT)\b/i.test(line);
         var uStyle = isSubject ? " text-decoration:underline;" : "";
-        html += '<p style="font-size:13pt; font-weight:bold; text-align:center; margin-top:3pt; margin-bottom:3pt;' + uStyle + '"><b>' + formatInlineText(line) + '</b></p>';
+        html += '<p style="' + pFontBase + 'font-size:13pt; font-weight:bold; text-align:center; margin-top:3pt; margin-bottom:3pt;' + uStyle + '"><b>' + formatInlineText(line) + '</b></p>';
         continue;
       }
 
       // Nhận diện mục La Mã: I. Yêu cầu cần đạt, II. Đồ dùng dạy học, III. Các hoạt động dạy và học chủ yếu
       var romanMatch = line.match(/^([IVXLCDM]+)\.\s*(.+)$/i);
       if (romanMatch) {
-        html += '<p style="font-size:13pt; font-weight:bold; margin-top:10pt; margin-bottom:4pt; text-align:left;"><b>' + formatInlineText(line) + '</b></p>';
+        html += '<p style="' + pFontBase + 'font-size:13pt; font-weight:bold; margin-top:10pt; margin-bottom:4pt; text-align:left; text-indent:0;"><b>' + formatInlineText(line) + '</b></p>';
         continue;
       }
 
@@ -131,7 +416,7 @@
       if (hMatch) {
         var hLevel = hMatch[1].length;
         var fSize = hLevel === 1 ? "14pt" : (hLevel === 2 ? "13pt" : "12pt");
-        html += '<p style="font-size:' + fSize + '; font-weight:bold; margin-top:10pt; margin-bottom:4pt; text-align:justify;"><b>' + formatInlineText(hMatch[2]) + '</b></p>';
+        html += '<p style="' + pFontBase + 'font-size:' + fSize + '; font-weight:bold; margin-top:10pt; margin-bottom:4pt; text-align:left; text-indent:0;"><b>' + formatInlineText(hMatch[2]) + '</b></p>';
         continue;
       }
 
@@ -141,20 +426,36 @@
         var prefix = numItemMatch[1];
         var rest = numItemMatch[2];
         if (/^[^:]+:/.test(rest)) {
-          html += '<p style="margin-top:6pt; margin-bottom:4pt; text-align:justify; font-weight:bold;"><b>' + prefix + ' ' + formatInlineText(rest) + '</b></p>';
+          html += '<p style="' + pFontBase + 'margin-top:6pt; margin-bottom:4pt; text-align:left; text-indent:0; font-weight:bold;"><b>' + prefix + ' ' + formatInlineText(rest) + '</b></p>';
         } else {
-          html += '<p style="margin-top:4pt; margin-bottom:4pt; text-align:justify;"><b>' + prefix + '</b> ' + formatInlineText(rest) + '</p>';
+          html += '<p style="' + pFontBase + 'margin-top:4pt; margin-bottom:4pt; text-align:left; text-indent:0;"><b>' + prefix + '</b> ' + formatInlineText(rest) + '</p>';
         }
         continue;
       }
 
-      var bulletMatch = line.match(/^[\*\-\+•]\s*(.+)$/);
+      // Nhận diện gạch đầu dòng (hỗ trợ cả gạch nối -, en-dash –, em-dash — và dấu chấm tròn •)
+      var bulletMatch = line.match(/^[\*\-\+•–—]\s*(.+)$/);
       if (bulletMatch) {
-        html += '<p style="margin-top:3pt; margin-bottom:3pt; margin-left:18pt; text-align:justify;">- ' + formatInlineText(bulletMatch[1]) + '</p>';
+        html += '<p style="' + pFontBase + 'margin-top:2pt; margin-bottom:2pt; margin-left:30pt; text-align:left; text-indent:0;">– ' + formatInlineText(bulletMatch[1]) + '</p>';
         continue;
       }
 
-      html += '<p style="margin-top:4pt; margin-bottom:6pt; text-align:justify; text-indent:0.3in;">' + formatInlineText(line) + '</p>';
+      // Dòng giới thiệu ngắn kết thúc bằng dấu hai chấm (tránh căn đều kéo giãn khoảng trắng)
+      if (line.length < 180 && /:\s*$/.test(line)) {
+        html += '<p style="' + pFontBase + 'margin-top:4pt; margin-bottom:4pt; text-align:left; text-indent:0; font-size:13pt; line-height:1.35;">' + formatInlineText(line) + '</p>';
+        continue;
+      }
+
+      // Đoạn văn thông thường: chỉ gán justify nếu >= 60 ký tự và tuyệt đối không chứa chuỗi chấm dài/dấu kết hai chấm; < 60 ký tự căn trái
+      if (line.length >= 60) {
+        if (/(?:\.\s*){5,}|(?:\.\s*){3,}|_{3,}|…{2,}/.test(line) || /:\s*$/.test(line) || /^\([^\)]+\):?$/.test(line)) {
+          html += '<p style="text-align:left; text-indent:0; font-family:\'Times New Roman\', Times, serif; font-size:13pt; line-height:1.4; color:#000000; margin-top:4pt; margin-bottom:4pt;">' + formatInlineText(line) + '</p>';
+        } else {
+          html += '<p style="' + pFontBase + 'margin-top:4pt; margin-bottom:6pt; text-align:justify; text-indent:0.3in; font-size:13pt; line-height:1.35;">' + formatInlineText(line) + '</p>';
+        }
+      } else {
+        html += '<p style="' + pFontBase + 'margin-top:4pt; margin-bottom:6pt; text-align:left; text-indent:0.3in; font-size:13pt; line-height:1.35;">' + formatInlineText(line) + '</p>';
+      }
     }
 
     if (tableRows.length) html += flushTable();
@@ -166,6 +467,7 @@
     if (!newText || !String(newText).trim()) {
       return Promise.reject(new Error("Nội dung thay thế không được để trống."));
     }
+    newText = unescapeNewlines(newText);
     var run = assertWord(options);
     return run(function (context) {
       var selection = context.document.getSelection();
@@ -229,18 +531,20 @@
           }
         }
 
-        if (insertedRange && insertedRange.font) {
-          try {
-            insertedRange.font.name = origFontName;
-            insertedRange.font.size = origFontSize;
-            if (origItalic) insertedRange.font.italic = true;
-          } catch (_) {}
-        } else if (selection.font) {
-          try {
-            selection.font.name = origFontName;
-            selection.font.size = origFontSize;
-            if (origItalic) selection.font.italic = true;
-          } catch (_) {}
+        if (isList || isInline) {
+          if (insertedRange && insertedRange.font) {
+            try {
+              insertedRange.font.name = origFontName;
+              insertedRange.font.size = origFontSize;
+              if (origItalic) insertedRange.font.italic = true;
+            } catch (_) {}
+          } else if (selection.font) {
+            try {
+              selection.font.name = origFontName;
+              selection.font.size = origFontSize;
+              if (origItalic) selection.font.italic = true;
+            } catch (_) {}
+          }
         }
 
         return context.sync().catch(function (syncErr) {
@@ -278,6 +582,7 @@
     if (!text || !String(text).trim()) {
       return Promise.reject(new Error("Nội dung chèn không được để trống."));
     }
+    text = unescapeNewlines(text);
     var html = textToWordHtml(text);
     var run = assertWord(options);
     return run(function (context) {
@@ -302,6 +607,61 @@
         throw syncErr;
       }).then(function () {
         return { success: true, action: "insertAfterSelection", htmlApplied: true };
+      });
+    });
+  }
+
+  var lastDocumentSnapshot = null;
+
+  function applyReplaceDocument(newText, options) {
+    if (!newText || !String(newText).trim()) {
+      return Promise.reject(new Error("Nội dung thay thế không được để trống."));
+    }
+    newText = unescapeNewlines(newText);
+    var html = textToWordHtml(newText);
+    var run = assertWord(options);
+    return run(function (context) {
+      var body = context.document.body;
+      try {
+        body.load(["text"]);
+      } catch (_) {}
+      return context.sync().catch(function () { return null; }).then(function () {
+        var oldText = "";
+        try { oldText = body.text || ""; } catch (_) {}
+        var snapshot = {
+          action: "replaceDocument",
+          timestamp: Date.now(),
+          text: oldText,
+          newTextSnippet: (newText || "").slice(0, 100)
+        };
+        lastDocumentSnapshot = snapshot;
+
+        var insertLoc = root.Word && root.Word.InsertLocation ? root.Word.InsertLocation.replace : "Replace";
+        if (typeof body.insertHtml === "function") {
+          try {
+            body.insertHtml(html, insertLoc);
+          } catch (_) {
+            body.insertText(newText, insertLoc);
+          }
+        } else {
+          body.insertText(newText, insertLoc);
+        }
+        return context.sync().catch(function (syncErr) {
+          if (syncErr && (syncErr.code === "InvalidArgument" || /InvalidArgument/i.test(syncErr.message || ""))) {
+            body.insertText(newText, insertLoc);
+            return context.sync();
+          }
+          throw syncErr;
+        }).then(function () {
+          if (body && body.paragraphs) {
+            return lintAndFixWordDocument(options, { run: run }).then(function (lintRes) {
+              return { success: true, action: "replaceDocument", htmlApplied: true, lint: lintRes, snapshot: snapshot };
+            }).catch(function () {
+              return { success: true, action: "replaceDocument", htmlApplied: true, snapshot: snapshot };
+            });
+          }
+          return { success: true, action: "replaceDocument", htmlApplied: true, snapshot: snapshot };
+        });
       });
     });
   }
@@ -1195,11 +1555,74 @@
       var selection = context.document.getSelection();
       if (!format) return context.sync().then(function () { return { success: true }; });
 
-      if (typeof format.bold === "boolean") selection.font.bold = format.bold;
-      if (typeof format.italic === "boolean") selection.font.italic = format.italic;
+      var sFont = selection.font;
+      if (sFont) {
+        if (typeof format.bold === "boolean") { try { sFont.bold = format.bold; } catch (_) {} }
+        if (typeof format.italic === "boolean") { try { sFont.italic = format.italic; } catch (_) {} }
+        if (format.fontName && typeof format.fontName === "string") { try { sFont.name = format.fontName; } catch (_) {} }
+        if (typeof format.fontSize === "number" && format.fontSize > 0) { try { sFont.size = format.fontSize; } catch (_) {} }
+        var targetColor = format.fontColor || format.color;
+        if (targetColor && typeof targetColor === "string") { try { sFont.color = targetColor; } catch (_) {} }
+      }
       if (format.heading && typeof format.heading === "string") {
         try { selection.style = format.heading; } catch (_) {}
       }
+
+      var targetAlign = format.align || format.alignment;
+      if (targetAlign && typeof targetAlign === "string") {
+        var alignVal = targetAlign;
+        var low = targetAlign.toLowerCase();
+        var wordAlign = root.Word && root.Word.Alignment;
+        if (wordAlign) {
+          if (low === "center" || low === "centered") alignVal = wordAlign.centered || "Centered";
+          else if (low === "left") alignVal = wordAlign.left || "Left";
+          else if (low === "right") alignVal = wordAlign.right || "Right";
+          else if (low === "justify" || low === "justified") alignVal = wordAlign.justified || "Justified";
+        } else {
+          if (low === "center") alignVal = "Centered";
+          else if (low === "left") alignVal = "Left";
+          else if (low === "right") alignVal = "Right";
+          else if (low === "justify") alignVal = "Justified";
+        }
+
+        var isCenterOrRight = (low === "center" || low === "centered" || low === "right");
+
+        try {
+          if (selection.paragraphFormat) {
+            selection.paragraphFormat.alignment = alignVal;
+            if (isCenterOrRight) {
+              try { selection.paragraphFormat.firstLineIndent = 0; } catch (_) {}
+            }
+          }
+        } catch (_) {}
+
+        try {
+          if (selection.paragraphs) {
+            selection.paragraphs.load(["items"]);
+            return context.sync().then(function () {
+              if (selection.paragraphs.items && selection.paragraphs.items.length > 0) {
+                for (var pi = 0; pi < selection.paragraphs.items.length; pi++) {
+                  var sp = selection.paragraphs.items[pi];
+                  var sFmt = sp.paragraphFormat || sp.format;
+                  if (sFmt) {
+                    try { sFmt.alignment = alignVal; } catch (_) {}
+                    if (isCenterOrRight) {
+                      try { sFmt.firstLineIndent = 0; } catch (_) {}
+                    }
+                  }
+                  if (isCenterOrRight && "firstLineIndent" in sp) {
+                    try { sp.firstLineIndent = 0; } catch (_) {}
+                  }
+                }
+              }
+              return context.sync().then(function () {
+                return { success: true, action: "formatSelection", format: format };
+              });
+            });
+          }
+        } catch (_) {}
+      }
+
       return context.sync().then(function () {
         return { success: true, action: "formatSelection", format: format };
       });
@@ -1227,6 +1650,7 @@
 
       return context.sync().then(function () {
         var fontName = (options && options.fontName) || "Times New Roman";
+        var fontColor = (options && (options.fontColor || options.color)) || "#000000";
         var lineSpacing = (options && typeof options.lineSpacing === "number") ? options.lineSpacing : 18;
         if (lineSpacing <= 3) lineSpacing = Math.round(lineSpacing * 14.4);
         var spaceAfter = (options && typeof options.spaceAfter === "number") ? options.spaceAfter : 6;
@@ -1240,12 +1664,34 @@
         try {
           if (body && body.font) {
             body.font.name = fontName;
+            if (fontColor) body.font.color = fontColor;
           }
         } catch (_) {}
+
+        function resolveAlignment(alignStr) {
+          var wordAlign = root.Word && root.Word.Alignment;
+          if (!wordAlign) return alignStr;
+          if (alignStr === "Centered") return wordAlign.centered || "Centered";
+          if (alignStr === "Right") return wordAlign.right || "Right";
+          if (alignStr === "Left") return wordAlign.left || "Left";
+          if (alignStr === "Justified") return wordAlign.justified || "Justified";
+          return alignStr;
+        }
 
         for (var i = 0; i < paraCount; i++) {
           var p = paragraphs.items[i];
           var pText = p.text || "";
+
+          // Tự động giải phóng đoạn văn bị kẹt ký tự escaped '\n' hoặc ngắt dòng mềm \u000B (\v)
+          if ((pText.indexOf("\\n") !== -1 || pText.indexOf("\u000B") !== -1 || pText.indexOf("\v") !== -1) && typeof p.insertHtml === "function") {
+            try {
+              var cleanParaHtml = textToWordHtml(pText.replace(/[\u000B\v]/g, "\n"));
+              var insertLoc = (root.Word && root.Word.InsertLocation && root.Word.InsertLocation.replace) ? root.Word.InsertLocation.replace : "Replace";
+              p.insertHtml(cleanParaHtml, insertLoc);
+              continue;
+            } catch (_) {}
+          }
+
           var style = String(p.style || "").toLowerCase();
           var pFont = p.font;
           if (!pFont) {
@@ -1258,14 +1704,24 @@
             pFmt = p.paragraphFormat || p.format || {};
           }
 
-          // 1. Đồng bộ Font chữ toàn bộ văn bản
+          // 1. Đồng bộ Font chữ & Màu chữ toàn bộ văn bản
           if (pFont) {
             pFont.name = fontName;
+            pFont.color = fontColor;
+            if (options && typeof options.fontSize === "number" && options.fontSize > 0) {
+              pFont.size = options.fontSize;
+            }
+            if (options && typeof options.bold === "boolean") {
+              pFont.bold = options.bold;
+            }
+            if (options && typeof options.italic === "boolean") {
+              pFont.italic = options.italic;
+            }
           }
 
           // 2. Cỡ chữ và khoảng cách phân cấp theo Heading / Tiêu đề
           if (/heading\s*1|tiêu\s*đề\s*1/i.test(style)) {
-            if (pFont) {
+            if (pFont && (!options || typeof options.fontSize !== "number")) {
               pFont.size = 14;
               pFont.bold = true;
             }
@@ -1276,7 +1732,7 @@
             }
             headingCount++;
           } else if (/heading\s*2|tiêu\s*đề\s*2/i.test(style)) {
-            if (pFont) {
+            if (pFont && (!options || typeof options.fontSize !== "number")) {
               pFont.size = 13;
               pFont.bold = true;
             }
@@ -1287,7 +1743,7 @@
             }
             headingCount++;
           } else if (/heading\s*3|tiêu\s*đề\s*3/i.test(style)) {
-            if (pFont) {
+            if (pFont && (!options || typeof options.fontSize !== "number")) {
               pFont.size = 13;
               pFont.bold = true;
               pFont.italic = true;
@@ -1299,7 +1755,7 @@
             }
             headingCount++;
           } else if (/title|tiêu\s*đề\s*chính/i.test(style)) {
-            if (pFont) {
+            if (pFont && (!options || typeof options.fontSize !== "number")) {
               pFont.size = 16;
               pFont.bold = true;
             }
@@ -1311,7 +1767,7 @@
             headingCount++;
           } else {
             // Nội dung văn bản thông thường (Chuẩn thể thức hành chính: 13pt, giãn dòng 1.25, giãn đoạn 6pt)
-            if (pFont && !p.isListItem) {
+            if (pFont && !p.isListItem && (!options || typeof options.fontSize !== "number")) {
               pFont.size = 13;
             }
             if (pFmt) {
@@ -1319,22 +1775,81 @@
               pFmt.spaceBefore = 0;
               pFmt.spaceAfter = spaceAfter;
 
-              if (root.Word && root.Word.Alignment && root.Word.Alignment.justified) {
-                try { pFmt.alignment = root.Word.Alignment.justified; } catch (_) {}
+              var trimmed = pText.trim();
+              var isSampleNarrative = /văn\s*bản\s*(?:mẫu|thử\s*nghiệm)/i.test(trimmed);
+
+              // Phân loại thông minh căn lề theo nội dung đoạn
+              var isQuocHieu = /^CỘNG\s+HÒA\s+XÃ\s+HỘI\s+CHỦ\s+NGHĨA\s+VIỆT\s+NAM/i.test(trimmed);
+              var isTieuNgu = /^Độc\s+lập\s+[–\-—]\s*Tự\s+do\s+[–\-—]\s*Hạnh\s+phúc/i.test(trimmed);
+              var isDocTitle = /^(ĐƠN\s+[A-ZÀ-Ỹ\s]+|TỜ\s+TRÌNH|QUYẾT\s+ĐỊNH|BÁO\s+CÁO|BIÊN\s+BẢN|GIẤY\s+[A-ZÀ-Ỹ\s]+|THÔNG\s+BÁO|BẢN\s+CAM\s+KẾT|GIẤY\s+XÁC\s+NHẬN)\b/i.test(trimmed) && trimmed.length < 120;
+              var isTrichYeu = /^\(Về\s+việc:?[^\)]+\)/i.test(trimmed);
+
+              var isDiaDanh = /^(?:[A-Za-zÀ-ỹ\s\.\,]+,\s*)?ngày\s+\d+\s+tháng\s+\d+\s+năm\s+\d+/i.test(trimmed) || /^(?:[A-Za-zÀ-ỹ\s\.\,]+,\s*)?ngày\s+\.{2,}\s*tháng\s+\.{2,}\s*năm\s+\.{2,}/i.test(trimmed);
+              var isChuKy = /^(Người\s+làm\s+đơn|Người\s+viết\s+đơn|Người\s+khiếu\s+nại|Người\s+cam\s+đoan|Thủ\s+trưởng\s+đơn\s+vị|Giám\s+đốc|Hiệu\s+trưởng|Xác\s+nhận\s+của)\b/i.test(trimmed) || /^\(Ký(?:\s+tên)?(?:,\s*ghi\s+rõ\s+họ\s+tên)?\)/i.test(trimmed) || /^\(Ký\s+và\s+ghi\s+rõ\s+họ\s+tên\)/i.test(trimmed);
+
+              var isKinhGui = /^Kính\s+gửi\s*:?/i.test(trimmed);
+              var isBullet = /^[\*\-\+•–—]/.test(trimmed);
+              var isListItem = Boolean(p.isListItem);
+              var isFormDots = /(?:\.\s*){3,}|_{3,}|…{2,}/.test(trimmed);
+              var isColonEnd = trimmed.length < 180 && /:\s*$/.test(trimmed);
+              var hasColonInside = /:\s*(?:[\u000B\v\r\n]|$)/.test(trimmed);
+              var hasManualBreak = /[\u000B\v\r\n]/.test(pText);
+              var isParenNote = /^\([^\)]+\):?$/.test(trimmed);
+              var isShortLine = trimmed.length < 60 && !isSampleNarrative;
+              var isStretchedRisk = isFormDots || isColonEnd || hasColonInside || hasManualBreak || isParenNote || isShortLine;
+
+              if (isQuocHieu || isTieuNgu || isDocTitle || isTrichYeu) {
+                try { pFmt.alignment = resolveAlignment("Centered"); } catch (_) {}
+                try { pFmt.firstLineIndent = 0; } catch (_) {}
+              } else if (isDiaDanh || isChuKy) {
+                try { pFmt.alignment = resolveAlignment("Right"); } catch (_) {}
+                try { pFmt.firstLineIndent = 0; } catch (_) {}
+              } else if (isKinhGui || isBullet || isListItem || isStretchedRisk) {
+                try { pFmt.alignment = resolveAlignment("Left"); } catch (_) {}
+                try { pFmt.firstLineIndent = 0; } catch (_) {}
               } else {
-                try { pFmt.alignment = "Justified"; } catch (_) {}
+                var chosenAlign = "Justified";
+                if (options && options.align) {
+                  var oLow = String(options.align).toLowerCase();
+                  if (oLow === "left") chosenAlign = "Left";
+                  else if (oLow === "center" || oLow === "centered") chosenAlign = "Centered";
+                  else if (oLow === "right") chosenAlign = "Right";
+                  else chosenAlign = "Justified";
+                }
+                try { pFmt.alignment = resolveAlignment(chosenAlign); } catch (_) {}
+                if (chosenAlign === "Centered" || chosenAlign === "Right") {
+                  try { pFmt.firstLineIndent = 0; } catch (_) {}
+                }
               }
             }
           }
         }
 
-        // 3. Tự động căn chỉnh bảng biểu vừa vặn trang và căn giữa
+        // 3. Tự động căn chỉnh bảng biểu vừa vặn trang, căn giữa và đồng bộ font & cỡ chữ
         var tableCount = tables.items ? tables.items.length : 0;
         if (tableCount > 0) {
           for (var t = 0; t < tableCount; t++) {
             var tbl = tables.items[t];
             try {
-              if (tbl && tbl.font) tbl.font.name = fontName;
+              if (tbl && tbl.font) {
+                tbl.font.name = fontName;
+                if (fontColor) tbl.font.color = fontColor;
+                if (options && typeof options.fontSize === "number" && options.fontSize > 0) {
+                  tbl.font.size = options.fontSize;
+                }
+              }
+            } catch (_) {}
+            try {
+              if (tbl && typeof tbl.getRange === "function") {
+                var tblRange = tbl.getRange();
+                if (tblRange && tblRange.font) {
+                  tblRange.font.name = fontName;
+                  if (fontColor) tblRange.font.color = fontColor;
+                  if (options && typeof options.fontSize === "number" && options.fontSize > 0) {
+                    tblRange.font.size = options.fontSize;
+                  }
+                }
+              }
             } catch (_) {}
             if (autofitTables) {
               try {
@@ -1350,12 +1865,13 @@
         }
 
         return context.sync().then(function () {
+          var cleanPromise = Promise.resolve();
           // 4. Xóa khoảng trắng thừa (Double spaces lặp lại)
           if (cleanSpaces && typeof body.search === "function") {
             try {
               var spaceSearch = body.search("  ", { matchCase: false, matchWholeWord: false });
               spaceSearch.load("items");
-              return context.sync().then(function () {
+              cleanPromise = context.sync().then(function () {
                 if (spaceSearch.items && spaceSearch.items.length > 0) {
                   cleanedSpacesCount = spaceSearch.items.length;
                   for (var s = 0; s < spaceSearch.items.length; s++) {
@@ -1363,41 +1879,868 @@
                   }
                   return context.sync();
                 }
-              }).then(function () {
-                return {
-                  success: true,
-                  action: "standardizeFormatting",
-                  host: "Word",
-                  paragraphsFormatted: paraCount,
-                  headingsStandardized: headingCount,
-                  tablesStandardized: tableCount,
-                  cleanedSpaces: cleanedSpacesCount,
-                  fontApplied: fontName
-                };
-              });
+              }).catch(function () {});
             } catch (_) {}
           }
 
+          return cleanPromise.then(function () {
+            var finishObj = {
+              success: true,
+              action: "standardizeFormatting",
+              host: "Word",
+              paragraphsFormatted: paraCount,
+              headingsStandardized: headingCount,
+              tablesStandardized: tableCount,
+              cleanedSpaces: cleanedSpacesCount,
+              fontApplied: fontName
+            };
+            if (!options || !options._skipAudit) {
+              return lintAndFixWordDocument(options, (runnerOptions && runnerOptions.run) ? runnerOptions : options).then(function (lintRes) {
+                finishObj.lint = lintRes;
+                finishObj.audit = lintRes && lintRes.audit ? lintRes.audit : undefined;
+                return finishObj;
+              }).catch(function () {
+                return finishObj;
+              });
+            }
+            return finishObj;
+          });
+        });
+      });
+    });
+  }
+
+  function auditWordLayout(options, runnerOptions) {
+    var run = assertWord((runnerOptions && runnerOptions.run) ? runnerOptions : options);
+    var targetFont = (options && options.fontName) || "Times New Roman";
+
+    return run(function (context) {
+      var doc = context.document;
+      var body = doc && doc.body;
+      if (!body || !body.paragraphs) {
+        return context.sync().then(function () {
+          return {
+            isClean: true,
+            issues: [],
+            stats: {
+              paragraphCount: 0,
+              tableCount: 0,
+              issuesCount: 0,
+              stretchedJustifiedCount: 0,
+              unresolvedBreakCount: 0,
+              fontMismatchCount: 0
+            }
+          };
+        });
+      }
+
+      var paragraphs = body.paragraphs;
+      var tables = body.tables;
+
+      if (paragraphs && typeof paragraphs.load === "function") {
+        try {
+          paragraphs.load(["text", "style", "isListItem"]);
+        } catch (_) {
+          try { paragraphs.load(["text"]); } catch (_) {}
+        }
+      }
+
+      if (tables && typeof tables.load === "function") {
+        try {
+          tables.load(["rowCount"]);
+        } catch (_) {}
+      }
+
+      return context.sync().then(function () {
+        var issues = [];
+        var paraCount = (paragraphs && paragraphs.items) ? paragraphs.items.length : 0;
+        var tableCount = (tables && tables.items) ? tables.items.length : 0;
+        var stretchedCount = 0;
+        var breakCount = 0;
+        var fontMismatchCount = 0;
+
+        for (var i = 0; i < paraCount; i++) {
+          var p = paragraphs.items[i];
+          var pText = p.text || "";
+          var pTrimmed = pText.trim();
+
+          // 1. Kiểm tra UNRESOLVED_LINE_BREAK (\u000B, \v, literal \n)
+          if (pText.indexOf("\u000B") !== -1 || pText.indexOf("\v") !== -1 || pText.indexOf("\\n") !== -1) {
+            breakCount++;
+            issues.push({
+              type: "UNRESOLVED_LINE_BREAK",
+              index: i,
+              text: pTrimmed.slice(0, 100),
+              message: "Đoạn văn chứa ký tự ngắt dòng mềm (\\v) hoặc literal '\\n'."
+            });
+          }
+
+          // 2. Kiểm tra STRETCHED_JUSTIFIED_FIELD
+          var pFmt = p.paragraphFormat || p.format || {};
+          var pAlign = pFmt.alignment || p.alignment || "";
+          var isJustified = String(pAlign).toLowerCase() === "justified";
+
+          var hasDotsOrDashes = /(?:\.\s*){3,}|_{3,}|…{2,}/.test(pTrimmed);
+          var hasLongDots = /(?:\.\s*){5,}/.test(pTrimmed);
+          var endsWithColon = /:\s*$/.test(pTrimmed);
+          var hasColonInside = /:\s*(?:[\u000B\v\r\n]|$)/.test(pTrimmed);
+          var hasManualBreak = /[\u000B\v\r\n]/.test(pTrimmed);
+          var isParenNote = /^\([^\)]+\):?$/.test(pTrimmed);
+
+          if (isJustified && (hasDotsOrDashes || hasLongDots || endsWithColon || hasColonInside || hasManualBreak || isParenNote)) {
+            stretchedCount++;
+            issues.push({
+              type: "STRETCHED_JUSTIFIED_FIELD",
+              index: i,
+              text: pTrimmed.slice(0, 100),
+              alignment: pAlign,
+              message: "Đoạn văn biểu mẫu chứa trường điền/dấu hai chấm bị căn đều hai bên (Justified) gây toạc chữ."
+            });
+          }
+
+          // 3. Kiểm tra FONT_MISMATCH
+          var pFont = p.font || {};
+          var fName = pFont.name || (p.font && p.font.name) || "";
+          if (fName && fName.toLowerCase() !== targetFont.toLowerCase()) {
+            fontMismatchCount++;
+            issues.push({
+              type: "FONT_MISMATCH",
+              index: i,
+              target: "paragraph",
+              currentFont: fName,
+              expectedFont: targetFont,
+              message: "Font chữ của đoạn văn là '" + fName + "', không khớp với font chuẩn '" + targetFont + "'."
+            });
+          }
+        }
+
+        // Kiểm tra font bảng
+        for (var t = 0; t < tableCount; t++) {
+          var tbl = tables.items[t];
+          var tFont = (tbl.font && tbl.font.name) || "";
+          if (tFont && tFont.toLowerCase() !== targetFont.toLowerCase()) {
+            fontMismatchCount++;
+            issues.push({
+              type: "FONT_MISMATCH",
+              target: "table",
+              tableIndex: t,
+              currentFont: tFont,
+              expectedFont: targetFont,
+              message: "Bảng biểu chứa font '" + tFont + "', không khớp với font chuẩn '" + targetFont + "'."
+            });
+          }
+          if (tbl.rows && tbl.rows.items) {
+            for (var ri = 0; ri < tbl.rows.items.length; ri++) {
+              var row = tbl.rows.items[ri];
+              if (row.cells && row.cells.items) {
+                for (var ci = 0; ci < row.cells.items.length; ci++) {
+                  var cell = row.cells.items[ci];
+                  var cFont = (cell.font && cell.font.name) || "";
+                  if (cFont && cFont.toLowerCase() !== targetFont.toLowerCase()) {
+                    fontMismatchCount++;
+                    issues.push({
+                      type: "FONT_MISMATCH",
+                      target: "cell",
+                      tableIndex: t,
+                      rowIndex: ri,
+                      cellIndex: ci,
+                      currentFont: cFont,
+                      expectedFont: targetFont,
+                      message: "Ô bảng chứa font '" + cFont + "', không khớp với font chuẩn '" + targetFont + "'."
+                    });
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        return {
+          isClean: issues.length === 0,
+          issues: issues,
+          stats: {
+            paragraphCount: paraCount,
+            tableCount: tableCount,
+            issuesCount: issues.length,
+            stretchedJustifiedCount: stretchedCount,
+            unresolvedBreakCount: breakCount,
+            fontMismatchCount: fontMismatchCount
+          }
+        };
+      });
+    });
+  }
+
+  function lintAndFixWordDocument(options, runnerOptions) {
+    var run = assertWord((runnerOptions && runnerOptions.run) ? runnerOptions : options);
+    var fontName = (options && options.fontName) || "Times New Roman";
+    var fontColor = (options && (options.fontColor || options.color)) || "#000000";
+    var lineSpacing = (options && typeof options.lineSpacing === "number") ? options.lineSpacing : 18;
+    if (lineSpacing <= 3) lineSpacing = Math.round(lineSpacing * 14.4);
+
+    return run(function (context) {
+      var doc = context.document;
+      var body = doc && doc.body;
+      if (!body || !body.paragraphs) {
+        return context.sync().then(function () {
           return {
             success: true,
-            action: "standardizeFormatting",
-            host: "Word",
-            paragraphsFormatted: paraCount,
-            headingsStandardized: headingCount,
-            tablesStandardized: tableCount,
-            cleanedSpaces: cleanedSpacesCount,
-            fontApplied: fontName
+            fixedIssues: [],
+            audit: {
+              isClean: true,
+              issues: [],
+              stats: { paragraphCount: 0, tableCount: 0, issuesCount: 0, stretchedJustifiedCount: 0, unresolvedBreakCount: 0, fontMismatchCount: 0 }
+            }
+          };
+        });
+      }
+
+      var paragraphs = body.paragraphs;
+      var tables = body.tables;
+
+      if (paragraphs && typeof paragraphs.load === "function") {
+        try {
+          paragraphs.load(["text", "style", "isListItem"]);
+        } catch (_) {
+          try { paragraphs.load(["text"]); } catch (_) {}
+        }
+      }
+
+      if (tables && typeof tables.load === "function") {
+        try {
+          tables.load(["rowCount"]);
+        } catch (_) {}
+      }
+
+      return context.sync().then(function () {
+        var paraCount = (paragraphs && paragraphs.items) ? paragraphs.items.length : 0;
+        var fixedIssues = [];
+
+        var wordAlign = root.Word && root.Word.Alignment;
+        var leftAlign = (wordAlign && wordAlign.left) ? wordAlign.left : "Left";
+
+        for (var i = 0; i < paraCount; i++) {
+          var p = paragraphs.items[i];
+          var pText = p.text || "";
+          var pTrimmed = pText.trim();
+
+          // 1. Sửa ngắt dòng mềm \u000B (\v) hoặc literal \n
+          if (pText.indexOf("\\n") !== -1 || pText.indexOf("\u000B") !== -1 || pText.indexOf("\v") !== -1) {
+            fixedIssues.push({
+              type: "UNRESOLVED_LINE_BREAK",
+              index: i,
+              text: pTrimmed.slice(0, 100),
+              fix: "convertedToStandardParagraphs"
+            });
+            if (typeof p.insertHtml === "function") {
+              try {
+                var cleanParaHtml = textToWordHtml(pText.replace(/[\u000B\v]/g, "\n"));
+                var insertLoc = (root.Word && root.Word.InsertLocation && root.Word.InsertLocation.replace) ? root.Word.InsertLocation.replace : "Replace";
+                p.insertHtml(cleanParaHtml, insertLoc);
+              } catch (_) {}
+            } else if (typeof p.insertText === "function") {
+              try {
+                p.insertText(pText.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/[\u000B\v]/g, "\n"), "Replace");
+              } catch (_) {}
+            } else {
+              try {
+                p.text = pText.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/[\u000B\v]/g, "\n");
+              } catch (_) {}
+            }
+          }
+
+          // 2. Chuyển mọi đoạn chứa chấm, gạch dưới, :, ghi chú trong ngoặc (...), hoặc dòng ngắn dính chấm sang text-align: left; text-indent: 0
+          var hasDotsOrDashes = /(?:\.\s*){3,}|_{3,}|…{2,}/.test(pTrimmed);
+          var hasLongDots = /(?:\.\s*){5,}/.test(pTrimmed);
+          var endsWithColon = /:\s*$/.test(pTrimmed);
+          var isParenNote = /^\([^\)]+\):?$/.test(pTrimmed);
+          var isColonWithDots = /:\s*(?:\.\s*){2,}/.test(pTrimmed);
+          var isKinhGui = /^Kính\s+gửi/i.test(pTrimmed);
+          var isShortWithDots = pTrimmed.length < 80 && (hasDotsOrDashes || hasLongDots);
+
+          var pFmt = p.paragraphFormat || p.format;
+          if (!pFmt && typeof p.paragraphFormat === "undefined") {
+            try { p.paragraphFormat = {}; } catch (_) {}
+            pFmt = p.paragraphFormat || p.format;
+          }
+
+          var pFont = p.font;
+          if (!pFont && typeof p.font === "undefined") {
+            try { p.font = {}; } catch (_) {}
+            pFont = p.font;
+          }
+
+          var curAlign = (pFmt && pFmt.alignment) || p.alignment || "";
+          var hasColonInside = /:\s*(?:[\u000B\v\r\n]|$)/.test(pTrimmed);
+          var hasManualBreak = /[\u000B\v\r\n]/.test(pTrimmed);
+          var shouldBeLeft = (hasDotsOrDashes || hasLongDots || endsWithColon || hasColonInside || hasManualBreak || isParenNote || isColonWithDots || isShortWithDots || isKinhGui);
+
+          if (shouldBeLeft) {
+            if (String(curAlign).toLowerCase() === "justified" || !curAlign) {
+              fixedIssues.push({
+                type: "STRETCHED_JUSTIFIED_FIELD",
+                index: i,
+                text: pTrimmed.slice(0, 100),
+                fix: "alignedLeftIndentZero"
+              });
+            }
+            if (pFmt) {
+              try { pFmt.alignment = leftAlign; } catch (_) {}
+              try { pFmt.firstLineIndent = 0; } catch (_) {}
+            }
+            if ("alignment" in p) {
+              try { p.alignment = leftAlign; } catch (_) {}
+            }
+          }
+
+          // 3. Đồng bộ font.name = fontName, font.color = fontColor, lineSpacing = lineSpacing
+          if (pFont) {
+            if (pFont.name && pFont.name.toLowerCase() !== fontName.toLowerCase()) {
+              fixedIssues.push({
+                type: "FONT_MISMATCH",
+                index: i,
+                target: "paragraph",
+                oldFont: pFont.name,
+                newFont: fontName,
+                fix: "fontSynchronized"
+              });
+            }
+            pFont.name = fontName;
+            pFont.color = fontColor;
+          }
+          if (pFmt) {
+            pFmt.lineSpacing = lineSpacing;
+          }
+        }
+
+        // 4. Đồng bộ Table cells và Table font
+        var tableCount = (tables && tables.items) ? tables.items.length : 0;
+        for (var t = 0; t < tableCount; t++) {
+          var tbl = tables.items[t];
+          if (tbl.font) {
+            if (tbl.font.name && tbl.font.name.toLowerCase() !== fontName.toLowerCase()) {
+              fixedIssues.push({
+                type: "FONT_MISMATCH",
+                target: "table",
+                tableIndex: t,
+                oldFont: tbl.font.name,
+                newFont: fontName,
+                fix: "tableFontSynchronized"
+              });
+            }
+            tbl.font.name = fontName;
+            tbl.font.color = fontColor;
+          }
+          if (typeof tbl.getRange === "function") {
+            try {
+              var trange = tbl.getRange();
+              if (trange && trange.font) {
+                trange.font.name = fontName;
+                trange.font.color = fontColor;
+              }
+            } catch (_) {}
+          }
+          if (tbl.rows && tbl.rows.items) {
+            for (var ri = 0; ri < tbl.rows.items.length; ri++) {
+              var row = tbl.rows.items[ri];
+              if (row.cells && row.cells.items) {
+                for (var ci = 0; ci < row.cells.items.length; ci++) {
+                  var cell = row.cells.items[ci];
+                  if (cell.font) {
+                    if (cell.font.name && cell.font.name.toLowerCase() !== fontName.toLowerCase()) {
+                      fixedIssues.push({
+                        type: "FONT_MISMATCH",
+                        target: "cell",
+                        tableIndex: t,
+                        rowIndex: ri,
+                        cellIndex: ci,
+                        oldFont: cell.font.name,
+                        newFont: fontName,
+                        fix: "cellFontSynchronized"
+                      });
+                    }
+                    cell.font.name = fontName;
+                    cell.font.color = fontColor;
+                  }
+                  if (cell.paragraphs && cell.paragraphs.items) {
+                    for (var cpi = 0; cpi < cell.paragraphs.items.length; cpi++) {
+                      var cp = cell.paragraphs.items[cpi];
+                      if (cp.font) {
+                        cp.font.name = fontName;
+                        cp.font.color = fontColor;
+                      }
+                      var cpFmt = cp.paragraphFormat || cp.format;
+                      if (cpFmt) {
+                        cpFmt.lineSpacing = lineSpacing;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        return context.sync().then(function () {
+          return auditWordLayout(options, (runnerOptions && runnerOptions.run) ? runnerOptions : options).then(function (finalAudit) {
+            return {
+              success: true,
+              fixedIssues: fixedIssues,
+              audit: finalAudit
+            };
+          });
+        });
+      });
+    });
+  }
+
+  var SUSPECT_HALLUCINATED_FIELDS = [
+    "Giới tính",
+    "Số điện thoại liên hệ",
+    "Số điện thoại",
+    "Email",
+    "Dân tộc",
+    "Tôn giáo",
+    "Nghề nghiệp",
+    "Quốc tịch"
+  ];
+
+  function normalizeTextForCompare(str) {
+    if (!str || typeof str !== "string") return "";
+    return typeof str.normalize === "function" ? str.normalize("NFC") : str;
+  }
+
+  function countDocumentWords(str) {
+    if (!str || typeof str !== "string") return 0;
+    var trimmed = str.trim();
+    if (!trimmed) return 0;
+    var tokens = trimmed.split(/\s+/);
+    var count = 0;
+    for (var i = 0; i < tokens.length; i++) {
+      if (/[A-Za-z0-9\u00C0-\u1EFF]/.test(tokens[i])) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  function containsSuspectField(haystack, field) {
+    if (!haystack || !field) return false;
+    var normHaystack = normalizeTextForCompare(haystack);
+    var normField = normalizeTextForCompare(field);
+    var escaped = normField.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    var re = new RegExp("(?:^|[^a-zA-Z0-9\\u00C0-\\u1EFF_])" + escaped + "(?:[^a-zA-Z0-9\\u00C0-\\u1EFF_]|$)", "i");
+    return re.test(normHaystack);
+  }
+
+  function inspectDocumentForAudit(originalText, options, runnerOptions) {
+    var run = assertWord((runnerOptions && runnerOptions.run) ? runnerOptions : options);
+    var targetFont = (options && options.fontName) || "Times New Roman";
+    var origStr = (typeof originalText === "string") ? originalText : "";
+
+    return run(function (context) {
+      var doc = context.document;
+      var body = doc && doc.body;
+      var origWordCount = countDocumentWords(origStr);
+
+      if (!body || !body.paragraphs) {
+        return context.sync().then(function () {
+          return {
+            isClean: true,
+            currentText: "",
+            issues: [],
+            stats: {
+              paragraphCount: 0,
+              tableCount: 0,
+              originalWordCount: origWordCount,
+              currentWordCount: 0
+            }
+          };
+        });
+      }
+
+      var paragraphs = body.paragraphs;
+      var tables = body.tables;
+
+      if (paragraphs && typeof paragraphs.load === "function") {
+        try {
+          paragraphs.load(["text", "alignment", "font/name", "font/size", "style"]);
+        } catch (_) {
+          try {
+            paragraphs.load(["text", "alignment", "style"]);
+          } catch (_) {
+            try { paragraphs.load(["text"]); } catch (_) {}
+          }
+        }
+      }
+
+      if (tables && typeof tables.load === "function") {
+        try {
+          tables.load(["rowCount"]);
+        } catch (_) {}
+      }
+
+      return context.sync().then(function () {
+        var issues = [];
+        var paraItems = (paragraphs && paragraphs.items) ? paragraphs.items : [];
+        var tableItems = (tables && tables.items) ? tables.items : [];
+        var paraCount = paraItems.length;
+        var tableCount = tableItems.length;
+
+        var textParts = [];
+        for (var pIdx = 0; pIdx < paraCount; pIdx++) {
+          var rawItemText = (paraItems[pIdx] && typeof paraItems[pIdx].text === "string") ? paraItems[pIdx].text : "";
+          textParts.push(rawItemText);
+        }
+        var currentText = textParts.join("\n");
+        var currWordCount = countDocumentWords(currentText);
+        var hasOriginal = origStr.trim().length > 0;
+
+        // a) HALLUCINATED_FIELDS
+        if (hasOriginal) {
+          var hallucinatedFields = [];
+          for (var f = 0; f < SUSPECT_HALLUCINATED_FIELDS.length; f++) {
+            var fld = SUSPECT_HALLUCINATED_FIELDS[f];
+            if (containsSuspectField(currentText, fld) && !containsSuspectField(origStr, fld)) {
+              if (fld === "Số điện thoại" && hallucinatedFields.indexOf("Số điện thoại liên hệ") !== -1) {
+                var strippedCurr = normalizeTextForCompare(currentText).replace(/số\s+điện\s+thoại\s+liên\s+hệ/gi, "");
+                if (!containsSuspectField(strippedCurr, fld)) {
+                  continue;
+                }
+              }
+              hallucinatedFields.push(fld);
+            }
+          }
+          if (hallucinatedFields.length > 0) {
+            issues.push({
+              type: "HALLUCINATED_FIELDS",
+              severity: "critical",
+              fields: hallucinatedFields,
+              message: "Phát hiện AI tự ý bịa thêm trường thông tin không có trong bản gốc: " + hallucinatedFields.join(", ") + "."
+            });
+          }
+        }
+
+        // b) BROKEN_LABEL_LINE
+        for (var bIdx = 0; bIdx < paraCount - 1; bIdx++) {
+          var curTrim = (paraItems[bIdx] && paraItems[bIdx].text ? paraItems[bIdx].text : "").trim();
+          if (curTrim.length > 0 && curTrim.length < 90 && /:\s*$/.test(curTrim)) {
+            var nextTrim = (paraItems[bIdx + 1] && paraItems[bIdx + 1].text ? paraItems[bIdx + 1].text : "").trim();
+            if (nextTrim.length > 0 && /^[\.\s_…]+$/.test(nextTrim)) {
+              issues.push({
+                type: "BROKEN_LABEL_LINE",
+                severity: "high",
+                index: bIdx,
+                nextIndex: bIdx + 1,
+                label: curTrim.slice(0, 100),
+                dotsText: nextTrim.slice(0, 100),
+                message: "Dòng nhãn '" + curTrim.slice(0, 60) + "' bị tách rời khỏi dòng dấu chấm/gạch dưới ở đoạn kế tiếp."
+              });
+            }
+          }
+        }
+
+        // c) UNDERSCORE_REPLACEMENT
+        if (hasOriginal) {
+          var origHasDots = /\.{4,}/.test(origStr);
+          var origHasUnderscores = /_{6,}/.test(origStr);
+          var currHasUnderscores = /_{6,}/.test(currentText);
+          if (origHasDots && !origHasUnderscores && currHasUnderscores) {
+            issues.push({
+              type: "UNDERSCORE_REPLACEMENT",
+              severity: "high",
+              message: "Văn bản gốc dùng dấu chấm (....) nhưng tài liệu sau khi chỉnh sửa bị biến thành gạch dưới dài (______)."
+            });
+          }
+        }
+
+        // d) ORPHAN_DECORATOR & f) Layout checks (UNRESOLVED_LINE_BREAK, STRETCHED_JUSTIFIED_FIELD, FONT_MISMATCH)
+        for (var i = 0; i < paraCount; i++) {
+          var p = paraItems[i];
+          var pText = (p && typeof p.text === "string") ? p.text : "";
+          var pTrimmed = pText.trim();
+          var pFmt = (p && (p.paragraphFormat || p.format)) || {};
+          var pAlign = pFmt.alignment || (p && p.alignment) || "";
+
+          // d) ORPHAN_DECORATOR
+          if (/o\s*0\s*o/i.test(pTrimmed)) {
+            var alignLow = String(pAlign).toLowerCase();
+            if (alignLow !== "centered" && alignLow !== "center") {
+              issues.push({
+                type: "ORPHAN_DECORATOR",
+                severity: "medium",
+                index: i,
+                text: pTrimmed.slice(0, 100),
+                alignment: pAlign || "Unknown",
+                message: "Đoạn văn chứa ký tự trang trí 'o0o' nhưng không được căn giữa (alignment hiện tại: '" + (pAlign || "none") + "')."
+              });
+            }
+          }
+
+          // f.1) UNRESOLVED_LINE_BREAK
+          if (pText.indexOf("\u000B") !== -1 || pText.indexOf("\v") !== -1 || pText.indexOf("\\n") !== -1) {
+            issues.push({
+              type: "UNRESOLVED_LINE_BREAK",
+              index: i,
+              text: pTrimmed.slice(0, 100),
+              message: "Đoạn văn chứa ký tự ngắt dòng mềm (\\v) hoặc literal '\\n'."
+            });
+          }
+
+          // f.2) STRETCHED_JUSTIFIED_FIELD
+          var isJustified = String(pAlign).toLowerCase() === "justified";
+          var hasDotsOrDashes = /(?:\.\s*){3,}|_{3,}|…{2,}/.test(pTrimmed);
+          var hasLongDots = /(?:\.\s*){5,}/.test(pTrimmed);
+          var endsWithColon = /:\s*$/.test(pTrimmed);
+          var hasColonInside = /:\s*(?:[\u000B\v\r\n]|$)/.test(pTrimmed);
+          var hasManualBreak = /[\u000B\v\r\n]/.test(pTrimmed);
+          var isParenNote = /^\([^\)]+\):?$/.test(pTrimmed);
+
+          if (isJustified && (hasDotsOrDashes || hasLongDots || endsWithColon || hasColonInside || hasManualBreak || isParenNote)) {
+            issues.push({
+              type: "STRETCHED_JUSTIFIED_FIELD",
+              index: i,
+              text: pTrimmed.slice(0, 100),
+              alignment: pAlign,
+              message: "Đoạn văn biểu mẫu chứa trường điền/dấu hai chấm bị căn đều hai bên (Justified) gây toạc chữ."
+            });
+          }
+
+          // f.3) FONT_MISMATCH (paragraph)
+          var pFont = (p && p.font) || {};
+          var fName = pFont.name || "";
+          if (fName && fName.toLowerCase() !== targetFont.toLowerCase()) {
+            issues.push({
+              type: "FONT_MISMATCH",
+              index: i,
+              target: "paragraph",
+              currentFont: fName,
+              expectedFont: targetFont,
+              message: "Font chữ của đoạn văn là '" + fName + "', không khớp với font chuẩn '" + targetFont + "'."
+            });
+          }
+        }
+
+        // f.3) FONT_MISMATCH (tables & cells)
+        for (var t = 0; t < tableCount; t++) {
+          var tbl = tableItems[t];
+          var tFont = (tbl && tbl.font && tbl.font.name) || "";
+          if (tFont && tFont.toLowerCase() !== targetFont.toLowerCase()) {
+            issues.push({
+              type: "FONT_MISMATCH",
+              target: "table",
+              tableIndex: t,
+              currentFont: tFont,
+              expectedFont: targetFont,
+              message: "Bảng biểu chứa font '" + tFont + "', không khớp với font chuẩn '" + targetFont + "'."
+            });
+          }
+          if (tbl && tbl.rows && tbl.rows.items) {
+            for (var ri = 0; ri < tbl.rows.items.length; ri++) {
+              var row = tbl.rows.items[ri];
+              if (row && row.cells && row.cells.items) {
+                for (var ci = 0; ci < row.cells.items.length; ci++) {
+                  var cell = row.cells.items[ci];
+                  var cFont = (cell && cell.font && cell.font.name) || "";
+                  if (cFont && cFont.toLowerCase() !== targetFont.toLowerCase()) {
+                    issues.push({
+                      type: "FONT_MISMATCH",
+                      target: "cell",
+                      tableIndex: t,
+                      rowIndex: ri,
+                      cellIndex: ci,
+                      currentFont: cFont,
+                      expectedFont: targetFont,
+                      message: "Ô bảng chứa font '" + cFont + "', không khớp với font chuẩn '" + targetFont + "'."
+                    });
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // e) CONTENT_LOSS
+        if (hasOriginal && origWordCount >= 40 && currWordCount < origWordCount * 0.75) {
+          var dropPct = Math.round(((origWordCount - currWordCount) / origWordCount) * 100);
+          issues.push({
+            type: "CONTENT_LOSS",
+            severity: "critical",
+            originalWordCount: origWordCount,
+            currentWordCount: currWordCount,
+            dropPercent: dropPct,
+            message: "Nội dung văn bản bị giảm nghiêm trọng (" + currWordCount + "/" + origWordCount + " từ, giảm " + dropPct + "% > 25%)."
+          });
+        }
+
+        return {
+          isClean: issues.length === 0,
+          currentText: currentText,
+          issues: issues,
+          stats: {
+            paragraphCount: paraCount,
+            tableCount: tableCount,
+            originalWordCount: origWordCount,
+            currentWordCount: currWordCount
+          }
+        };
+      });
+    });
+  }
+
+  function insertWordTable(action, options) {
+    var run = assertWord(options);
+    return run(function (context) {
+      var headers = Array.isArray(action.headers) ? action.headers : [];
+      var rows = Array.isArray(action.rows) ? action.rows : [];
+
+      var valMatrix = [];
+      if (headers.length > 0) valMatrix.push(headers);
+      for (var i = 0; i < rows.length; i++) {
+        valMatrix.push(rows[i]);
+      }
+      if (valMatrix.length === 0) {
+        valMatrix = [["Cột 1", "Cột 2"], ["Dữ liệu 1", "Dữ liệu 2"]];
+      }
+
+      var tableHtml = "<table border='1' style='border-collapse:collapse; width:100%; font-family:Times New Roman, serif;'>";
+      if (action.title) {
+        tableHtml += "<caption style='font-weight:bold; font-size:14px; margin-bottom:6px;'>" + action.title + "</caption>";
+      }
+      for (var tr = 0; tr < valMatrix.length; tr++) {
+        tableHtml += "<tr>";
+        for (var tc = 0; tc < valMatrix[tr].length; tc++) {
+          var isH = tr === 0 && headers.length > 0;
+          var tag = isH ? "th" : "td";
+          var style = isH
+            ? "background-color:#F2F4F7; font-weight:bold; padding:8px; border:1px solid #D0D5DD; text-align:center;"
+            : "padding:8px; border:1px solid #EAECF0; text-align:left;";
+          tableHtml += "<" + tag + " style='" + style + "'>" + String(valMatrix[tr][tc] !== undefined ? valMatrix[tr][tc] : "") + "</" + tag + ">";
+        }
+        tableHtml += "</tr>";
+      }
+      tableHtml += "</table><p></p>";
+
+      var selection = context.document.getSelection();
+      selection.insertHtml(tableHtml, (typeof Word !== "undefined" && Word.InsertLocation) ? Word.InsertLocation.after : "After");
+      return context.sync().then(function () {
+        return { success: true, action: "createTable", rows: valMatrix.length, cols: valMatrix[0].length };
+      });
+    });
+  }
+
+  function applyRebuildFormattedDocument(base64OrAction, options) {
+    var run = assertWord((options && options.run) ? options : null);
+    var base64 = "";
+    if (typeof base64OrAction === "string") {
+      base64 = base64OrAction.trim();
+    } else if (base64OrAction && typeof base64OrAction === "object") {
+      base64 = String(base64OrAction.base64 || base64OrAction.base64Docx || base64OrAction.data || "").trim();
+    }
+    if (base64.indexOf(",") !== -1) {
+      base64 = base64.split(",")[1].trim();
+    }
+    if (!base64) {
+      return Promise.reject(new Error("Dữ liệu Base64 file Word của rebuild_formatted_document không hợp lệ hoặc bị trống."));
+    }
+
+    return run(function (context) {
+      var body = context.document.body;
+      try {
+        body.load(["text"]);
+      } catch (_) {}
+      return context.sync().catch(function () { return null; }).then(function () {
+        var oldText = "";
+        try { oldText = body.text || ""; } catch (_) {}
+        var snapshot = {
+          action: "rebuild_formatted_document",
+          timestamp: Date.now(),
+          text: oldText,
+          base64Length: base64.length
+        };
+        lastDocumentSnapshot = snapshot;
+
+        var replaceLoc = (root.Word && root.Word.InsertLocation && root.Word.InsertLocation.replace)
+          ? root.Word.InsertLocation.replace
+          : "Replace";
+        body.insertFileFromBase64(base64, replaceLoc);
+        return context.sync().then(function () {
+          return {
+            success: true,
+            action: "rebuild_formatted_document",
+            message: "Đã tái tạo và định dạng toàn bộ văn bản chuẩn xác bằng OpenXML.",
+            snapshot: snapshot
           };
         });
       });
     });
   }
 
+  function getLastDocumentSnapshot() {
+    return lastDocumentSnapshot;
+  }
+
+  function restoreDocumentSnapshot(snapshot, options) {
+    var snap = snapshot || lastDocumentSnapshot;
+    if (!snap || typeof snap.text !== "string") {
+      return Promise.reject(new Error("Không tìm thấy dữ liệu snapshot hợp lệ để hoàn tác thay thế toàn bộ tài liệu Word."));
+    }
+    var run = assertWord((options && options.run) ? options : null);
+    return run(function (context) {
+      var body = context.document.body;
+      try {
+        body.load(["text"]);
+      } catch (_) {}
+      return context.sync().catch(function () { return null; }).then(function () {
+        var currentText = body.text || "";
+        var hasConflict = false;
+        if (snap.newTextSnippet && currentText && currentText.indexOf(snap.newTextSnippet.trim()) === -1) {
+          hasConflict = true;
+        }
+        var insertLoc = (root.Word && root.Word.InsertLocation && root.Word.InsertLocation.replace)
+          ? root.Word.InsertLocation.replace
+          : "Replace";
+        var restoredHtml = textToWordHtml(snap.text);
+        if (typeof body.insertHtml === "function") {
+          try {
+            body.insertHtml(restoredHtml, insertLoc);
+          } catch (_) {
+            body.insertText(snap.text, insertLoc);
+          }
+        } else {
+          body.insertText(snap.text, insertLoc);
+        }
+        return context.sync().then(function () {
+          return {
+            success: true,
+            action: "restoreDocumentSnapshot",
+            restoredTimestamp: snap.timestamp,
+            hasConflict: hasConflict,
+            warning: hasConflict ? "Tài liệu có thể đã bị sửa đổi trước khi hoàn tác." : null,
+            limitations: "Hoàn tác phục hồi 100% nội dung và đoạn văn bản. Hình ảnh OLE/nhị phân phức tạp có thể cần nhấn Ctrl+Z trong Word."
+          };
+        });
+      });
+    });
+  }
+
+  function undoLastDocumentReplace(options) {
+    return restoreDocumentSnapshot(lastDocumentSnapshot, options);
+  }
+
   var WordEditAdapter = {
     applyReplaceSelection: applyReplaceSelection,
+    applyReplaceDocument: applyReplaceDocument,
+    replaceDocument: applyReplaceDocument,
+    applyRebuildFormattedDocument: applyRebuildFormattedDocument,
+    rebuildFormattedDocument: applyRebuildFormattedDocument,
+    getLastDocumentSnapshot: getLastDocumentSnapshot,
+    restoreDocumentSnapshot: restoreDocumentSnapshot,
+    undoLastDocumentReplace: undoLastDocumentReplace,
     applyInsertAfterSelection: applyInsertAfterSelection,
     applyInsertProcessDiagram: applyInsertProcessDiagram,
     applyInsertImage: applyInsertImage,
+    insertWordTable: insertWordTable,
     buildProcessDiagramHtml: buildProcessDiagramHtml,
     buildSwimlaneInfographicSvg: buildSwimlaneInfographicSvg,
     searchExactMatches: searchExactMatches,
@@ -1405,7 +2748,11 @@
     applyFormatSelection: applyFormatSelection,
     applyStandardFormatWord: applyStandardFormatWord,
     standardizeFormatting: applyStandardFormatWord,
+    lintAndFixWordDocument: lintAndFixWordDocument,
+    auditWordLayout: auditWordLayout,
+    inspectDocumentForAudit: inspectDocumentForAudit,
     textToWordHtml: textToWordHtml,
+    sanitizeWordHtml: sanitizeWordHtml,
     cleanListPrefix: cleanListPrefix
   };
 

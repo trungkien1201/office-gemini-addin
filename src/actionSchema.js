@@ -9,6 +9,11 @@
   var MAX_EXCEL_COLS = 30;
 
   var ALLOWED_ACTION_TYPES = Object.freeze({
+    rebuild_formatted_document: true,
+    edit_document_content: true,
+    rebuildFormattedDocument: true,
+    editDocumentContent: true,
+    replaceDocument: true,
     replaceSelection: true,
     insertAfterSelection: true,
     replaceExactMatch: true,
@@ -24,6 +29,19 @@
   });
 
   var ACTION_TYPE_ALIASES = Object.freeze({
+    rebuild_formatted_document: "rebuild_formatted_document",
+    rebuildformatteddocument: "rebuild_formatted_document",
+    rebuilddocument: "rebuild_formatted_document",
+    rebuilddocx: "rebuild_formatted_document",
+    formatadministrative: "rebuild_formatted_document",
+    formatadministrativedocument: "rebuild_formatted_document",
+    edit_document_content: "edit_document_content",
+    editdocumentcontent: "edit_document_content",
+    editcontent: "edit_document_content",
+    editdocument: "edit_document_content",
+    replacedocument: "replaceDocument",
+    formatdocument: "replaceDocument",
+    overwritedocument: "replaceDocument",
     insertdocument: "replaceSelection",
     createdocument: "replaceSelection",
     writedocument: "replaceSelection",
@@ -111,6 +129,14 @@
 
   // Các hàm mới của Office 365 / Excel 2021 không chạy được trên Excel 2019
   var UNSUPPORTED_EXCEL_2019_FUNCTIONS = [
+    /\bXLOOKUP\s*\(/i,
+    /\bXMATCH\s*\(/i,
+    /\bFILTER\s*\(/i,
+    /\bSORT\s*\(/i,
+    /\bSORTBY\s*\(/i,
+    /\bUNIQUE\s*\(/i,
+    /\bSEQUENCE\s*\(/i,
+    /\bRANDARRAY\s*\(/i,
     /\bLAMBDA\s*\(/i,
     /\bLET\s*\(/i,
     /\bMAP\s*\(/i,
@@ -268,7 +294,60 @@
       reason: reason
     };
 
-    if (type === "replaceSelection") {
+    if (type === "rebuild_formatted_document" || type === "rebuildFormattedDocument") {
+      validated.type = "rebuild_formatted_document";
+      var rawBlocks = Array.isArray(action.blocks) ? action.blocks : (Array.isArray(action.semanticBlocks) ? action.semanticBlocks : null);
+      if (rawBlocks) {
+        var cleanBlocks = [];
+        for (var b = 0; b < rawBlocks.length; b++) {
+          var blk = rawBlocks[b];
+          if (blk && typeof blk === "object") {
+            cleanBlocks.push(blk);
+          }
+        }
+        if (cleanBlocks.length > 0) {
+          validated.blocks = cleanBlocks;
+        }
+      }
+
+      if (action.base64 || action.base64Docx || action.data) {
+        validated.base64 = safeTrim(action.base64 || action.base64Docx || action.data);
+      }
+      if (action.options && typeof action.options === "object") {
+        validated.options = action.options;
+      }
+      if (action.text || action.content) {
+        validated.text = safeTrim(action.text || action.content);
+      }
+
+      if (!validated.blocks && !validated.base64 && !validated.text) return null;
+    } else if (type === "edit_document_content" || type === "editDocumentContent") {
+      validated.type = "edit_document_content";
+      var editMode = safeTrim(action.editMode || action.mode || "").toLowerCase();
+      if (editMode === "replaceexactmatch" || editMode === "exactmatch" || action.findText || action.oldText || action.find) {
+        validated.editMode = "replaceExactMatch";
+        validated.findText = safeTrim(action.findText || action.oldText || action.find || action.search || action.targetText);
+        var rVal = action.replaceText !== undefined ? action.replaceText : (action.newText !== undefined ? action.newText : (action.text || ""));
+        validated.replaceText = String(rVal || "");
+        validated.occurrenceIndex = typeof action.occurrenceIndex === "number" ? Math.max(0, Math.floor(action.occurrenceIndex)) : 0;
+        if (!validated.findText) return null;
+      } else if (editMode === "insertafterselection" || editMode === "insertafter" || editMode === "append") {
+        validated.editMode = "insertAfterSelection";
+        var insVal = action.text !== undefined ? action.text : (action.newText !== undefined ? action.newText : (action.content || ""));
+        validated.text = String(insVal || "");
+        if (!validated.text.trim()) return null;
+      } else if (editMode === "replacedocument" || editMode === "replaceall") {
+        validated.editMode = "replaceDocument";
+        var docVal = action.newText !== undefined ? action.newText : (action.text !== undefined ? action.text : (action.content || ""));
+        validated.newText = String(docVal || "");
+        if (!validated.newText.trim()) return null;
+      } else {
+        validated.editMode = "replaceSelection";
+        var selVal = action.newText !== undefined ? action.newText : (action.text !== undefined ? action.text : (action.content || ""));
+        validated.newText = String(selVal || "");
+        if (!validated.newText.trim()) return null;
+      }
+    } else if (type === "replaceSelection" || type === "replaceDocument") {
       var rawNewText = action.newText !== undefined && action.newText !== null ? action.newText :
                        (action.text !== undefined && action.text !== null ? action.text :
                        (action.replaceText !== undefined && action.replaceText !== null ? action.replaceText :

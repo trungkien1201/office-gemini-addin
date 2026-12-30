@@ -1106,4 +1106,202 @@ III. CÁC HOẠT ĐỘNG DẠY HỌC CHỦ YẾU
   assert.ok(html.includes("BÀI 1: HẠT THÓC"));
 });
 
+test("WordEditAdapter - auditWordLayout phát hiện lỗi toạc chữ STRETCHED_JUSTIFIED_FIELD, UNRESOLVED_LINE_BREAK và FONT_MISMATCH", async () => {
+  const p1 = {
+    text: "Kết quả khám sức khỏe của tôi như sau: ........................................................",
+    alignment: "Justified",
+    font: { name: "Times New Roman" }
+  };
+  const p2 = {
+    text: "Nội dung phản ánh:\\nTôi không đồng ý với kết quả giám định y khoa.",
+    alignment: "Left",
+    font: { name: "Times New Roman" }
+  };
+  const p3 = {
+    text: "quân sự tại: ....................",
+    alignment: "Left",
+    font: { name: "Calibri" }
+  };
+  const mockTable = {
+    font: { name: "Aptos" },
+    rows: { items: [] }
+  };
+
+  const mockContext = {
+    document: {
+      body: {
+        paragraphs: {
+          items: [p1, p2, p3],
+          load: () => {}
+        },
+        tables: {
+          items: [mockTable],
+          load: () => {}
+        }
+      }
+    },
+    sync: async () => {}
+  };
+
+  const mockRun = async (cb) => cb(mockContext);
+  const audit = await WordEditAdapter.auditWordLayout({ fontName: "Times New Roman" }, { run: mockRun });
+
+  assert.equal(audit.isClean, false);
+  assert.equal(audit.stats.paragraphCount, 3);
+  assert.equal(audit.stats.tableCount, 1);
+  assert.equal(audit.stats.stretchedJustifiedCount, 1);
+  assert.equal(audit.stats.unresolvedBreakCount, 1);
+  assert.equal(audit.stats.fontMismatchCount, 2);
+
+  const issueTypes = audit.issues.map(i => i.type);
+  assert.ok(issueTypes.includes("STRETCHED_JUSTIFIED_FIELD"));
+  assert.ok(issueTypes.includes("UNRESOLVED_LINE_BREAK"));
+  assert.ok(issueTypes.includes("FONT_MISMATCH"));
+});
+
+test("WordEditAdapter - lintAndFixWordDocument tự động sửa triệt để toạc chữ, xóa \\n và đồng bộ font Times New Roman", async () => {
+  const p1 = {
+    text: "Kết quả khám sức khỏe của tôi như sau: ........................................................",
+    alignment: "Justified",
+    paragraphFormat: { alignment: "Justified", firstLineIndent: 10 },
+    font: { name: "Times New Roman" }
+  };
+  const p2 = {
+    text: "Nội dung phản ánh:\\nTôi không đồng ý với kết quả giám định y khoa.",
+    alignment: "Left",
+    paragraphFormat: { alignment: "Left" },
+    font: { name: "Times New Roman" }
+  };
+  const p3 = {
+    text: "quân sự tại: ....................",
+    alignment: "Left",
+    paragraphFormat: { alignment: "Left" },
+    font: { name: "Calibri" }
+  };
+  const mockTable = {
+    font: { name: "Aptos" },
+    rows: { items: [] }
+  };
+
+  const mockContext = {
+    document: {
+      body: {
+        paragraphs: {
+          items: [p1, p2, p3],
+          load: () => {}
+        },
+        tables: {
+          items: [mockTable],
+          load: () => {}
+        }
+      }
+    },
+    sync: async () => {}
+  };
+
+  const mockRun = async (cb) => cb(mockContext);
+  const fixRes = await WordEditAdapter.lintAndFixWordDocument({ fontName: "Times New Roman" }, { run: mockRun });
+
+  assert.equal(fixRes.success, true);
+  assert.ok(fixRes.fixedIssues.length >= 3);
+
+  // Kiểm tra paragraph 1 đã được chuyển về Left và indent 0
+  assert.equal(p1.paragraphFormat.alignment, "Left");
+  assert.equal(p1.paragraphFormat.firstLineIndent, 0);
+
+  // Kiểm tra paragraph 2 đã xóa ký tự literal \n
+  assert.equal(p2.text.includes("\\n"), false);
+
+  // Kiểm tra paragraph 3 và table đã được đồng bộ font Times New Roman
+  assert.equal(p3.font.name, "Times New Roman");
+  assert.equal(mockTable.font.name, "Times New Roman");
+
+  // Kiểm tra kết quả audit sau khi sửa phải hoàn toàn sạch (clean)
+  assert.equal(fixRes.audit.isClean, true);
+  assert.equal(fixRes.audit.issues.length, 0);
+});
+
+test("WordEditAdapter - textToWordHtml và sanitizeWordHtml bảo vệ dòng chấm dài không bao giờ rơi vào text-align:justify", () => {
+  const rawText = "Kết quả khám sức khỏe của tôi như sau: ........................................................................\nquân sự tại: ....................";
+  const html = WordEditAdapter.textToWordHtml(rawText);
+
+  // Dù độ dài chuỗi > 60 ký tự, tuyệt đối không được gán text-align:justify
+  assert.ok(html.includes("text-align:left;"));
+  assert.ok(html.includes("text-indent:0;"));
+  assert.equal(html.includes("text-align:justify"), false);
+
+  // Kiểm tra sanitizeWordHtml đối với HTML chứa sẵn text-align:justify
+  const rawHtml = '<p style="text-align:justify; font-size:13pt;">quân sự tại: ........................................................</p>';
+  const sanitized = WordEditAdapter.sanitizeWordHtml(rawHtml);
+  assert.ok(sanitized.includes("text-align:left"));
+  assert.ok(sanitized.includes("text-indent:0"));
+  assert.equal(sanitized.includes("text-align:justify"), false);
+});
+
+test("WordEditAdapter - applyRebuildFormattedDocument gọi body.insertFileFromBase64 với Replace để giữ Undo stack", async () => {
+  let receivedBase64 = null;
+  let receivedLoc = null;
+
+  const mockContext = {
+    document: {
+      body: {
+        insertFileFromBase64: (b64, loc) => {
+          receivedBase64 = b64;
+          receivedLoc = loc;
+        }
+      }
+    },
+    sync: async () => {}
+  };
+
+  const mockRun = async (cb) => cb(mockContext);
+  const sampleBase64 = "UEsDBAoAAAAAANQzcl0AAAAAAAAAAAAAAAAFAAAAd29yZC9QSw";
+  const res = await WordEditAdapter.applyRebuildFormattedDocument(sampleBase64, { run: mockRun });
+
+  assert.equal(res.success, true);
+  assert.equal(res.action, "rebuild_formatted_document");
+  assert.equal(receivedBase64, sampleBase64);
+  assert.equal(receivedLoc, "Replace");
+
+  // Từ chối base64 rỗng
+  await assert.rejects(
+    async () => WordEditAdapter.applyRebuildFormattedDocument("", { run: mockRun }),
+    /không hợp lệ hoặc bị trống/
+  );
+});
+
+test("WordEditAdapter - applyFormatSelection ép firstLineIndent = 0 khi căn giữa hoặc căn phải", async () => {
+  const mockPara = { paragraphFormat: { alignment: "Justified", firstLineIndent: 36 } };
+  const mockSelection = {
+    font: {},
+    paragraphFormat: { alignment: "Justified", firstLineIndent: 36 },
+    paragraphs: {
+      items: [mockPara],
+      load: () => {}
+    }
+  };
+  const mockContext = {
+    document: {
+      getSelection: () => mockSelection
+    },
+    sync: async () => {}
+  };
+
+  const mockRun = async (cb) => cb(mockContext);
+  const resCenter = await WordEditAdapter.applyFormatSelection({ align: "center" }, { run: mockRun });
+  assert.equal(resCenter.success, true);
+  assert.equal(mockSelection.paragraphFormat.alignment, "Centered");
+  assert.equal(mockSelection.paragraphFormat.firstLineIndent, 0);
+  assert.equal(mockPara.paragraphFormat.alignment, "Centered");
+  assert.equal(mockPara.paragraphFormat.firstLineIndent, 0);
+
+  mockSelection.paragraphFormat.firstLineIndent = 36;
+  mockPara.paragraphFormat.firstLineIndent = 36;
+  const resRight = await WordEditAdapter.applyFormatSelection({ align: "right" }, { run: mockRun });
+  assert.equal(resRight.success, true);
+  assert.equal(mockSelection.paragraphFormat.alignment, "Right");
+  assert.equal(mockSelection.paragraphFormat.firstLineIndent, 0);
+  assert.equal(mockPara.paragraphFormat.firstLineIndent, 0);
+});
+
 

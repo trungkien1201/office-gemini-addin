@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui" onLoad="OnRibbonLoad">
+  <ribbon>
+    <tabs>
+      <tab id="AiOfficeWordTab" label="Gemini AI">
+        <group id="AiOfficeWordGroup" label="Gemini Suite VSTO">
+          <button id="BtnTogglePaneWord"
+                  label="Mở Trợ lý AI"
+                  size="large"
+                  imageMso="HappyFace"
+                  onAction="OnToggleTaskPane"
+                  screentip="Mở/Đóng khung trợ lý AI Gemini WebView2" />
+          <button id="BtnQuickScanWord"
+                  label="Quét tài liệu"
+                  size="large"
+                  imageMso="ReviewTrackChanges"
+                  onAction="OnQuickScan"
+                  screentip="Đọc nhanh văn bản hiện tại vào Trợ lý AI" />
+          <button id="BtnQuickFormatWord"
+                  label="Chuẩn hóa NĐ30"
+                  size="large"
+                  imageMso="FormatPainter"
+                  onAction="OnQuickStandardFormat"
+                  screentip="Chuẩn hóa font Times New Roman, căn đều, khoảng cách và bảng biểu" />
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+</customUI>

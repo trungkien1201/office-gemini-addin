@@ -2,6 +2,10 @@
 (function () {
   "use strict";
 
+  if (typeof Office !== "undefined" && !Office.initialize) {
+    Office.initialize = function (reason) {};
+  }
+
   var sessionApiKey = "";
   var currentHost = "Excel";
   var currentOcr = { base64: "", mime: "" };
@@ -225,6 +229,170 @@
     }
   }
 
+  function createInlineChatActivity(initialHeadline) {
+    var chatContainer = getElement("chat-messages");
+    var container = document.createElement("div");
+    container.className = "chat-msg ai-msg";
+
+    var bubble = document.createElement("div");
+    bubble.className = "msg-bubble ai-activity-bubble";
+
+    var header = document.createElement("div");
+    header.className = "ai-activity-header";
+
+    var titleWrap = document.createElement("div");
+    titleWrap.className = "ai-activity-title-wrap";
+
+    var orb = document.createElement("span");
+    orb.className = "ai-sparkle-orb";
+    orb.innerHTML = "<svg viewBox='0 0 24 24' fill='currentColor' aria-hidden='true'><path d='M12 2L14.4 9.6L22 12L14.4 14.4L12 22L9.6 14.4L2 12L9.6 9.6L12 2Z'/></svg>";
+
+    var titleEl = document.createElement("span");
+    titleEl.className = "ai-shimmer-text";
+    titleEl.textContent = initialHeadline || "Đang suy nghĩ...";
+
+    titleWrap.appendChild(orb);
+    titleWrap.appendChild(titleEl);
+
+    var meta = document.createElement("div");
+    meta.className = "ai-activity-meta";
+
+    var timerEl = document.createElement("span");
+    timerEl.className = "ai-activity-timer";
+    timerEl.textContent = "0s";
+
+    var toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "ai-activity-toggle";
+    toggleBtn.title = "Ẩn/hiện tiến trình";
+    toggleBtn.textContent = "▾";
+    toggleBtn.style.display = "none";
+
+    meta.appendChild(timerEl);
+    meta.appendChild(toggleBtn);
+    header.appendChild(titleWrap);
+    header.appendChild(meta);
+    bubble.appendChild(header);
+
+    var thoughtEl = document.createElement("div");
+    thoughtEl.className = "ai-activity-thought";
+    thoughtEl.style.display = "none";
+    bubble.appendChild(thoughtEl);
+
+    var stepsEl = document.createElement("div");
+    stepsEl.className = "ai-activity-steps";
+    stepsEl.style.display = "none";
+    bubble.appendChild(stepsEl);
+
+    var isCollapsed = false;
+    toggleBtn.onclick = function () {
+      isCollapsed = !isCollapsed;
+      if (isCollapsed) {
+        stepsEl.classList.add("collapsed");
+        toggleBtn.textContent = "▸";
+      } else {
+        stepsEl.classList.remove("collapsed");
+        toggleBtn.textContent = "▾";
+      }
+    };
+
+    container.appendChild(bubble);
+
+    var startTs = Date.now();
+    var timerId = setInterval(function () {
+      var secs = Math.floor((Date.now() - startTs) / 1000);
+      timerEl.textContent = secs + "s";
+    }, 1000);
+
+    var stepMap = {};
+    var activeKey = null;
+
+    function scrollChatBottom() {
+      if (chatContainer) chatContainer.scrollTop = chatContainer.scrollHeight;
+    }
+
+    function setStepDot(row, state) {
+      var dot = row.querySelector(".ai-step-dot");
+      if (!dot) return;
+      dot.className = "ai-step-dot is-" + state;
+      if (state === "done") dot.textContent = "✓";
+      else if (state === "warn") dot.textContent = "!";
+      else if (state === "info") dot.textContent = "•";
+      else dot.textContent = "";
+
+      row.className = "ai-step-row" + (state === "active" ? " is-active" : "");
+    }
+
+    var controller = {
+      el: container,
+      mount: function () {
+        if (chatContainer) {
+          chatContainer.appendChild(container);
+          scrollChatBottom();
+        }
+      },
+      detach: function () {
+        if (container && container.parentNode) {
+          container.parentNode.removeChild(container);
+        }
+      },
+      setHeadline: function (textLabel) {
+        if (titleEl) titleEl.textContent = textLabel || "Đang xử lý...";
+        scrollChatBottom();
+      },
+      setThought: function (thoughtText) {
+        if (!thoughtEl) return;
+        if (!thoughtText) {
+          thoughtEl.style.display = "none";
+          thoughtEl.textContent = "";
+        } else {
+          thoughtEl.style.display = "block";
+          thoughtEl.textContent = thoughtText;
+        }
+        scrollChatBottom();
+      },
+      pushStep: function (key, htmlLabel, state) {
+        var stepState = state || "active";
+        if (stepState === "active" && activeKey && activeKey !== key && stepMap[activeKey]) {
+          var prevRow = stepMap[activeKey];
+          if (prevRow.classList.contains("is-active")) {
+            setStepDot(prevRow, "done");
+          }
+        }
+
+        var row = stepMap[key];
+        if (!row) {
+          row = document.createElement("div");
+          row.className = "ai-step-row";
+          row.innerHTML = "<span class='ai-step-dot'></span><div class='ai-step-body'></div>";
+          stepsEl.appendChild(row);
+          stepMap[key] = row;
+          stepsEl.style.display = "flex";
+          toggleBtn.style.display = "inline-flex";
+        }
+
+        var bodyEl = row.querySelector(".ai-step-body");
+        if (bodyEl) bodyEl.innerHTML = htmlLabel;
+        setStepDot(row, stepState);
+        if (stepState === "active") activeKey = key;
+        stepsEl.scrollTop = stepsEl.scrollHeight;
+        scrollChatBottom();
+      },
+      dispose: function () {
+        if (timerId) {
+          clearInterval(timerId);
+          timerId = null;
+        }
+        if (container && container.parentNode) {
+          container.parentNode.removeChild(container);
+        }
+      }
+    };
+
+    controller.mount();
+    return controller;
+  }
+
   function renderResult(text) {
     clearPendingWordDraft();
     var output = getElement("output-result");
@@ -392,8 +560,22 @@
       Word.run(function (context) {
         var body = context.document.body;
         body.load("text");
+        var tables = body.tables;
+        tables.load(["rowCount"]);
+        var paragraphs = body.paragraphs;
+        paragraphs.load(["text"]);
         return context.sync().then(function () {
-          callback(body.text ? safeTrim(body.text) : "");
+          var tCount = tables.items ? tables.items.length : 0;
+          var pCount = paragraphs.items ? paragraphs.items.length : 0;
+          var lines = [];
+          if (tCount > 0) {
+            lines.push("=== CẤU TRÚC VĂN BẢN WORD ===");
+            lines.push("• Số bảng biểu phát hiện: " + tCount + " bảng.");
+            lines.push("• Số đoạn văn: " + pCount + " đoạn.");
+            lines.push("\n--- NỘI DUNG VĂN BẢN ---");
+          }
+          lines.push(body.text ? safeTrim(body.text) : "");
+          callback(lines.join("\n"));
         });
       }).catch(function (err) {
         console.warn("Word.run getFullDocumentText error:", err);
@@ -591,23 +773,35 @@
 
     // Word hoặc môi trường fallback
     getDocumentSelection(function (sel) {
-      if (sel && sel.length > 5) {
-        var words = sel.split(/\s+/).filter(Boolean).length;
-        var host = (currentHost === "Document" || currentHost === "Word") ? "Word" : "tài liệu";
-        return callback({
-          label: "Dữ liệu đoạn văn bản đang chọn (" + host + ")",
-          tag: "📎 Đoạn bôi đen (" + words + " từ)",
-          text: sel
-        });
-      }
       getFullDocumentText(function (full) {
-        if (full && full.length > 0) {
+        var hasSel = !!(sel && sel.length > 5);
+        var hasFull = !!(full && full.length > 0);
+        var isWord = (currentHost === "Document" || currentHost === "Word");
+        var host = isWord ? "Word" : "file";
+
+        if (hasSel && hasFull && full.length > sel.length + 20) {
+          var fullWords = full.split(/\s+/).filter(Boolean).length;
+          return callback({
+            label: "Đoạn bôi đen và toàn bộ nội dung file Word đang mở",
+            tag: "📎 Vùng chọn + Toàn bộ file Word (~" + fullWords.toLocaleString("vi-VN") + " từ)",
+            text: "[ĐOẠN VĂN BẢN ĐANG BÔI ĐEN]:\n" + sel + "\n\n[TOÀN BỘ NỘI DUNG FILE WORD HIỆN TẠI]:\n" + full
+          });
+        }
+        if (hasFull) {
           var words = full.split(/\s+/).filter(Boolean).length;
-          var host = (currentHost === "Document" || currentHost === "Word") ? "Word" : "file";
           return callback({
             label: "Toàn bộ nội dung file " + host + " đang mở",
             tag: "📎 Toàn bộ file " + host + " (~" + words.toLocaleString("vi-VN") + " từ)",
             text: full
+          });
+        }
+        if (sel && sel.length > 0) {
+          var selWords = sel.split(/\s+/).filter(Boolean).length;
+          var selHost = isWord ? "Word" : "tài liệu";
+          return callback({
+            label: "Dữ liệu đoạn văn bản đang chọn (" + selHost + ")",
+            tag: "📎 Đoạn bôi đen (" + selWords + " từ)",
+            text: sel
           });
         }
         callback(null);
@@ -1027,11 +1221,22 @@
         '  ]\n' +
         "}";
 
-      showLoading(true, "AI đang lập kế hoạch công thức cho toàn bộ Workbook...");
+      var tabChat = getElement("tab-chat");
+      var btnChatTab = document.querySelector(".nav-tabs .tab-btn[data-tab='tab-chat']");
+      if (btnChatTab && tabChat) {
+        Array.prototype.forEach.call(document.querySelectorAll(".nav-tabs .tab-btn"), function (item) { item.classList.remove("active"); });
+        Array.prototype.forEach.call(document.querySelectorAll(".tab-content"), function (item) { item.classList.remove("active"); });
+        btnChatTab.classList.add("active");
+        tabChat.classList.add("active");
+      }
+
+      var wbActivity = createInlineChatActivity("Đang lập kế hoạch công thức Workbook...");
+      wbActivity.pushStep("scan", "Đã quét " + scanResult.sheets.length + " sheet", "done");
+      wbActivity.pushStep("plan", "Đang phân tích & tối ưu công thức...", "active");
       var system = "Bạn là chuyên gia tự động hóa và tối ưu công thức Microsoft Excel 2019. Luôn sử dụng cú pháp R1C1 tiếng Anh chuẩn xác.";
 
       callAI(prompt, system, null, function (reply) {
-        showLoading(false);
+        wbActivity.dispose();
         var parsed = { message: reply, hasActions: false, actions: [] };
         if (OfficeTools.ActionSchema) {
           try {
@@ -1043,20 +1248,10 @@
         if (parsed.actions && parsed.actions.length) {
           parsed.actions.forEach(function (act) {
             var matchingSheet = scanResult.sheets.find(function (sh) { return sh.name === act.sheetName; });
-            if (matchingSheet) {
+            if (matchingSheet && act.type === "insertExcelColumn") {
               act.fingerprint = matchingSheet.fingerprint;
             }
           });
-        }
-
-        // Chuyển sang tab chat hoặc hiển thị kết quả
-        var tabChat = getElement("tab-chat");
-        var btnChatTab = document.querySelector(".nav-tabs .tab-btn[data-tab='tab-chat']");
-        if (btnChatTab && tabChat) {
-          Array.prototype.forEach.call(document.querySelectorAll(".nav-tabs .tab-btn"), function (item) { item.classList.remove("active"); });
-          Array.prototype.forEach.call(document.querySelectorAll(".tab-content"), function (item) { item.classList.remove("active"); });
-          btnChatTab.classList.add("active");
-          tabChat.classList.add("active");
         }
 
         // Hiển thị thẻ tổng quan cấu trúc Workbook trước
@@ -1067,9 +1262,9 @@
 
         if (callbackWhenDone) callbackWhenDone(null, parsed);
       }, function (err) {
-        showLoading(false);
+        wbActivity.dispose();
         if (callbackWhenDone) callbackWhenDone(err);
-        else renderResult("Lỗi phân tích AI: " + err.message);
+        else appendChatBubble("Lỗi phân tích AI: " + (err && err.message ? err.message : String(err)), "ai");
       });
     }).catch(function (scanErr) {
       if (progressBox) progressBox.style.display = "none";
@@ -2314,45 +2509,287 @@
     chatAttachments = [];
     renderChatAttachmentTray();
 
-    // Nhận diện Intent: Nếu người dùng yêu cầu phân tích toàn bộ workbook trong Excel
-    if (String(currentHost).toLowerCase() === "excel" &&
+    dispatchChatQuery(text, sentAttachments, {
+      includeContext: includeContext
+    });
+  }
+
+  function dispatchChatQuery(text, sentAttachments, options) {
+    if (!options) options = {};
+    if (!sentAttachments) sentAttachments = [];
+    var hasAttachments = sentAttachments && sentAttachments.length > 0;
+    if (!text && !hasAttachments) return;
+
+    var cbAgent = getElement("cb-agent-mode");
+    var isAgentMode = (typeof options.agentMode === "boolean")
+      ? options.agentMode
+      : (cbAgent ? cbAgent.checked : true);
+
+    // Nhận diện Intent: Nếu người dùng yêu cầu phân tích toàn bộ workbook trong Excel (CHỈ khi không bật chế độ AI Agent)
+    if (!isAgentMode && String(currentHost).toLowerCase() === "excel" &&
         !hasAttachments &&
         /phân tích (toàn bộ )?(workbook|bảng tính|file|sổ tính|tất cả sheet|các sheet)|quét workbook|kiểm tra công thức toàn bộ|tự động điền công thức/i.test(text)) {
-      appendChatBubble(text, "user", "📑 Yêu cầu phân tích Workbook", null, false, sentAttachments);
+      if (!options.skipUserBubble) {
+        appendChatBubble(text, "user", "📑 Yêu cầu phân tích Workbook", null, false, sentAttachments);
+      }
       runWorkbookAnalysis(text);
       return;
     }
 
-    function doCall(prompt, tag) {
-      appendChatBubble(text, "user", tag, null, false, sentAttachments);
+    function runAgentChat(finalPrompt, tag, filesForAI, activity) {
+      if (!activity) activity = createInlineChatActivity("Đang suy nghĩ...");
+      activity.detach();
+      if (!options.skipUserBubble) {
+        appendChatBubble(text, "user", tag ? (tag + " • AI Agent") : "AI Agent", null, false, sentAttachments);
+      }
+      activity.mount();
+      activity.setHeadline("Đang phân tích mục tiêu...");
+      activity.pushStep("init", "Đọc ngữ cảnh & khởi tạo tác vụ", "active");
+
       var btnSend = getElement("btn-send-chat");
-      if (btnSend) { btnSend.disabled = true; btnSend.innerText = "⏳"; }
+      if (btnSend) { btnSend.disabled = true; btnSend.innerText = "•••"; }
+
+      var tools = (typeof window !== "undefined" && window.OfficeTools) ? window.OfficeTools : (typeof globalThis !== "undefined" ? globalThis.OfficeTools : null);
+      var chatContainer = getElement("chat-messages");
+
+      var aiCaller = function (messages, toolsDecl) {
+        return new Promise(function (resolve, reject) {
+          var provider = preferences.provider === "google" ? "google" : "9router";
+          var payload = {
+            provider: provider,
+            apiKey: requireSessionKey(),
+            model: provider === "google" ? preferences.googleModel : preferences.routerModel,
+            temperature: 0.2,
+            messages: messages,
+            tools: toolsDecl
+          };
+          if (filesForAI && filesForAI.length) {
+            payload.files = filesForAI;
+          }
+          requestJson("/api/chat", payload, function (data) {
+            resolve({
+              text: data.text || "",
+              toolCalls: data.toolCalls || []
+            });
+          }, function (err) {
+            reject(err);
+          });
+        });
+      };
+
+      tools.OfficeAgentLoop.runAgentLoop({
+        userGoal: finalPrompt,
+        host: String(currentHost).toLowerCase(),
+        aiCaller: aiCaller,
+        maxTurns: 15,
+        autoResume: true,
+        enableDualAgentAudit: String(currentHost).toLowerCase() === "word",
+        contextOptions: {
+          requestUserConfirmation: function (confirmData) {
+            return new Promise(function (resolve) {
+              var confirmBox = document.createElement("div");
+              confirmBox.style.cssText = "background: #fffbeb; border: 1.5px solid #f59e0b; border-radius: 8px; padding: 10px 12px; margin: 8px 0; box-shadow: 0 2px 8px rgba(0,0,0,0.1); font-size: 12px;";
+              var titleEl = document.createElement("div");
+              titleEl.style.cssText = "font-weight: 700; color: #b45309; margin-bottom: 4px; font-size: 13px;";
+              titleEl.innerText = "⚠️ " + (confirmData.title || "Xác nhận thay thế toàn bộ tài liệu Word");
+              confirmBox.appendChild(titleEl);
+
+              var warnEl = document.createElement("div");
+              warnEl.style.cssText = "color: #4b5563; margin-bottom: 8px; line-height: 1.4;";
+              warnEl.innerText = confirmData.warning || "Hành động này sẽ thay thế toàn bộ nội dung tài liệu Word hiện tại.";
+              confirmBox.appendChild(warnEl);
+
+              if (confirmData.previewText) {
+                var prevEl = document.createElement("div");
+                prevEl.style.cssText = "background: #f3f4f6; border: 1px solid #e5e7eb; border-radius: 4px; padding: 6px; max-height: 60px; overflow-y: auto; font-family: monospace; font-size: 11px; margin-bottom: 8px; white-space: pre-wrap;";
+                prevEl.innerText = confirmData.previewText;
+                confirmBox.appendChild(prevEl);
+              }
+
+              var btnWrap = document.createElement("div");
+              btnWrap.style.cssText = "display: flex; gap: 8px; justify-content: flex-end;";
+
+              var btnCancel = document.createElement("button");
+              btnCancel.className = "btn-secondary btn-sm";
+              btnCancel.style.cssText = "padding: 4px 10px; cursor: pointer;";
+              btnCancel.innerText = "Hủy";
+
+              var btnConfirm = document.createElement("button");
+              btnConfirm.className = "btn-primary btn-sm";
+              btnConfirm.style.cssText = "padding: 4px 10px; cursor: pointer; background: #2563eb; color: #fff; border: none; border-radius: 4px;";
+              btnConfirm.innerText = "Xác nhận thay thế";
+
+              btnWrap.appendChild(btnCancel);
+              btnWrap.appendChild(btnConfirm);
+              confirmBox.appendChild(btnWrap);
+
+              if (chatContainer) {
+                chatContainer.appendChild(confirmBox);
+                chatContainer.scrollTop = chatContainer.scrollHeight;
+              }
+
+              btnCancel.onclick = function () {
+                if (confirmBox.parentNode) confirmBox.parentNode.removeChild(confirmBox);
+                resolve(false);
+              };
+              btnConfirm.onclick = function () {
+                if (confirmBox.parentNode) confirmBox.parentNode.removeChild(confirmBox);
+                resolve(true);
+              };
+            });
+          }
+        },
+        onStep: function (ev) {
+          if (ev.type === "step_start") {
+            activity.setHeadline("Bước " + ev.turn + " · Đang suy nghĩ...");
+            activity.pushStep("turn-" + ev.turn, "Bước " + ev.turn + " · Phân tích & lập kế hoạch", "active");
+          } else if (ev.type === "agent_thought" && ev.text) {
+            var thoughtPreview = ev.text.slice(0, 140) + (ev.text.length > 140 ? "..." : "");
+            activity.setThought(thoughtPreview);
+          } else if (ev.type === "tool_call") {
+            activity.setHeadline("Đang chạy " + ev.name + "...");
+            activity.pushStep(
+              "tool-" + ev.turn + "-" + ev.name,
+              "Thực thi <code>" + escapeHtml(ev.name) + "</code>",
+              "active"
+            );
+          } else if (ev.type === "self_correction") {
+            activity.setHeadline("Đang tự điều chỉnh...");
+            activity.pushStep(
+              "fix-" + ev.turn,
+              "Tự điều chỉnh: " + escapeHtml(ev.errorSummary || "Đang thử lại phương án thay thế"),
+              "warn"
+            );
+          } else if (ev.type === "checkpoint") {
+            activity.pushStep(
+              "ckpt-" + ev.turn,
+              escapeHtml(ev.message || "Đang gia hạn chu trình làm việc..."),
+              "info"
+            );
+          } else if (ev.type === "tool_result") {
+            var isOk = ev.result && ev.result.success === true && (!ev.result.details || ev.result.details.success !== false);
+            var toolKey = "tool-" + ev.turn + "-" + ev.name;
+            var statusHtml = isOk
+              ? "Hoàn tất <code>" + escapeHtml(ev.name) + "</code>"
+              : "<code>" + escapeHtml(ev.name) + "</code>: " + escapeHtml((ev.result && (ev.result.error || (ev.result.details && ev.result.details.error))) || "Lỗi thực thi");
+            activity.pushStep(toolKey, statusHtml, isOk ? "done" : "warn");
+            activity.setHeadline(isOk ? "Đang tổng hợp kết quả..." : "Đang xử lý sự cố...");
+          } else if (ev.type === "auditor_start") {
+            var cycleTxt = ev.cycle ? (" (vòng " + ev.cycle + ")") : "";
+            activity.setHeadline("Đang kiểm tra chất lượng" + cycleTxt + "...");
+            activity.setThought("");
+            activity.pushStep(
+              "audit-" + (ev.cycle || 1),
+              "Kiểm định tài liệu & đối chiếu bản gốc" + escapeHtml(cycleTxt),
+              "active"
+            );
+          } else if (ev.type === "auditor_reject") {
+            var errList = "";
+            if (Array.isArray(ev.issues) && ev.issues.length > 0) {
+              errList = "<ul class='ai-step-issues'>" +
+                ev.issues.slice(0, 3).map(function (iss) { return "<li>" + escapeHtml(String(iss)) + "</li>"; }).join("") +
+                "</ul>";
+            }
+            activity.setHeadline("Đang chỉnh sửa theo kiểm định...");
+            activity.pushStep(
+              "audit-" + (ev.cycle || 1),
+              "Phát hiện điểm cần sửa — đang khắc phục" + errList,
+              "warn"
+            );
+          } else if (ev.type === "auditor_pass") {
+            var scText = typeof ev.score === "number" ? (" (" + ev.score + "/100)") : "";
+            activity.pushStep(
+              "audit-" + (ev.cycle || 1),
+              "Kiểm định đạt chuẩn" + escapeHtml(scText),
+              "done"
+            );
+          }
+        }
+      }).then(function (result) {
+        if (btnSend) { btnSend.disabled = false; btnSend.innerText = "Gửi"; }
+        activity.dispose();
+
+        var finalMsg = result.finalMessage || "Nhiệm vụ AI Agent đã hoàn tất.";
+        if (result.reachedLimit) {
+          finalMsg = "⚠️ " + finalMsg + "\n\n💡 Mẹo: Bạn có thể yêu cầu Agent thực hiện tiếp công đoạn còn lại.";
+        }
+        var agentTag = (result.auditReport && result.auditReport.approved)
+          ? ("AI Agent • Đã kiểm định (" + (result.turns || 1) + " bước)")
+          : ("AI Agent (" + (result.turns || 1) + " bước)");
+
+        if (options && options.targetAiMsg) {
+          addBranchVersionToMsg(options.targetAiMsg, finalMsg, null, agentTag);
+        } else {
+          appendChatBubble(finalMsg, "ai", agentTag);
+        }
+
+        // Nút Hoàn tác (Undo) nếu vừa có hành động thay thế toàn bộ tài liệu Word
+        var hasDocReplace = false;
+        if (Array.isArray(result.actionsTaken)) {
+          for (var actIdx = 0; actIdx < result.actionsTaken.length; actIdx++) {
+            var aItem = result.actionsTaken[actIdx];
+            if (aItem && (aItem.name === "rebuild_formatted_document" || (aItem.name === "write_range_data" && aItem.args && (aItem.args.mode === "replaceDocument" || aItem.args.blocks)))) {
+              hasDocReplace = true;
+              break;
+            }
+          }
+        }
+        if (hasDocReplace && String(currentHost).toLowerCase() === "word" && tools && tools.WordEditAdapter && typeof tools.WordEditAdapter.undoLastDocumentReplace === "function") {
+          var undoContainer = document.createElement("div");
+          undoContainer.style.cssText = "margin-top: 8px; padding: 6px 10px; background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; display: flex; align-items: center; justify-content: space-between;";
+          var undoInfo = document.createElement("span");
+          undoInfo.style.cssText = "font-size: 11px; color: #64748b;";
+          undoInfo.innerText = "ℹ️ Đã lưu bản chụp dự phòng trước khi thay thế.";
+          var btnUndo = document.createElement("button");
+          btnUndo.className = "btn-secondary btn-sm";
+          btnUndo.style.cssText = "font-size: 11px; padding: 3px 8px; cursor: pointer; color: #dc2626; border-color: #fca5a5; background: #fff;";
+          btnUndo.innerText = "↩️ Hoàn tác lần thay thế này";
+          btnUndo.onclick = function () {
+            btnUndo.disabled = true;
+            btnUndo.innerText = "⏳ Đang hoàn tác...";
+            tools.WordEditAdapter.undoLastDocumentReplace().then(function (undoRes) {
+              btnUndo.innerText = "✓ Đã hoàn tác";
+              showToast("Đã khôi phục tài liệu Word về trạng thái trước khi thay thế.", "success");
+            }).catch(function (undoErr) {
+              btnUndo.disabled = false;
+              btnUndo.innerText = "↩️ Thử lại hoàn tác";
+              showToast("Lỗi hoàn tác: " + (undoErr && undoErr.message ? undoErr.message : String(undoErr)), "error");
+            });
+          };
+          undoContainer.appendChild(undoInfo);
+          undoContainer.appendChild(btnUndo);
+          if (chatContainer) {
+            chatContainer.appendChild(undoContainer);
+            chatContainer.scrollTop = chatContainer.scrollHeight;
+          }
+        }
+      }).catch(function (error) {
+        if (btnSend) { btnSend.disabled = false; btnSend.innerText = "Gửi"; }
+        activity.dispose();
+        var errMsg = "Lỗi AI Agent: " + (error && error.message ? error.message : String(error));
+        if (options && options.targetAiMsg) {
+          addBranchVersionToMsg(options.targetAiMsg, errMsg, null, "⚠️ Lỗi");
+        } else {
+          appendChatBubble(errMsg, "ai");
+        }
+      });
+    }
+
+    function doCall(prompt, tag, activity) {
       var isLargeDoc = prompt && prompt.length > 50000;
       var loadingMsg = hasAttachments
-        ? "AI đang đọc hình ảnh / tệp đính kèm và phân tích..."
-        : (isLargeDoc ? "AI đang đọc & phân tích tài liệu lớn (~16.000 từ)... Có thể mất 30-60 giây, vui lòng đợi." : "AI đang phân tích & suy nghĩ...");
-      showLoading(true, loadingMsg);
+        ? "Đang đọc tệp đính kèm & phân tích..."
+        : (isLargeDoc ? "Đang phân tích tài liệu lớn..." : "Đang suy nghĩ...");
 
-      var attachedTextParts = [];
-      var filesForAI = [];
-      for (var a = 0; a < sentAttachments.length; a++) {
-        var att = sentAttachments[a];
-        if (att.textContent) {
-          attachedTextParts.push("\n[NỘI DUNG TỆP ĐÍNH KÈM: " + att.name + " (" + formatFileSize(att.size) + ")]:\n```\n" + att.textContent + "\n```");
-        }
-        if (att.base64 && (att.type === "image" || att.type === "pdf" || (att.mime && (att.mime.indexOf("image/") === 0 || att.mime === "application/pdf")))) {
-          filesForAI.push({
-            name: att.name,
-            mime: att.mime,
-            base64: att.base64
-          });
-        }
+      if (!activity) activity = createInlineChatActivity(loadingMsg);
+      activity.detach();
+      if (!options.skipUserBubble) {
+        appendChatBubble(text, "user", tag, null, false, sentAttachments);
       }
-
-      var finalPrompt = prompt;
-      if (attachedTextParts.length > 0) {
-        finalPrompt += "\n" + attachedTextParts.join("\n");
-      }
+      activity.mount();
+      activity.setHeadline(loadingMsg);
+      var btnSend = getElement("btn-send-chat");
+      if (btnSend) { btnSend.disabled = true; btnSend.innerText = "•••"; }
 
       var system = "Bạn là trợ lý AI chuyên gia phân tích, rà soát pháp lý và tự động hóa Microsoft Office (Word và Excel).\n" +
         "QUY TẮC CỐT LÕI - TRUNG THỰC KỸ THUẬT & CHỐNG ẢO TƯỞNG (ZERO-HALLUCINATION):\n" +
@@ -2406,8 +2843,11 @@
         '  \"hasActions\": true,\n' +
         '  \"actions\": [\n' +
         '    {\n' +
-        '      \"type\": \"replaceSelection\" | \"insertAfterSelection\" | \"setDataValidation\" | \"writeFormulaPlan\" | \"insertExcelColumn\" | \"updateExcelRange\" | \"standardizeFormatting\" | \"replaceExactMatch\" | \"formatSelection\" | \"insertProcessDiagram\" | \"insertMermaidDiagram\",\n' +
+        '      \"type\": \"rebuild_formatted_document\" | \"edit_document_content\" | \"replaceDocument\" | \"replaceSelection\" | \"insertAfterSelection\" | \"setDataValidation\" | \"writeFormulaPlan\" | \"insertExcelColumn\" | \"updateExcelRange\" | \"standardizeFormatting\" | \"replaceExactMatch\" | \"formatSelection\" | \"insertProcessDiagram\" | \"insertMermaidDiagram\",\n' +
         '      \"reason\": \"Lý do và mục đích cụ thể\",\n' +
+        '      // 1) rebuild_formatted_document: BẮT BUỘC DÙNG khi người dùng yêu cầu \"định dạng lại\", \"căn chỉnh chuẩn đẹp\", \"chuẩn hóa biểu mẫu\" (giữ nguyên 100% nội dung gốc, KHÔNG sửa đổi câu chữ).\n' +
+        '      //    Trả về mảng \"blocks\" với các type: \"header_table\" ({ agency, documentNumber, quocHieu, tieuNgu }), \"date_line\" ({ text }), \"title\" ({ text }), \"subtitle\" ({ text }), \"recipient_list\" ({ header, items }), \"form_field\" ({ label, value } hoặc { fields: [{ label, value }] }), \"body_paragraph\" ({ text }), \"signature_table\" ({ signerTitle, signerNote, signerName, noiNhan }).\n' +
+        '      // 2) edit_document_content: CHỈ DÙNG khi người dùng yêu cầu sửa lỗi chính tả, viết thêm đoạn mới hoặc thay đổi nội dung văn bản (\"editMode\": \"replaceExactMatch\" | \"replaceSelection\" | \"insertAfterSelection\" | \"replaceDocument\", cùng \"findText\", \"replaceText\" hoặc \"newText\").\n' +
         '      // Khi soạn giáo án / viết tài liệu Word: BẮT BUỘC dùng type \'replaceSelection\' (hoặc \'insertAfterSelection\') với \'newText\' chứa TOÀN BỘ NỘI DUNG GIÁO ÁN ĐẦY ĐỦ CHI TIẾT (gồm tiêu đề căn giữa, các mục I, II, III và bảng Markdown 2 cột có thẻ <br> ngắt dòng). TUYỆT ĐỐI KHÔNG để newText rỗng!\n' +
         '      //   \"newText\": \"TUẦN 22\\nThứ hai ngày...\\nTIẾNG VIỆT\\nBÀI 1: HẠT THÓC (TIẾT 1 + 2)\\n\\nI. YÊU CẦU CẦN ĐẠT\\n...\\n\\nIII. CÁC HOẠT ĐỘNG DẠY VÀ HỌC CHỦ YẾU\\n| Hoạt động của giáo viên | Hoạt động của học sinh |\\n| :--- | :--- |\\n| 1. Khởi động... | HS... |\\n\",\n' +
         '      // insertProcessDiagram (Sơ đồ phân vai làn bơi Infographic SVG & bảng quy trình HTML Word):\n' +
@@ -2428,8 +2868,9 @@
         '  ]\n' +
         "}";
 
+      
       callAI(finalPrompt, system, filesForAI.length ? filesForAI : null, function (reply) {
-        showLoading(false);
+        activity.dispose();
         var btnSend = getElement("btn-send-chat");
         if (btnSend) { btnSend.disabled = false; btnSend.innerText = "Gửi"; }
         var parsed = { message: reply, hasActions: false, actions: [] };
@@ -2441,30 +2882,87 @@
             console.warn("Parse action response error:", e);
           }
         }
-        appendChatBubble(parsed.message || reply, "ai", null, parsed.actions);
+        if (options && options.targetAiMsg) {
+          addBranchVersionToMsg(options.targetAiMsg, parsed.message || reply, parsed.actions, tag);
+        } else {
+          appendChatBubble(parsed.message || reply, "ai", tag, parsed.actions);
+        }
       }, function (error) {
-        showLoading(false);
+        activity.dispose();
         var btnSend = getElement("btn-send-chat");
         if (btnSend) { btnSend.disabled = false; btnSend.innerText = "Gửi"; }
-        appendChatBubble("Lỗi: " + error.message, "ai");
+        var errMsg = "Lỗi: " + (error && error.message ? error.message : String(error));
+        if (options && options.targetAiMsg) {
+          addBranchVersionToMsg(options.targetAiMsg, errMsg, null, tag);
+        } else {
+          appendChatBubble(errMsg, "ai", tag);
+        }
       });
     }
 
-    var attachmentTag = sentAttachments.length > 0 ? ("📎 " + sentAttachments.length + " tệp/ảnh đính kèm") : null;
+    var attachmentTag = hasAttachments
+      ? (sentAttachments.length === 1 ? ("📎 " + sentAttachments[0].name) : ("📎 " + sentAttachments.length + " tệp/ảnh đính kèm"))
+      : null;
 
-    if (includeContext) {
-      showLoading(true, "Đang trích xuất nội dung file...");
+    var attachedTextParts = [];
+    var filesForAI = [];
+    for (var a = 0; a < sentAttachments.length; a++) {
+      var att = sentAttachments[a];
+      if (att.textContent) {
+        attachedTextParts.push("\n[NỘI DUNG TỆP ĐÍNH KÈM: " + att.name + " (" + formatFileSize(att.size) + ")]:\n```\n" + att.textContent + "\n```");
+      }
+      if (att.base64 && (att.type === "image" || att.type === "pdf" || (att.mime && (att.mime.indexOf("image/") === 0 || att.mime === "application/pdf")))) {
+        filesForAI.push({
+          name: att.name,
+          mime: att.mime,
+          base64: att.base64
+        });
+      }
+    }
+
+    var cbContext = getElement("cb-include-doc-context");
+    var includeContext = (typeof options.includeContext === "boolean")
+      ? options.includeContext
+      : (cbContext ? cbContext.checked : true);
+
+    var initialActivity = createInlineChatActivity(includeContext ? "Đang đọc ngữ cảnh tài liệu..." : "Đang suy nghĩ...");
+
+    if (isAgentMode) {
+      if (includeContext) {
+        getDocumentContextForChat(function (ctx) {
+          if (ctx && ctx.text) {
+            var fullPrompt = "[" + ctx.label + "]:\n" + ctx.text + "\n\n[Mục tiêu của người dùng]:\n" + text;
+            if (attachedTextParts.length > 0) fullPrompt += "\n" + attachedTextParts.join("\n");
+            var combinedTag = ctx.tag ? (attachmentTag ? (ctx.tag + " + " + attachmentTag) : ctx.tag) : attachmentTag;
+            runAgentChat(fullPrompt, combinedTag, filesForAI, initialActivity);
+          } else {
+            var plainPrompt = text;
+            if (attachedTextParts.length > 0) plainPrompt += "\n" + attachedTextParts.join("\n");
+            runAgentChat(plainPrompt, attachmentTag, filesForAI, initialActivity);
+          }
+        });
+      } else {
+        var plainPrompt = text;
+        if (attachedTextParts.length > 0) plainPrompt += "\n" + attachedTextParts.join("\n");
+        runAgentChat(plainPrompt, attachmentTag, filesForAI, initialActivity);
+      }
+    } else if (includeContext) {
       getDocumentContextForChat(function (ctx) {
         if (ctx && ctx.text) {
           var fullPrompt = "[" + ctx.label + "]:\n" + ctx.text + "\n\n[Câu hỏi / Yêu cầu của người dùng]:\n" + text;
+          if (attachedTextParts.length > 0) fullPrompt += "\n" + attachedTextParts.join("\n");
           var combinedTag = ctx.tag ? (attachmentTag ? (ctx.tag + " + " + attachmentTag) : ctx.tag) : attachmentTag;
-          doCall(fullPrompt, combinedTag);
+          doCall(fullPrompt, combinedTag, initialActivity);
         } else {
-          doCall(text, attachmentTag);
+          var plainPrompt = text;
+          if (attachedTextParts.length > 0) plainPrompt += "\n" + attachedTextParts.join("\n");
+          doCall(plainPrompt, attachmentTag, initialActivity);
         }
       });
     } else {
-      doCall(text, attachmentTag);
+      var plainPrompt = text;
+      if (attachedTextParts.length > 0) plainPrompt += "\n" + attachedTextParts.join("\n");
+      doCall(plainPrompt, attachmentTag, initialActivity);
     }
   }
 
@@ -3073,7 +3571,37 @@
   function saveChatHistory() {
     try {
       var key = getDocumentStorageKey();
-      var toSave = currentChatList.slice(-30);
+      var toSave = currentChatList.slice(-30).map(function (item) {
+        var copy = {
+          id: item.id,
+          sender: item.sender,
+          text: item.text,
+          contextTag: item.contextTag,
+          actions: item.actions,
+          time: item.time,
+          activeVersionIndex: item.activeVersionIndex,
+          versions: (item.versions || []).map(function (v) {
+            return {
+              text: v.text,
+              actions: v.actions,
+              contextTag: v.contextTag,
+              time: v.time
+            };
+          })
+        };
+        if (item.attachments && item.attachments.length) {
+          copy.attachments = item.attachments.map(function (a) {
+            return {
+              name: a.name,
+              type: a.type,
+              mime: a.mime,
+              size: a.size,
+              base64: (a.base64 && a.base64.length < 50000) ? a.base64 : null
+            };
+          });
+        }
+        return copy;
+      });
       var json = JSON.stringify(toSave);
       localStorage.setItem(key, json);
 
@@ -3111,7 +3639,7 @@
           if (container) {
             container.innerHTML = "";
             for (var i = 0; i < items.length; i++) {
-              appendChatBubble(items[i].text, items[i].sender, items[i].contextTag, items[i].actions, true, items[i].attachments);
+              appendChatBubble(items[i].text, items[i].sender, items[i].contextTag, items[i].actions, true, items[i].attachments, items[i]);
             }
           }
         }
@@ -3186,10 +3714,9 @@
     showToast("Đã xóa sạch lịch sử cuộc trò chuyện!", "info");
   }
 
-  function appendChatBubble(text, sender, contextTag, actions, skipSave, attachments) {
+  function appendChatBubble(text, sender, contextTag, actions, skipSave, attachments, existingMsgItem) {
     var container = getElement("chat-messages"); if (!container) return;
 
-    // Resilient fallback: Nếu text là chuỗi JSON mà actions chưa được bóc tách
     // Resilient fallback: Nếu text là chuỗi JSON hoặc chứa giáo án mà actions chưa được bóc tách
     if (sender === "ai" && (!actions || actions.length === 0) && typeof text === "string") {
       var trimmedText = text.trim();
@@ -3217,8 +3744,88 @@
       }
     }
 
-    var row = document.createElement("div"); row.className = "chat-msg " + sender + "-msg";
-    var bubble = document.createElement("div"); bubble.className = "msg-bubble";
+    var msgItem = existingMsgItem;
+    if (!msgItem) {
+      var id = "msg_" + Date.now() + "_" + Math.random().toString(36).substr(2, 6);
+      var savedAtts = null;
+      if (attachments && attachments.length) {
+        savedAtts = attachments.map(function (a) {
+          return {
+            name: a.name,
+            type: a.type,
+            mime: a.mime,
+            size: a.size,
+            base64: a.base64 || null
+          };
+        });
+      }
+      msgItem = {
+        id: id,
+        sender: sender,
+        text: text,
+        contextTag: contextTag,
+        actions: actions || null,
+        attachments: savedAtts,
+        time: Date.now(),
+        activeVersionIndex: 0,
+        versions: [{
+          text: text,
+          actions: actions || null,
+          contextTag: contextTag,
+          attachments: savedAtts,
+          time: Date.now()
+        }]
+      };
+    } else {
+      if (!msgItem.id) {
+        msgItem.id = "msg_" + (msgItem.time || Date.now()) + "_" + Math.random().toString(36).substr(2, 6);
+      }
+      if (!msgItem.versions || !msgItem.versions.length) {
+        msgItem.versions = [{
+          text: msgItem.text || "",
+          actions: msgItem.actions || null,
+          contextTag: msgItem.contextTag || "",
+          attachments: msgItem.attachments || null,
+          time: msgItem.time || Date.now()
+        }];
+        msgItem.activeVersionIndex = 0;
+      }
+      if (typeof msgItem.activeVersionIndex !== "number") {
+        msgItem.activeVersionIndex = 0;
+      }
+    }
+
+    var row = document.createElement("div");
+    row.className = "chat-msg " + msgItem.sender + "-msg";
+    row.setAttribute("data-msg-id", msgItem.id);
+    row._msgItem = msgItem;
+
+    renderBubbleContent(row, msgItem);
+
+    container.appendChild(row);
+    container.scrollTop = container.scrollHeight;
+
+    if (!skipSave) {
+      currentChatList.push(msgItem);
+      saveChatHistory();
+    }
+    return row;
+  }
+
+  function renderBubbleContent(row, msgItem) {
+    row.innerHTML = "";
+    var verIdx = (typeof msgItem.activeVersionIndex === "number") ? msgItem.activeVersionIndex : 0;
+    var versions = msgItem.versions || [];
+    var curVer = (versions.length > 0 && versions[verIdx]) ? versions[verIdx] : msgItem;
+
+    var text = curVer.text || "";
+    var sender = msgItem.sender;
+    var actions = curVer.actions || null;
+    var contextTag = curVer.contextTag || "";
+    var attachments = curVer.attachments || msgItem.attachments || null;
+
+    var bubble = document.createElement("div");
+    bubble.className = "msg-bubble";
 
     if (attachments && attachments.length > 0) {
       var attWrap = document.createElement("div");
@@ -3398,34 +4005,318 @@
       }
     }
 
-    container.appendChild(row);
-    container.scrollTop = container.scrollHeight;
-    if (!skipSave) {
-      var savedAtts = null;
-      if (attachments && attachments.length) {
-        savedAtts = attachments.map(function (a) {
-          return {
-            name: a.name,
-            type: a.type,
-            mime: a.mime,
-            size: a.size,
-            base64: (a.base64 && a.base64.length < 50000) ? a.base64 : null
-          };
-        });
+    // Render footer: Branching & Actions
+    var footer = document.createElement("div");
+    footer.className = "chat-msg-footer";
+
+    // Branching Navigation (< 1/2 >)
+    if (versions && versions.length > 1) {
+      var branchNav = document.createElement("div");
+      branchNav.className = "chat-branch-nav";
+
+      var btnPrev = document.createElement("button");
+      btnPrev.type = "button";
+      btnPrev.className = "btn-branch btn-branch-prev";
+      btnPrev.title = "Phiên bản trước";
+      btnPrev.textContent = "‹";
+      btnPrev.disabled = (verIdx <= 0);
+      btnPrev.onclick = function () {
+        switchMessageVersion(msgItem, verIdx - 1, row);
+      };
+
+      var counter = document.createElement("span");
+      counter.className = "branch-counter";
+      counter.textContent = (verIdx + 1) + "/" + versions.length;
+
+      var btnNext = document.createElement("button");
+      btnNext.type = "button";
+      btnNext.className = "btn-branch btn-branch-next";
+      btnNext.title = "Phiên bản tiếp theo";
+      btnNext.textContent = "›";
+      btnNext.disabled = (verIdx >= versions.length - 1);
+      btnNext.onclick = function () {
+        switchMessageVersion(msgItem, verIdx + 1, row);
+      };
+
+      branchNav.appendChild(btnPrev);
+      branchNav.appendChild(counter);
+      branchNav.appendChild(btnNext);
+      footer.appendChild(branchNav);
+    } else if (sender === "user") {
+      var spacer = document.createElement("span");
+      footer.appendChild(spacer);
+    }
+
+    // Action buttons (Edit on user, Regenerate & Copy on AI)
+    var actionBtns = document.createElement("div");
+    actionBtns.className = "chat-action-buttons";
+
+    if (sender === "user") {
+      var btnEdit = document.createElement("button");
+      btnEdit.type = "button";
+      btnEdit.className = "btn-chat-action btn-edit-msg";
+      btnEdit.title = "Sửa câu hỏi này và gửi lại";
+      btnEdit.innerHTML = "✏️ <span>Sửa</span>";
+      btnEdit.onclick = function () {
+        enterUserEditMode(row, msgItem);
+      };
+      actionBtns.appendChild(btnEdit);
+    } else {
+      var btnRegen = document.createElement("button");
+      btnRegen.type = "button";
+      btnRegen.className = "btn-chat-action btn-regenerate-msg";
+      btnRegen.title = "Tạo lại câu trả lời này";
+      btnRegen.innerHTML = "🔄 <span>Thử lại</span>";
+      btnRegen.onclick = function () {
+        handleRegenerateAiMessage(msgItem, row);
+      };
+      actionBtns.appendChild(btnRegen);
+
+      var btnCopy = document.createElement("button");
+      btnCopy.type = "button";
+      btnCopy.className = "btn-chat-action btn-copy-msg";
+      btnCopy.title = "Sao chép nội dung câu trả lời";
+      btnCopy.innerHTML = "📋 <span>Sao chép</span>";
+      btnCopy.onclick = function () {
+        copyTextToClipboard(text, btnCopy);
+      };
+      actionBtns.appendChild(btnCopy);
+    }
+
+    footer.appendChild(actionBtns);
+    row.appendChild(footer);
+  }
+
+  function findMessageInChatList(msgItem) {
+    if (!msgItem) return -1;
+    var idx = currentChatList.indexOf(msgItem);
+    if (idx !== -1) return idx;
+    if (msgItem.id) {
+      for (var i = 0; i < currentChatList.length; i++) {
+        if (currentChatList[i] && currentChatList[i].id === msgItem.id) return i;
       }
-      currentChatList.push({
-        text: text,
-        sender: sender,
-        contextTag: contextTag,
-        actions: actions || null,
-        attachments: savedAtts,
+    }
+    return -1;
+  }
+
+  function switchMessageVersion(msgItem, newIndex, row) {
+    if (!msgItem || !msgItem.versions || newIndex < 0 || newIndex >= msgItem.versions.length) return;
+    msgItem.activeVersionIndex = newIndex;
+    var cur = msgItem.versions[newIndex];
+    msgItem.text = cur.text || "";
+    msgItem.actions = cur.actions || null;
+    msgItem.contextTag = cur.contextTag || "";
+    renderBubbleContent(row, msgItem);
+    saveChatHistory();
+  }
+
+  function addBranchVersionToMsg(msgItem, newText, actions, tag) {
+    if (!msgItem) return;
+    if (!msgItem.versions || !msgItem.versions.length) {
+      msgItem.versions = [{
+        text: msgItem.text || "",
+        actions: msgItem.actions || null,
+        contextTag: msgItem.contextTag || "",
+        attachments: msgItem.attachments || null,
+        time: msgItem.time || Date.now()
+      }];
+    }
+
+    // Resilient fallback: Nếu newText là chuỗi JSON mà actions chưa được bóc tách
+    if (msgItem.sender === "ai" && (!actions || actions.length === 0) && typeof newText === "string") {
+      var trimmedText = newText.trim();
+      var tools = (typeof window !== "undefined" && window.OfficeTools) ? window.OfficeTools : (typeof globalThis !== "undefined" ? globalThis.OfficeTools : null);
+      if (tools && tools.ActionSchema) {
+        try {
+          var autoParsed = tools.ActionSchema.parseAIResponse(trimmedText);
+          if (autoParsed && autoParsed.hasActions && autoParsed.actions.length > 0) {
+            newText = autoParsed.message || "Đã phân tích và đề xuất các chỉnh sửa sau:";
+            actions = autoParsed.actions;
+          }
+        } catch (_) {}
+      }
+    }
+
+    var ver = {
+      text: newText,
+      actions: actions || null,
+      contextTag: tag || "",
+      time: Date.now()
+    };
+    msgItem.versions.push(ver);
+    msgItem.activeVersionIndex = msgItem.versions.length - 1;
+    msgItem.text = newText;
+    msgItem.actions = actions || null;
+    msgItem.contextTag = tag || "";
+
+    var container = getElement("chat-messages");
+    if (container && msgItem.id) {
+      var row = container.querySelector('[data-msg-id="' + msgItem.id + '"]');
+      if (row) {
+        renderBubbleContent(row, msgItem);
+        if (row.scrollIntoView) {
+          row.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }
+    }
+    saveChatHistory();
+  }
+
+  function enterUserEditMode(row, msgItem) {
+    row.innerHTML = "";
+    var editorWrap = document.createElement("div");
+    editorWrap.className = "chat-inline-editor";
+
+    var curVer = (msgItem.versions && msgItem.versions[msgItem.activeVersionIndex || 0]) || msgItem;
+    var textarea = document.createElement("textarea");
+    textarea.className = "chat-edit-textarea";
+    textarea.value = curVer.text || "";
+    editorWrap.appendChild(textarea);
+
+    var btnBar = document.createElement("div");
+    btnBar.className = "chat-edit-btn-bar";
+
+    var btnCancel = document.createElement("button");
+    btnCancel.type = "button";
+    btnCancel.className = "btn-secondary btn-sm";
+    btnCancel.innerText = "✕ Hủy";
+    btnCancel.onclick = function () {
+      renderBubbleContent(row, msgItem);
+    };
+
+    var btnSubmit = document.createElement("button");
+    btnSubmit.type = "button";
+    btnSubmit.className = "btn-primary btn-sm";
+    btnSubmit.innerText = "✓ Gửi lại";
+    btnSubmit.onclick = function () {
+      var newText = safeTrim(textarea.value);
+      var currentAtts = curVer.attachments || msgItem.attachments || [];
+      if (!newText && (!currentAtts || !currentAtts.length)) {
+        showToast("Nội dung câu hỏi không được để trống.", "warning");
+        return;
+      }
+
+      if (!msgItem.versions) {
+        msgItem.versions = [{
+          text: msgItem.text || "",
+          actions: msgItem.actions || null,
+          contextTag: msgItem.contextTag || "",
+          attachments: currentAtts,
+          time: msgItem.time || Date.now()
+        }];
+      }
+
+      var newVer = {
+        text: newText,
+        attachments: currentAtts,
+        contextTag: curVer.contextTag || msgItem.contextTag || "",
         time: Date.now()
-      });
+      };
+      msgItem.versions.push(newVer);
+      msgItem.activeVersionIndex = msgItem.versions.length - 1;
+      msgItem.text = newText;
+      renderBubbleContent(row, msgItem);
       saveChatHistory();
+
+      var userIdx = findMessageInChatList(msgItem);
+      var followingAiMsg = null;
+      if (userIdx !== -1 && userIdx + 1 < currentChatList.length && currentChatList[userIdx + 1].sender === "ai") {
+        followingAiMsg = currentChatList[userIdx + 1];
+      }
+
+      dispatchChatQuery(newText, currentAtts, {
+        isEdit: true,
+        skipUserBubble: true,
+        targetAiMsg: followingAiMsg
+      });
+    };
+
+    btnBar.appendChild(btnCancel);
+    btnBar.appendChild(btnSubmit);
+    editorWrap.appendChild(btnBar);
+    row.appendChild(editorWrap);
+    textarea.focus();
+    if (textarea.setSelectionRange) {
+      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
     }
   }
 
-  
+  function handleRegenerateAiMessage(aiMsgItem, row) {
+    var aiIdx = findMessageInChatList(aiMsgItem);
+    var userMsg = null;
+    if (aiIdx !== -1) {
+      for (var i = aiIdx - 1; i >= 0; i--) {
+        if (currentChatList[i] && currentChatList[i].sender === "user") {
+          userMsg = currentChatList[i];
+          break;
+        }
+      }
+    } else {
+      for (var j = currentChatList.length - 1; j >= 0; j--) {
+        if (currentChatList[j] && currentChatList[j].sender === "user") {
+          userMsg = currentChatList[j];
+          break;
+        }
+      }
+    }
+    if (!userMsg) {
+      showToast("Không tìm thấy câu hỏi trước đó để thử lại.", "warning");
+      return;
+    }
+
+    var curUserVer = (userMsg.versions && userMsg.versions[userMsg.activeVersionIndex || 0]) || userMsg;
+    var promptToRun = curUserVer.text || "";
+    var attsToRun = curUserVer.attachments || userMsg.attachments || [];
+
+    dispatchChatQuery(promptToRun, attsToRun, {
+      isRegenerate: true,
+      skipUserBubble: true,
+      targetAiMsg: aiMsgItem
+    });
+  }
+
+  function copyTextToClipboard(text, btn) {
+    if (!text) return;
+    if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        if (btn) {
+          var oldHtml = btn.innerHTML;
+          btn.innerHTML = "✓ <span>Đã sao chép</span>";
+          setTimeout(function () { btn.innerHTML = oldHtml; }, 2000);
+        } else {
+          showToast("Đã sao chép nội dung vào khay nhớ tạm!", "success");
+        }
+      }).catch(function () {
+        fallbackCopyText(text, btn);
+      });
+    } else {
+      fallbackCopyText(text, btn);
+    }
+  }
+
+  function fallbackCopyText(text, btn) {
+    try {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (btn) {
+        var oldHtml = btn.innerHTML;
+        btn.innerHTML = "✓ <span>Đã sao chép</span>";
+        setTimeout(function () { btn.innerHTML = oldHtml; }, 2000);
+      } else {
+        showToast("Đã sao chép nội dung vào khay nhớ tạm!", "success");
+      }
+    } catch (err) {
+      showToast("Không thể sao chép văn bản: " + (err && err.message ? err.message : String(err)), "error");
+    }
+  }
+
   // ==========================================================================
   // ACTION HISTORY & DIFF PREVIEW CONTROLLERS
   // ==========================================================================
@@ -3533,6 +4424,9 @@
 
   function formatActionTypeName(type, action) {
     switch (type) {
+      case "rebuild_formatted_document": return "🏛️ Dựng lại văn bản chuẩn OpenXML (Nghị định 30)";
+      case "edit_document_content": return "✏️ Chỉnh sửa nội dung văn bản";
+      case "replaceDocument": return "📄 Đồng bộ toàn bộ tài liệu Word";
       case "replaceSelection": return "✍️ Thay thế vùng chọn";
       case "insertAfterSelection": return "➕ Chèn sau con trỏ";
       case "replaceExactMatch": return "🔍 Tìm & Thay thế";
@@ -3670,11 +4564,52 @@
       newBox.className = "diff-box-new";
       newBox.innerText = action.replaceText;
       card.appendChild(newBox);
-    } else if (action.type === "replaceSelection") {
+    } else if (action.type === "rebuild_formatted_document") {
+      var rebuildLabel = document.createElement("div");
+      rebuildLabel.className = "diff-label-new";
+      var blockCount = Array.isArray(action.blocks) ? action.blocks.length : (action.text ? 1 : 0);
+      rebuildLabel.innerText = "CẤU TRÚC OPENXML NGHỊ ĐỊNH 30 (" + blockCount + " KHỐI NGỮ NGHĨA - BẢO TOÀN 100% NỘI DUNG):";
+      card.appendChild(rebuildLabel);
+
+      var rebuildBox = document.createElement("div");
+      rebuildBox.className = "diff-box-new";
+      if (Array.isArray(action.blocks)) {
+        rebuildBox.innerText = action.blocks.map(function (b, idx) {
+          var desc = b.type || "block";
+          var info = b.title || b.text || b.agency || b.label || b.signerTitle || "";
+          if (info) desc += ": " + info;
+          return (idx + 1) + ". [" + desc + "]";
+        }).join("\n");
+      } else {
+        rebuildBox.innerText = action.text || "Dựng lại toàn bộ văn bản chuẩn A4 OpenXML.";
+      }
+      card.appendChild(rebuildBox);
+    } else if (action.type === "edit_document_content") {
+      if (action.findText) {
+        var oldLbl = document.createElement("div");
+        oldLbl.className = "diff-label-old";
+        oldLbl.innerText = "CỤM TỪ CẦN SỬA:";
+        card.appendChild(oldLbl);
+        var oldB = document.createElement("div");
+        oldB.className = "diff-box-old";
+        oldB.innerText = action.findText;
+        card.appendChild(oldB);
+      }
+      var newLbl = document.createElement("div");
+      newLbl.className = "diff-label-new";
+      newLbl.innerText = action.findText ? "NỘI DUNG MỚI THAY THẾ:" : "NỘI DUNG SỬA ĐỔI:";
+      card.appendChild(newLbl);
+      var newB = document.createElement("div");
+      newB.className = "diff-box-new";
+      newB.innerText = action.replaceText || action.newText || action.text || "";
+      card.appendChild(newB);
+    } else if (action.type === "replaceDocument" || action.type === "replaceSelection") {
       if (action.oldText && String(action.oldText).trim()) {
         var oldLabelSel = document.createElement("div");
         oldLabelSel.className = "diff-label-old";
-        oldLabelSel.innerText = "ĐOẠN ĐANG CHỌN TRONG TÀI LIỆU (SẼ BỊ THAY THẾ):";
+        oldLabelSel.innerText = action.type === "replaceDocument"
+          ? "NỘI DUNG HIỆN TẠI TRONG TÀI LIỆU (SẼ ĐƯỢC ĐỒNG BỘ LẠI):"
+          : "ĐOẠN ĐANG CHỌN TRONG TÀI LIỆU (SẼ BỊ THAY THẾ):";
         card.appendChild(oldLabelSel);
 
         var oldBoxSel = document.createElement("div");
@@ -3685,7 +4620,9 @@
 
       var newLabelSel = document.createElement("div");
       newLabelSel.className = "diff-label-new";
-      newLabelSel.innerText = "NỘI DUNG MỚI ĐỀ XUẤT:";
+      newLabelSel.innerText = action.type === "replaceDocument"
+        ? "TOÀN BỘ NỘI DUNG MỚI ĐỀ XUẤT:"
+        : "NỘI DUNG MỚI ĐỀ XUẤT:";
       card.appendChild(newLabelSel);
 
       var newBoxSel = document.createElement("div");
@@ -4100,8 +5037,50 @@
         return;
       }
 
-      if (action.type === "standardizeFormatting") {
+      if (action.type === "rebuild_formatted_document") {
+        if (action.base64) {
+          promise = OfficeTools.WordEditAdapter.applyRebuildFormattedDocument(action.base64, action.options);
+        } else if (Array.isArray(action.blocks) || action.text) {
+          footer.innerHTML = "<span style='color: #2563eb;'>⏳ Đang dựng OpenXML chuẩn thể thức A4 từ server...</span>";
+          promise = new Promise(function (resolve, reject) {
+            requestJson("/api/render-docx", { blocks: action.blocks, text: action.text, options: action.options }, function (res) {
+              if (res && res.base64) {
+                action.base64 = res.base64;
+                OfficeTools.WordEditAdapter.applyRebuildFormattedDocument(res.base64, action.options).then(resolve).catch(reject);
+              } else {
+                reject(new Error("Máy chủ không trả về dữ liệu Base64 file DOCX."));
+              }
+            }, function (err) {
+              reject(err);
+            });
+          });
+        } else {
+          showToast("Hành động rebuild_formatted_document thiếu dữ liệu blocks hoặc Base64.", "warning");
+          resetFooter(footer, action);
+          if (typeof onComplete === "function") onComplete();
+          return;
+        }
+      } else if (action.type === "edit_document_content") {
+        if (action.editMode === "replaceExactMatch") {
+          promise = OfficeTools.WordEditAdapter.applyReplaceExactMatch(action.findText, action.replaceText, action.occurrenceIndex || 0);
+        } else if (action.editMode === "insertAfterSelection") {
+          promise = OfficeTools.WordEditAdapter.applyInsertAfterSelection(action.text);
+        } else if (action.editMode === "replaceDocument") {
+          promise = OfficeTools.WordEditAdapter.applyReplaceDocument(action.newText);
+        } else {
+          promise = OfficeTools.WordEditAdapter.applyReplaceSelection(action.newText || action.text);
+        }
+      } else if (action.type === "standardizeFormatting") {
         promise = OfficeTools.WordEditAdapter.applyStandardFormatWord(action);
+      } else if (action.type === "replaceDocument") {
+        var docContentToReplace = action.html || action.newText || action.text || action.content;
+        if (!docContentToReplace || !String(docContentToReplace).trim()) {
+          showToast("Nội dung thay thế toàn văn bản đang trống, không thể áp dụng vào Word.", "warning");
+          resetFooter(footer, action);
+          if (typeof onComplete === "function") onComplete(new Error("Nội dung thay thế toàn văn bản rỗng."));
+          return;
+        }
+        promise = OfficeTools.WordEditAdapter.applyReplaceDocument(docContentToReplace);
       } else if (action.type === "replaceSelection") {
         var contentToReplace = action.html || action.newText || action.text || action.content;
         if (!contentToReplace || !String(contentToReplace).trim()) {
@@ -4234,42 +5213,143 @@
       if (btnTabChat) btnTabChat.click();
       return;
     }
+    if (event.data.type === "check-word-host") {
+      var isWordHost = currentHost === "Word" || (typeof Office !== "undefined" && Office.context && (Office.context.host === "Word" || (Office.HostType && Office.context.host === Office.HostType.Word)));
+      if (!isWordHost && typeof Word !== "undefined" && typeof Word.run === "function") {
+        try {
+          isWordHost = Boolean(Office.context && Office.context.document);
+        } catch (_) {
+          isWordHost = false;
+        }
+      }
+      if (event.source) {
+        event.source.postMessage({
+          type: "word-host-status",
+          requestId: event.data.requestId || null,
+          isWord: isWordHost
+        }, "*");
+      }
+      return;
+    }
     if (event.data.type === "insert-docx-to-word") {
+      var reqId = event.data.requestId || null;
       var base64 = event.data.base64;
-      if (!base64) {
+      var isSignatureOnly = Boolean(event.data.insertSignatureOnly);
+      if (!base64 && !isSignatureOnly) {
         if (event.source) {
-          event.source.postMessage({ type: "insert-docx-result", success: false, error: "Dữ liệu file Word bị trống." }, "*");
+          event.source.postMessage({ type: "insert-docx-result", requestId: reqId, success: false, error: "Dữ liệu file Word bị trống." }, "*");
         }
         return;
       }
       if (typeof base64 === "string" && base64.indexOf(",") !== -1) {
         base64 = base64.split(",")[1];
       }
-      var insertLoc = event.data.insertLocation === "end" ? "End" : "Replace";
+      var rawLoc = String(event.data.insertLocation || "end").toLowerCase();
+      var insertLoc = rawLoc === "replace" ? "Replace" : (rawLoc === "start" ? "Start" : "End");
+      var addPageBreak = Boolean(event.data.addPageBreak);
+      var dividerType = event.data.dividerType || (addPageBreak ? "pageBreak" : "none");
+      var silentToast = Boolean(event.data.silentToast);
 
-      if (typeof Word !== "undefined" && Word.run) {
+      if (typeof Word !== "undefined" && typeof Word.run === "function") {
         Word.run(function (context) {
           var body = context.document.body;
-          var locationEnum = (Word.InsertLocation && Word.InsertLocation[insertLoc.toLowerCase()]) ? Word.InsertLocation[insertLoc.toLowerCase()] : insertLoc;
-          body.insertFileFromBase64(base64, locationEnum);
+          var locationEnum = (Word.InsertLocation && (Word.InsertLocation[insertLoc] || Word.InsertLocation[insertLoc.toLowerCase()])) || insertLoc;
+          var endLoc = (Word.InsertLocation && (Word.InsertLocation.End || Word.InsertLocation.end)) || "End";
+
+          if (isSignatureOnly) {
+            try {
+              body.insertParagraph("", endLoc);
+              var pSignTitle = body.insertParagraph("KÍ DUYỆT CỦA TỔ CHUYÊN MÔN VÀ BAN GIÁM HIỆU", endLoc);
+              pSignTitle.font.name = "Times New Roman";
+              pSignTitle.font.size = 14;
+              pSignTitle.font.bold = true;
+              pSignTitle.alignment = "Centered";
+
+              try {
+                var signTable = body.insertTable(2, 2, endLoc, [
+                  ["BAN GIÁM HIỆU KÍ", "TỔ CHUYÊN MÔN KÍ"],
+                  ["", "GIÁO VIÊN"]
+                ]);
+                signTable.font.name = "Times New Roman";
+                signTable.font.size = 14;
+                signTable.font.bold = true;
+                signTable.alignment = "Centered";
+              } catch (_) {
+                var pSignRoles = body.insertParagraph("BAN GIÁM HIỆU KÍ\t\t\t\t\t\tTỔ CHUYÊN MÔN KÍ", endLoc);
+                pSignRoles.font.name = "Times New Roman";
+                pSignRoles.font.size = 14;
+                pSignRoles.font.bold = true;
+                var pSignTeacher = body.insertParagraph("\t\t\t\t\t\t\tGIÁO VIÊN", endLoc);
+                pSignTeacher.font.name = "Times New Roman";
+                pSignTeacher.font.size = 14;
+                pSignTeacher.font.bold = true;
+              }
+            } catch (_) {}
+            return context.sync();
+          }
+
+          if (dividerType === "period") {
+            try {
+              var pSep = body.insertParagraph("---------------------------------------", endLoc);
+              pSep.font.name = "Times New Roman";
+              pSep.font.size = 14;
+              pSep.font.color = "#475569";
+              pSep.alignment = "Centered";
+              body.insertParagraph("", endLoc);
+            } catch (_) {}
+          } else if (dividerType === "day") {
+            try {
+              var pDaySep = body.insertParagraph("________________________________________________________________________________", endLoc);
+              pDaySep.font.name = "Times New Roman";
+              pDaySep.font.size = 14;
+              pDaySep.font.bold = true;
+              pDaySep.font.color = "#0f172a";
+              pDaySep.alignment = "Centered";
+              body.insertParagraph("", endLoc);
+            } catch (_) {}
+          } else if (event.data.addPageBreak && insertLoc === "End") {
+            try {
+              var breakType = (Word.BreakType && (Word.BreakType.Page || Word.BreakType.page)) || "Page";
+              body.insertBreak(breakType, endLoc);
+            } catch (_) {}
+          }
+
+          if (event.data.dayHeader) {
+            try {
+              var pDayH = body.insertParagraph(event.data.dayHeader, endLoc);
+              pDayH.font.name = "Times New Roman";
+              pDayH.font.size = 14;
+              pDayH.font.bold = true;
+              pDayH.alignment = "Centered";
+              body.insertParagraph("", endLoc);
+            } catch (_) {}
+          }
+
+          var insertRange = body.insertFileFromBase64(base64, locationEnum);
+          if (insertRange && insertRange.font) {
+            insertRange.font.name = "Times New Roman";
+            insertRange.font.size = 14;
+          }
           return context.sync();
         }).then(function () {
-          showToast("✓ Đã chèn giáo án thành công vào tài liệu Word!", "success");
+          if (!silentToast) {
+            showToast("✓ Đã chèn giáo án thành công vào tài liệu Word!", "success");
+          }
           if (event.source) {
-            event.source.postMessage({ type: "insert-docx-result", success: true }, "*");
+            event.source.postMessage({ type: "insert-docx-result", requestId: reqId, success: true }, "*");
           }
         }).catch(function (err) {
-          var msg = (err && err.message) || "Lỗi khi chèn file vào Word.";
+          var msg = (err && (err.message || err.error)) || "Lỗi khi chèn file vào Word.";
           showToast("Lỗi chèn giáo án: " + msg, "error");
           if (event.source) {
-            event.source.postMessage({ type: "insert-docx-result", success: false, error: msg }, "*");
+            event.source.postMessage({ type: "insert-docx-result", requestId: reqId, success: false, error: msg }, "*");
           }
         });
       } else {
         var errMsg = "Tính năng này chỉ hoạt động khi add-in đang mở trong Microsoft Word.";
         showToast(errMsg, "warning");
         if (event.source) {
-          event.source.postMessage({ type: "insert-docx-result", success: false, error: errMsg }, "*");
+          event.source.postMessage({ type: "insert-docx-result", requestId: reqId, success: false, error: errMsg }, "*");
         }
       }
     }

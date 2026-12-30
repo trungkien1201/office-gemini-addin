@@ -3,6 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const JSZip = require("jszip");
 const { getTeacherDatabase } = require("./db");
 const { getTeacherStorage } = require("./storage");
 const { getJobQueue } = require("./jobQueue");
@@ -58,6 +59,7 @@ const {
 const {
   renderGeneratedLessonPlanDocx,
   checkRenderedDocxFreshness,
+  editDocumentXml,
   WORD_RENDERER_VERSION
 } = require("./word-renderer");
 const { generatePageUnderstanding } = require("./understanding/pageUnderstandingService");
@@ -66,12 +68,15 @@ const { buildLessonEvidencePack } = require("./evidence/lessonEvidencePackBuilde
 const { WeekRunOrchestrator, runEvents } = require("./week-orchestrator/weekRunOrchestrator");
 const { runPreflightReadiness } = require("./week-orchestrator/preflight");
 const { validateTeachingProfileV2 } = require("./profile/teachingProfileV2");
-const { packageWeekRunZip } = require("./week-export/weekExporterV2");
+const { packageWeekRunZip, createBuiltinLessonPlanDocxV2 } = require("./week-export/weekExporterV2");
 
 let defaultWeekRunOrchestrator = null;
-function getWeekRunOrchestrator(db, storage) {
+function getWeekRunOrchestrator(db, storage, aiService) {
   if (!defaultWeekRunOrchestrator || defaultWeekRunOrchestrator.db !== db) {
-    defaultWeekRunOrchestrator = new WeekRunOrchestrator({ db, storage });
+    defaultWeekRunOrchestrator = new WeekRunOrchestrator({ db, storage, aiService });
+  }
+  if (defaultWeekRunOrchestrator.aiService !== aiService) {
+    defaultWeekRunOrchestrator.aiService = aiService;
   }
   return defaultWeekRunOrchestrator;
 }
@@ -113,10 +118,10 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
   }
 
   const parts = pathname.replace(/^\/api\/teacher\/?/, "").split("/");
-  const [resource, id, subResource, subId, subSubId] = parts;
+  const [resource, id, subResource, subId, subSubId, subSubSubId] = parts;
 
 
-  const orchestrator = dependencies.orchestrator || getWeekRunOrchestrator(db, storage);
+  const orchestrator = dependencies.orchestrator || getWeekRunOrchestrator(db, storage, aiService);
 
   // --- V2 Lesson Plan Architecture ---
   if (resource === "v2") {
@@ -132,32 +137,51 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           const body = req.body || {};
           let fileBuffer = null;
           if (body.base64) {
-            fileBuffer = Buffer.from(body.base64.replace(/^data:[^;]+;base64,/, ""), "base64");
+            fileBuffer = Buffer.from(String(body.base64).replace(/^data:[^;]+;base64,/, ""), "base64");
+            const isValidDocx = validateFileSignature(fileBuffer, "docx");
+            const isValidPdf = validateFileSignature(fileBuffer, "pdf");
+            if (!isValidDocx && !isValidPdf) {
+              return sendJson(res, 400, {
+                error: "Tệp tải lên không phải là định dạng Word (.docx) hoặc PDF (.pdf) hợp lệ.",
+                code: "INVALID_FILE_SIGNATURE"
+              });
+            }
           } else if (body.fileBuffer) {
             fileBuffer = Buffer.isBuffer(body.fileBuffer) ? body.fileBuffer : Buffer.from(body.fileBuffer);
           } else if (body.filePath && fs.existsSync(body.filePath)) {
             fileBuffer = fs.readFileSync(body.filePath);
           }
 
-          if (!fileBuffer || fileBuffer.length === 0) {
-            return sendJson(res, 400, { error: "Cần cung cấp tệp kế hoạch dạy học tuần.", code: "FILE_REQUIRED" });
+          const scheduleId = body.scheduleId ? String(body.scheduleId).trim() : null;
+          const hasFile = Boolean(fileBuffer && fileBuffer.length > 0);
+          if (!hasFile && !scheduleId) {
+            return sendJson(res, 400, { error: "Cần cung cấp tệp kế hoạch dạy học tuần (.docx/.pdf) hoặc mã lịch tuần (scheduleId).", code: "FILE_REQUIRED" });
           }
 
           const profile = body.profile || db.getTeachingProfileV2();
           const idempotencyKey = (req.headers && req.headers["idempotency-key"]) || body.idempotencyKey || null;
           const options = body.options || {};
+          const filename = body.filename || (hasFile && validateFileSignature(fileBuffer, "pdf") ? "ke_hoach_tuan.pdf" : "ke_hoach_tuan.docx");
 
           try {
             const { run, isExisting } = await orchestrator.createRun({
               fileBuffer,
-              filename: body.filename || "ke_hoach_tuan.docx",
+              filename,
+              scheduleId: scheduleId || null,
               profile,
               idempotencyKey,
               options
             });
 
             if (!isExisting && options.autoStart !== false) {
-              orchestrator.startRun(run.id, { fileBuffer, profile, options }).catch(err => {
+              orchestrator.startRun(run.id, {
+                fileBuffer,
+                filename,
+                scheduleId: scheduleId || null,
+                profile,
+                aiClient: aiService,
+                options
+              }).catch(err => {
                 console.error(`[WeekRunOrchestrator] Run ${run.id} error:`, err);
               });
             }
@@ -240,13 +264,67 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
             try {
               const body = req.body || {};
               const profile = body.profile || db.getTeachingProfileV2();
-              orchestrator.startRun(runId, { profile, options: body.options || {} }).catch(err => {
+              orchestrator.startRun(runId, { profile, aiClient: aiService, options: body.options || {} }).catch(err => {
                 console.error(`[WeekRunOrchestrator] Resume ${runId} error:`, err);
               });
               return sendJson(res, 200, { success: true, message: "Đã tiếp tục tiến trình soạn tuần." });
             } catch (err) {
               return sendJson(res, 400, { error: err.message, code: "RESUME_FAILED" });
             }
+          }
+        }
+
+        // GET /api/teacher/v2/week-runs/:runId/items/:itemId/docx-base64
+        // GET /api/teacher/v2/week-runs/:runId/items/:itemId/plan
+        if (subId === "items" && subSubId) {
+          const itemId = subSubId;
+
+          if (subSubSubId === "docx-base64" && req.method === "GET") {
+            const run = db.getWeekRun(runId);
+            if (!run) {
+              return sendJson(res, 404, { error: "Không tìm thấy phiên soạn tuần.", code: "WEEK_RUN_NOT_FOUND" });
+            }
+            const item = db.getWeekRunItem(itemId);
+            if (!item || item.run_id !== runId) {
+              return sendJson(res, 404, { error: "Không tìm thấy tiết học trong phiên soạn tuần.", code: "WEEK_RUN_ITEM_NOT_FOUND" });
+            }
+            const profile = (run.profileSnapshot) || db.getTeachingProfileV2();
+            try {
+              const { renderWeekRunItemDocxBuffer } = require("./week-export/weekExporterV2");
+              const result = await renderWeekRunItemDocxBuffer({ item, run, profile, db, storage });
+              return sendJson(res, 200, {
+                success: true,
+                itemId: item.id,
+                filename: result.filename,
+                usedTemplate: result.usedTemplate,
+                base64: result.buffer.toString("base64")
+              });
+            } catch (err) {
+              const status = err.code === "LESSON_PLAN_NOT_FOUND" ? 404 : 400;
+              return sendJson(res, status, { error: err.message, code: err.code || "RENDER_DOCX_BASE64_FAILED" });
+            }
+          }
+
+          if (subSubSubId === "plan" && req.method === "GET") {
+            const run = db.getWeekRun(runId);
+            if (!run) {
+              return sendJson(res, 404, { error: "Không tìm thấy phiên soạn tuần.", code: "WEEK_RUN_NOT_FOUND" });
+            }
+            const item = db.getWeekRunItem(itemId);
+            if (!item || item.run_id !== runId) {
+              return sendJson(res, 404, { error: "Không tìm thấy tiết học trong phiên soạn tuần.", code: "WEEK_RUN_ITEM_NOT_FOUND" });
+            }
+            const glp = item.generated_plan_id ? db.getGeneratedLessonPlan(item.generated_plan_id) : null;
+            if (!glp || !glp.plan) {
+              return sendJson(res, 404, { error: "Tiết học này chưa có giáo án được soạn.", code: "LESSON_PLAN_NOT_FOUND" });
+            }
+            return sendJson(res, 200, {
+              success: true,
+              item,
+              plan: glp.plan,
+              qaStatus: glp.qa_status,
+              qaWarnings: glp.qaWarnings
+            });
           }
         }
 
@@ -1332,6 +1410,122 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           return sendJson(res, 400, { error: err.message, code: err.code || "INVALID_SCHEDULE_ITEM" });
         }
       }
+    } else if (id === "load-samples") {
+      if (req.method === "POST") {
+        const body = req.body || {};
+        const samplesDir = path.join(__dirname, "../../output/Mau_tung_mon_theo_KHBD_Thu_Trang");
+        if (!fs.existsSync(samplesDir)) {
+          return sendJson(res, 404, {
+            error: "Không tìm thấy thư mục chứa 8 mẫu KHBD Thu Trang.",
+            code: "SAMPLES_DIR_NOT_FOUND"
+          });
+        }
+
+        const sampleMappings = [
+          { filename: "01_Tieng_Viet.docx", subject: "Tiếng Việt", name: "Mẫu giáo án Tiếng Việt (Thu Trang)", isDefault: 1 },
+          { filename: "02_Toan.docx", subject: "Toán", name: "Mẫu giáo án Toán (Thu Trang)", isDefault: 1 },
+          { filename: "03_Tieng_Viet_TC.docx", subject: "Tiếng Việt (TC)", name: "Mẫu giáo án Tiếng Việt (TC) (Thu Trang)", isDefault: 0 },
+          { filename: "04_Tu_nhien_va_Xa_hoi.docx", subject: "Tự nhiên và Xã hội", name: "Mẫu giáo án Tự nhiên và Xã hội (Thu Trang)", isDefault: 1 },
+          { filename: "05_Toan_TC_AI.docx", subject: "Toán (TC-AI)", name: "Mẫu giáo án Toán (TC-AI) (Thu Trang)", isDefault: 0 },
+          { filename: "06_Hoat_dong_trai_nghiem.docx", subject: "Hoạt động trải nghiệm", name: "Mẫu giáo án Hoạt động trải nghiệm (Thu Trang)", isDefault: 1 },
+          { filename: "07_Cong_nghe.docx", subject: "Công nghệ", name: "Mẫu giáo án Công nghệ (Thu Trang)", isDefault: 1 },
+          { filename: "08_Dao_duc.docx", subject: "Đạo đức", name: "Mẫu giáo án Đạo đức (Thu Trang)", isDefault: 1 }
+        ];
+
+        const existingTemplates = db.listSubjectTemplates();
+        const existingNames = new Set(existingTemplates.map(t => String(t.name || "").trim().toLowerCase()));
+        const existingHashes = new Set(
+          existingTemplates
+            .map(t => t && t.analyzed && t.analyzed.template && t.analyzed.template.fileHash)
+            .filter(Boolean)
+        );
+
+        let loadedCount = 0;
+        let skippedCount = 0;
+        const errors = [];
+
+        for (const entry of sampleMappings) {
+          const fullPath = path.join(samplesDir, entry.filename);
+          if (!fs.existsSync(fullPath)) {
+            errors.push({ filename: entry.filename, subject: entry.subject, error: "Không tìm thấy tệp mẫu." });
+            continue;
+          }
+
+          let targetPath = "";
+          try {
+            const buffer = fs.readFileSync(fullPath);
+            const fileHash = crypto.createHash("sha256").update(buffer).digest("hex");
+
+            if (existingNames.has(entry.name.toLowerCase()) || existingHashes.has(fileHash)) {
+              skippedCount++;
+              continue;
+            }
+
+            if (!validateFileSignature(buffer, "docx") || !validateZipMagic(buffer)) {
+              errors.push({ filename: entry.filename, subject: entry.subject, error: "Tệp không phải định dạng Word .docx hợp lệ." });
+              continue;
+            }
+
+            const templateId = crypto.randomUUID();
+            const analysis = await analyzeWordTemplate(buffer, {
+              templateId,
+              filename: entry.filename
+            });
+
+            if (analysis.fatalErrors && analysis.fatalErrors.length > 0) {
+              errors.push({
+                filename: entry.filename,
+                subject: entry.subject,
+                error: analysis.fatalErrors[0].message || "Tệp mẫu bị lỗi cấu trúc nghiêm trọng."
+              });
+              continue;
+            }
+
+            const safeName = sanitizeUploadFilename(entry.filename, [".docx"]);
+            const safeFilename = `${Date.now()}_${safeName}`;
+            targetPath = storage.getSubjectTemplatePath(entry.subject, safeFilename);
+            fs.writeFileSync(targetPath, buffer);
+
+            try {
+              db.saveSubjectTemplate({
+                id: templateId,
+                subject: entry.subject,
+                gradeScope: body.gradeScope || body.grade_scope || "Tiểu học",
+                name: entry.name,
+                docxPath: targetPath,
+                isDefault: entry.isDefault,
+                analyzed: analysis
+              });
+            } catch (dbErr) {
+              if (targetPath && fs.existsSync(targetPath)) {
+                try { fs.unlinkSync(targetPath); } catch (_) {}
+              }
+              throw dbErr;
+            }
+
+            existingNames.add(entry.name.toLowerCase());
+            existingHashes.add(fileHash);
+            loadedCount++;
+          } catch (entryErr) {
+            if (targetPath && fs.existsSync(targetPath)) {
+              try { fs.unlinkSync(targetPath); } catch (_) {}
+            }
+            errors.push({
+              filename: entry.filename,
+              subject: entry.subject,
+              error: entryErr.message || "Không thể nạp tệp mẫu."
+            });
+          }
+        }
+
+        return sendJson(res, 200, {
+          success: true,
+          loadedCount,
+          skippedCount,
+          errors,
+          templates: db.listSubjectTemplates()
+        });
+      }
     } else {
       const tpl = db.getSubjectTemplate(id);
       if (!tpl) return sendJson(res, 404, { error: "Không tìm thấy mẫu giáo án.", code: "TEMPLATE_NOT_FOUND" });
@@ -2399,6 +2593,136 @@ async function handleTeacherApi(req, res, pathname, serverConfig, dependencies =
           createdAt: planRecord.created_at,
           updatedAt: planRecord.updated_at
         });
+      }
+    }
+
+    if (id && subResource === "word-base64") {
+      if (req.method === "POST" || req.method === "GET") {
+        const body = req.body || {};
+        const query = new URL(req.url, "http://localhost").searchParams;
+        const approvedQaReview = body.approvedQaReview === true || query.get("approvedQaReview") === "true" || query.get("approvedQaReview") === "1";
+
+        const item = db.getScheduleItem(id);
+        if (!item) {
+          return sendJson(res, 404, { error: "Không tìm thấy tiết dạy.", code: "SCHEDULE_ITEM_NOT_FOUND" });
+        }
+
+        const glp = db.getGeneratedLessonPlanByScheduleItem(id);
+        if (!glp || !glp.plan) {
+          return sendJson(res, 404, { error: "Chưa có giáo án được soạn cho tiết dạy này.", code: "LESSON_PLAN_NOT_FOUND" });
+        }
+
+        const rawQaStatus = glp.qa_status;
+        const qaStatus = typeof rawQaStatus === "string" ? rawQaStatus.toLowerCase() : "";
+        if (qaStatus === "failed" || qaStatus === "error") {
+          return sendJson(res, 400, {
+            error: `Giáo án có trạng thái QA '${rawQaStatus}' không được phép chèn vào Word.`,
+            code: "LESSON_PLAN_QA_FAILED",
+            qaStatus: rawQaStatus,
+            qaWarnings: glp.qaWarnings
+          });
+        }
+        if (qaStatus === "review" && !glp.qa_review_approved_at && !approvedQaReview) {
+          return sendJson(res, 400, {
+            error: "Giáo án có cảnh báo QA cần duyệt trước khi chèn vào Word.",
+            code: "QA_REVIEW_REQUIRED",
+            qaWarnings: glp.qaWarnings
+          });
+        }
+
+        try {
+          const plan = glp.plan || {};
+          const profile = (typeof db.getTeachingProfileV2 === "function" ? db.getTeachingProfileV2() : null)
+            || (typeof db.getTeachingProfile === "function" ? db.getTeachingProfile() : {})
+            || {};
+          const rawSubject = item.original_subject || item.subject || "";
+          const canonicalSubj = glp.subject || (plan.identity && plan.identity.subject) || item.subject || "MonHoc";
+          const subject = (rawSubject && isReinforcementSubject(rawSubject)) ? rawSubject : canonicalSubj;
+          const grade = glp.grade || (plan.identity && plan.identity.grade) || profile.grade || profile.defaultGrade || 3;
+
+          let buffer = null;
+          let usedTemplate = null;
+
+          const template = db.getSubjectTemplateBySubject ? db.getSubjectTemplateBySubject(subject, grade) : null;
+          if (
+            template &&
+            template.docx_path &&
+            isPathInside(storage.paths.templates, path.resolve(template.docx_path)) &&
+            fs.existsSync(template.docx_path) &&
+            (!template.grade || Number(template.grade) === Number(grade))
+          ) {
+            try {
+              const origBuf = fs.readFileSync(template.docx_path);
+              let analysis = template.analyzed;
+              if (!analysis && template.analysis_json) {
+                try { analysis = typeof template.analysis_json === "string" ? JSON.parse(template.analysis_json) : template.analysis_json; } catch (_) {}
+              }
+              if (!analysis && template.analyzed_json) {
+                try { analysis = typeof template.analyzed_json === "string" ? JSON.parse(template.analyzed_json) : template.analyzed_json; } catch (_) {}
+              }
+
+              const hasValidAnalysis = Boolean(
+                analysis &&
+                Object.keys(analysis).length > 0 &&
+                !(analysis.fatalErrors && analysis.fatalErrors.length > 0)
+              );
+              const freshness = hasValidAnalysis ? isTemplateAnalysisStale(analysis, origBuf) : { isStale: true };
+
+              if (hasValidAnalysis && (!freshness || !freshness.isStale)) {
+                const zip = await JSZip.loadAsync(origBuf);
+                const docXmlEntry = zip.file("word/document.xml");
+                if (docXmlEntry) {
+                  const origDocXml = await docXmlEntry.async("string");
+                  const schedule = item.schedule_id && typeof db.getSchedule === "function" ? db.getSchedule(item.schedule_id) : null;
+                  const weekNumber = item.week_number || (schedule && schedule.week_number) || undefined;
+                  const updatedDocXml = editDocumentXml(origDocXml, {
+                    plan,
+                    scheduleItem: { ...item, week_number: weekNumber },
+                    analysis,
+                    options: {
+                      includeSourceReferences: Boolean(body.includeSourceReferences),
+                      semester: body.semester || (profile && profile.semester) || "1",
+                      weekNumber,
+                      periodNumber: item.period_number || 1,
+                      date: item.date || ""
+                    }
+                  });
+                  zip.file("word/document.xml", updatedDocXml);
+                  buffer = await zip.generateAsync({
+                    type: "nodebuffer",
+                    compression: "DEFLATE",
+                    compressionOptions: { level: 6 }
+                  });
+                  usedTemplate = template.name || path.basename(template.docx_path);
+                }
+              }
+            } catch (_) {
+              buffer = null;
+            }
+          }
+
+          if (!buffer) {
+            buffer = await createBuiltinLessonPlanDocxV2(plan, item, profile);
+            usedTemplate = "Builtin High-Fidelity Generator";
+          }
+
+          const cleanLesson = slugifyVietnamese(glp.lesson_title || item.lesson_title || "giao-an").slice(0, 30);
+          const cleanSub = slugifyVietnamese(subject || "mon").slice(0, 20);
+          const filename = `GiaoAn_${cleanSub}_Lop${grade}_${cleanLesson}.docx`;
+
+          return sendJson(res, 200, {
+            success: true,
+            itemId: id,
+            filename,
+            usedTemplate,
+            base64: buffer.toString("base64")
+          });
+        } catch (err) {
+          return sendJson(res, 500, {
+            error: err.message || "Không thể dựng tài liệu Word trong bộ nhớ.",
+            code: err.code || "WORD_BASE64_FAILED"
+          });
+        }
       }
     }
 

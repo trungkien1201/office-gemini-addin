@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="X-UA-Compatible" content="IE=Edge" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gemini PowerPoint Assistant</title>
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js" type="text/javascript"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Segoe UI", Arial, sans-serif; }
+    body { background: #0f172a; color: #f8fafc; padding: 14px; font-size: 13px; }
+    .header { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #334155; padding-bottom: 10px; margin-bottom: 14px; }
+    .header h2 { font-size: 15px; color: #60a5fa; font-weight: 700; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+    .card-title { font-size: 11px; font-weight: 700; text-transform: uppercase; color: #94a3b8; margin-bottom: 8px; }
+    .form-control { width: 100%; background: #0f172a; border: 1px solid #334155; color: #fff; padding: 8px; border-radius: 4px; font-size: 13px; outline: none; margin-bottom: 8px; }
+    .btn { width: 100%; padding: 8px 12px; border-radius: 4px; border: none; font-size: 13px; font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px; margin-bottom: 6px; transition: 0.2s; }
+    .btn-primary { background: #2563eb; color: #fff; }
+    .btn-primary:hover { background: #1d4ed8; }
+    .btn-success { background: #059669; color: #fff; }
+    .btn-outline { background: transparent; border: 1px solid #334155; color: #e2e8f0; }
+    .btn-outline:hover { background: #334155; }
+    .export-item { display: flex; justify-content: space-between; align-items: center; background: #0f172a; border: 1px solid #334155; border-radius: 4px; padding: 8px; margin-bottom: 6px; font-size: 12px; }
+    .status-text { font-size: 12px; color: #34d399; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h2>✦ Soạn bài giảng</h2>
+    <span style="font-size: 11px; background: #2563eb; padding: 2px 6px; border-radius: 3px;">PowerPoint 2019</span>
+  </div>
+
+  <!-- 1. Select or Start Project -->
+  <div class="card">
+    <div class="card-title">1. Chọn bài giảng</div>
+    <select id="select-project" class="form-control">
+      <option value="">-- Đang tải danh sách... --</option>
+    </select>
+    <button id="btn-open-browser" class="btn btn-outline">🌐 Mở Trình chỉnh sửa đầy đủ</button>
+  </div>
+
+  <!-- 2. Processing Status & Latest Export -->
+  <div class="card">
+    <div class="card-title">2. Bản xuất gần nhất</div>
+    <div id="latest-export-info" style="color: #94a3b8; font-size: 12px; margin-bottom: 8px;">
+      Chưa có bản xuất nào cho bài này.
+    </div>
+    <div id="export-list"></div>
+  </div>
+
+  <!-- 3. Office Actions -->
+  <div class="card">
+    <div class="card-title">3. Thao tác PowerPoint</div>
+    <button id="btn-create-presentation" class="btn btn-primary">➕ Tạo bài PowerPoint mới từ bản xuất</button>
+    <button id="btn-download-pptx" class="btn btn-outline">📥 Tải tệp PowerPoint (.pptx)</button>
+    <button id="btn-download-docx" class="btn btn-success">📄 Tải giáo án Word (.docx)</button>
+  </div>
+
+  <script>
+    let currentProjectId = null;
+    let currentArtifacts = [];
+
+    async function loadSidebarProjects() {
+      try {
+        const res = await fetch("/api/teacher/projects");
+        const data = await res.json();
+        const sel = document.getElementById("select-project");
+        sel.innerHTML = "";
+        (data.projects || []).forEach(p => {
+          const opt = document.createElement("option");
+          opt.value = p.id;
+          opt.textContent = `${p.title} (${p.grade || ""} - ${p.duration_minutes || 35}p)`;
+          sel.appendChild(opt);
+        });
+        if (data.projects && data.projects.length > 0) {
+          selectSidebarProject(data.projects[0].id);
+        }
+      } catch (err) {
+        document.getElementById("select-project").innerHTML = "<option>Lỗi tải danh sách bài giảng</option>";
+      }
+    }
+
+    async function selectSidebarProject(id) {
+      currentProjectId = id;
+      try {
+        const res = await fetch(`/api/teacher/projects/${id}`);
+        const data = await res.json();
+        currentArtifacts = data.artifacts || [];
+        renderArtifactsList();
+      } catch (err) {
+        console.error("Load project details error:", err);
+      }
+    }
+
+    function renderArtifactsList() {
+      const listEl = document.getElementById("export-list");
+      const infoEl = document.getElementById("latest-export-info");
+      listEl.innerHTML = "";
+
+      if (currentArtifacts.length === 0) {
+        infoEl.textContent = "Chưa có bản xuất. Hãy mở trình soạn thảo trên web để tạo nội dung.";
+        return;
+      }
+
+      infoEl.textContent = `Có ${currentArtifacts.length} bản xuất sẵn sàng:`;
+      currentArtifacts.forEach(art => {
+        const item = document.createElement("div");
+        item.className = "export-item";
+        item.innerHTML = `
+          <span><b>${art.type.toUpperCase()}</b>: ${art.filename.slice(0, 20)}...</span>
+          <a href="/api/teacher/artifacts/${art.id}" target="_blank" style="color: #60a5fa; text-decoration: none;">Tải về</a>
+        `;
+        listEl.appendChild(item);
+      });
+    }
+
+    document.getElementById("select-project").onchange = (e) => {
+      selectSidebarProject(e.target.value);
+    };
+
+    document.getElementById("btn-open-browser").onclick = () => {
+      fetch("/api/open-browser", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "https://localhost:3000/teacher/" })
+      }).catch(() => {});
+      if (typeof Office !== "undefined" && Office.context && Office.context.ui && Office.context.ui.openBrowserWindow) {
+        try { Office.context.ui.openBrowserWindow("https://localhost:3000/teacher/"); } catch (_) {}
+      }
+    };
+
+    document.getElementById("btn-create-presentation").onclick = async () => {
+      const pptxArt = currentArtifacts.find(a => a.type === "pptx");
+      if (!pptxArt) {
+        return alert("Bài này chưa xuất file PowerPoint. Hãy mở trình soạn thảo để bấm 'Xuất PowerPoint'.");
+      }
+
+      try {
+        const res = await fetch(`/api/teacher/artifacts/${pptxArt.id}/base64`);
+        const data = await res.json();
+        if (data.base64 && typeof PowerPoint !== "undefined" && PowerPoint.createPresentation) {
+          PowerPoint.createPresentation(data.base64);
+        } else {
+          window.open(`/api/teacher/artifacts/${pptxArt.id}`, "_blank");
+        }
+      } catch (err) {
+        window.open(`/api/teacher/artifacts/${pptxArt.id}`, "_blank");
+      }
+    };
+
+    document.getElementById("btn-download-pptx").onclick = () => {
+      const art = currentArtifacts.find(a => a.type === "pptx");
+      if (art) window.open(`/api/teacher/artifacts/${art.id}`, "_blank");
+      else alert("Chưa có bản xuất PowerPoint.");
+    };
+
+    document.getElementById("btn-download-docx").onclick = () => {
+      const art = currentArtifacts.find(a => a.type === "docx");
+      if (art) window.open(`/api/teacher/artifacts/${art.id}`, "_blank");
+      else alert("Chưa có bản xuất Word.");
+    };
+
+    Office.onReady(() => {
+      loadSidebarProjects();
+    });
+  </script>
+</body>
+</html>

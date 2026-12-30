@@ -1,6 +1,13 @@
 "use strict";
 
-const { escapeXml } = require("./ooxmlTextWriter");
+const { normalizeLessonContentText } = require("../utils");
+const {
+  escapeXml,
+  replacePlaceholdersInParagraph,
+  normalizeParagraphAlignmentLeftXml,
+  forEachOuterParagraphSafely,
+  normalizeParagraphsInXml
+} = require("./ooxmlTextWriter");
 
 const SIGNATURE_KEYWORDS = [
   "hiệu trưởng",
@@ -16,6 +23,21 @@ const SIGNATURE_KEYWORDS = [
   "xác nhận của",
   "duyệt của"
 ];
+
+/**
+ * Splits text into concise key points/bullets for slot filling.
+ * @param {string|Array<string>} text 
+ * @returns {Array<string>}
+ */
+function splitIntoKeyPoints(text) {
+  if (!text) return [];
+  if (Array.isArray(text)) return text.map(t => String(t).trim()).filter(Boolean);
+  const str = String(text).trim();
+  const lines = str.split(/\r?\n/).map(l => l.replace(/^[-+*•\d.)\s]+/, "").trim()).filter(l => l.length > 3);
+  if (lines.length > 1) return lines;
+  const sentences = str.split(/(?<=[.!?])\s+/).map(s => s.replace(/^[-+*•\d.)\s]+/, "").trim()).filter(s => s.length > 5);
+  return sentences.length > 0 ? sentences : [str];
+}
 
 /**
  * Checks if a row contains signature or approval text.
@@ -56,6 +78,8 @@ function extractCellTemplates(cellXml) {
     rPr = rPrMatch[0];
   }
 
+  pPr = normalizeParagraphAlignmentLeftXml(pPr);
+
   return { tcPr, pPr, rPr };
 }
 
@@ -67,17 +91,22 @@ function extractCellTemplates(cellXml) {
  * @returns {string}
  */
 function createParagraphsXml(items, defaultPPr = "", defaultRPr = "") {
+  const cleanPPr = normalizeParagraphAlignmentLeftXml(defaultPPr || "");
   if (!items || items.length === 0) {
-    return `<w:p>${defaultPPr}</w:p>`;
+    return `<w:p>${cleanPPr}</w:p>`;
   }
 
-  return items.map(item => {
-    const text = item.text || "";
+  const paragraphs = [];
+  for (const item of items) {
+    const rawText = item && item.text !== undefined && item.text !== null ? String(item.text) : "";
+    const normalizedText = normalizeLessonContentText(rawText);
+    if (!normalizedText) continue;
+
     const isBold = item.bold;
     const isItalic = item.italic;
 
     // Merge run properties
-    let rPr = defaultRPr;
+    let rPr = defaultRPr || "";
     if (isBold && !rPr.includes("<w:b")) {
       rPr = rPr ? rPr.replace("</w:rPr>", "<w:b/></w:rPr>") : "<w:rPr><w:b/></w:rPr>";
     }
@@ -85,15 +114,17 @@ function createParagraphsXml(items, defaultPPr = "", defaultRPr = "") {
       rPr = rPr ? rPr.replace("</w:rPr>", "<w:i/></w:rPr>") : "<w:rPr><w:i/></w:rPr>";
     }
 
-    const lines = text.split(/\r?\n/);
-    const runsXml = lines.map((line, idx) => {
-      const escaped = escapeXml(line);
-      const br = idx > 0 ? "<w:br/>" : "";
-      return `${br}<w:t xml:space="preserve">${escaped}</w:t>`;
-    }).join("");
+    const lines = normalizedText.split("\n").filter(Boolean);
+    for (const line of lines) {
+      paragraphs.push(`<w:p>${cleanPPr}<w:r>${rPr}<w:t xml:space="preserve">${escapeXml(line)}</w:t></w:r></w:p>`);
+    }
+  }
 
-    return `<w:p>${defaultPPr}<w:r>${rPr}${runsXml}</w:r></w:p>`;
-  }).join("");
+  if (paragraphs.length === 0) {
+    return `<w:p>${cleanPPr}</w:p>`;
+  }
+
+  return paragraphs.join("");
 }
 
 /**
@@ -163,12 +194,12 @@ function generateActivityRowXml(prototypeRowXml, activity, mapping, options = {}
     ? mapping.expectedProductColumn
     : (colMap.expectedProducts !== undefined ? colMap.expectedProducts : (colMap.product !== undefined ? colMap.product : null));
 
-  // Format activity texts
+  // Format activity texts (without duration / minutes per user requirement)
   const actNumber = activity.activityNumber || 1;
-  const actTitle = activity.name || activity.title || `Hoạt động ${actNumber}`;
+  const rawTitle = activity.name || activity.title || `Hoạt động ${actNumber}`;
+  const actTitle = rawTitle.replace(/\s*\(\s*(?:khoảng\s*)?\d+(?:[–\-]\d+)?\s*phút\s*\)/gi, "").replace(/\s*-\s*\d+\s*phút/gi, "").trim();
   const phase = activity.phase ? `[${activity.phase}] ` : "";
-  const duration = activity.durationMinutes ? ` (${activity.durationMinutes} phút)` : "";
-  const headerText = `${phase}${actTitle}${duration}`.trim();
+  const headerText = `${phase}${actTitle}`.trim();
 
   // Prepare teacher column content
   const teacherBlocks = [];
@@ -291,6 +322,138 @@ function renderActivityTableInDocumentXml(documentXml, tableMapping, activities,
 
   if (!targetMatch) {
     return documentXml;
+  }
+
+  // Check if table contains pre-structured fill-in placeholders
+  const hasDetailedPlaceholders = /\[(?:Nội\s*dung\s*(?:GV|giáo\s*viên)|HS\s*(?:thực\s*hiện|trả\s*lời)|Nội\s*dung\s*câu\s*hỏi|Đáp\s*án\s*dự\s*kiến|Tên\s*hoạt\s*động|Nội\s*dung\s*bài\s*tập)[^\]]*\]/i.test(targetMatch.innerXml);
+
+  if (hasDetailedPlaceholders) {
+    const warmup = acts.find(a => /khởi\s*động/i.test(a.title || a.name)) || acts[0] || {};
+    const wrapup = acts.find(a => /vận\s*dụng|củng\s*cố/i.test(a.title || a.name)) || acts[acts.length - 1] || {};
+    let mainActs = acts.filter(a => a !== warmup && a !== wrapup);
+    if (mainActs.length === 0) mainActs = [acts[1] || acts[0] || {}];
+
+    const trRegex = /<w:tr(?:\s[^>]*)?>([\s\S]*?)<\/w:tr>/g;
+    let currentPhase = "warmup";
+    let mainIdx = 0;
+    let qIdx = 0;
+    let aIdx = 0;
+    let exIdx = 0;
+
+    let newTblInner = targetMatch.innerXml.replace(trRegex, (rowXml) => {
+      const rowText = rowXml.replace(/<[^>]+>/g, " ");
+      if (/khởi\s*động/i.test(rowText)) {
+        currentPhase = "warmup";
+        qIdx = 0; aIdx = 0;
+      } else if (/khám\s*phá|luyện\s*tập|thực\s*hành/i.test(rowText)) {
+        currentPhase = "main";
+        qIdx = 0; aIdx = 0; exIdx = 0;
+      } else if (/vận\s*dụng/i.test(rowText)) {
+        currentPhase = "wrapup";
+        qIdx = 0; aIdx = 0;
+      }
+
+      const currentAct = currentPhase === "warmup" ? warmup : (currentPhase === "wrapup" ? wrapup : (mainActs[mainIdx % mainActs.length] || {}));
+      const rawTeacher = (currentAct.teacherActivity || currentAct.teacherActions || "Tổ chức cho học sinh thực hiện hoạt động.")
+        .replace(/\s*\(\s*(?:khoảng\s*)?\d+(?:[–\-]\d+)?\s*phút\s*\)/gi, "")
+        .replace(/\s*-\s*\d+\s*phút/gi, "");
+      const rawStudent = (currentAct.studentActivity || currentAct.studentActions || "Học sinh chú ý lắng nghe và tích cực thực hiện.")
+        .replace(/\s*\(\s*(?:khoảng\s*)?\d+(?:[–\-]\d+)?\s*phút\s*\)/gi, "")
+        .replace(/\s*-\s*\d+\s*phút/gi, "");
+      const teacherBullets = splitIntoKeyPoints(rawTeacher);
+      const studentBullets = splitIntoKeyPoints(rawStudent);
+      let tIdx = 0;
+      let sIdx = 0;
+
+      let processedRow = forEachOuterParagraphSafely(rowXml, (pXml) => {
+        const pText = pXml.replace(/<[^>]+>/g, "");
+        if (!/\[(?:Nội\s*dung\s*(?:GV|giáo\s*viên)|HS\s*(?:thực\s*hiện|trả\s*lời)|Nội\s*dung\s*câu\s*hỏi|Đáp\s*án\s*dự\s*kiến|Tên\s*hoạt\s*động|Nội\s*dung\s*bài\s*tập)[^\]]*\]/i.test(pText)) {
+          return pXml;
+        }
+
+        let updatedP = pXml;
+        if (/\[Nội\s*dung\s*(?:GV|giáo\s*viên)\s*thực\s*hiện\]/i.test(pText)) {
+          if (tIdx < teacherBullets.length) {
+            const val = normalizeLessonContentText(teacherBullets[tIdx++]);
+            updatedP = replacePlaceholdersInParagraph(updatedP, { "[Nội dung GV thực hiện]": val, "[nội dung gv thực hiện]": val });
+          } else {
+            return ""; // Tránh lặp lại câu văn thừa trong mẫu
+          }
+        }
+        if (/\[HS\s*thực\s*hiện(?:\/trả\s*lời)?\]/i.test(pText)) {
+          if (sIdx < studentBullets.length) {
+            const val = normalizeLessonContentText(studentBullets[sIdx++]);
+            updatedP = replacePlaceholdersInParagraph(updatedP, { "[HS thực hiện/trả lời]": val, "[HS thực hiện]": val });
+          } else {
+            return ""; // Tránh lặp lại câu văn thừa trong mẫu
+          }
+        }
+        if (/\[Nội\s*dung\s*câu\s*hỏi\]/i.test(pText)) {
+          const questions = Array.isArray(currentAct.questions) ? currentAct.questions : [];
+          if (qIdx < questions.length) {
+            const qVal = normalizeLessonContentText(questions[qIdx++]);
+            updatedP = replacePlaceholdersInParagraph(updatedP, { "[Nội dung câu hỏi]": qVal });
+          } else {
+            return "";
+          }
+        }
+        if (/\[Đáp\s*án\s*dự\s*kiến\]/i.test(pText)) {
+          const exp = currentAct.expectedProduct || currentAct.expectedProducts || "";
+          const expLines = splitIntoKeyPoints(exp);
+          if (aIdx < expLines.length) {
+            const aVal = normalizeLessonContentText(expLines[aIdx++]);
+            updatedP = replacePlaceholdersInParagraph(updatedP, { "[Đáp án dự kiến]": aVal });
+          } else {
+            return "";
+          }
+        }
+        if (/\[Tên\s*hoạt\s*động\]/i.test(pText)) {
+          const actName = normalizeLessonContentText((mainActs[mainIdx] && (mainActs[mainIdx].title || mainActs[mainIdx].name)) || currentAct.title || currentAct.name || "Hoạt động học tập");
+          mainIdx++;
+          updatedP = replacePlaceholdersInParagraph(updatedP, { "[Tên hoạt động]": actName });
+        }
+        if (/\[Nội\s*dung\s*bài\s*tập\]/i.test(pText)) {
+          const exAct = mainActs[exIdx++] || currentAct;
+          const exVal = normalizeLessonContentText(exAct.expectedProduct || exAct.expectedProducts || exAct.teacherActivity || exAct.teacherActions || "Hoàn thành bài tập theo hướng dẫn của SGK.");
+          updatedP = replacePlaceholdersInParagraph(updatedP, { "[Nội dung bài tập]": exVal });
+        }
+
+        return updatedP;
+      });
+
+      // Loại bỏ hoàn toàn các khung ảnh giả lập [...] (<w:drawing> và <w:pict>) trong bảng hoạt động
+      processedRow = processedRow.replace(/<w:drawing[\s\S]*?<\/w:drawing>/g, "");
+      processedRow = processedRow.replace(/<w:pict[\s\S]*?<\/w:pict>/g, "");
+
+      // Loại bỏ thời gian phút khỏi các văn bản trong ô bảng
+      processedRow = processedRow.replace(/<w:t(\b[^>]*)>([\s\S]*?)<\/w:t>/gi, (m, attrs, text) => {
+        const cleaned = text
+          .replace(/\s*\(\s*(?:khoảng\s*)?\d+(?:[–\-]\d+)?\s*phút\s*\)/gi, "")
+          .replace(/\s*-\s*\d+\s*phút/gi, "")
+          .replace(/Thời\s*lượng\s*:\s*\d+\s*phút/gi, "");
+        return cleaned !== text ? `<w:t${attrs}>${cleaned}</w:t>` : m;
+      });
+
+      // Đảm bảo mỗi ô <w:tc> đều chứa ít nhất 1 đoạn <w:p> hợp lệ theo chuẩn OpenXML
+      processedRow = processedRow.replace(/<w:tc(?:\s[^>]*)?>([\s\S]*?)<\/w:tc>/g, (tcFull, tcInner) => {
+        if (!/<w:p(?:\s[^>]*)?(?:\/>|>)/.test(tcInner)) {
+          return tcFull.replace("</w:tc>", '<w:p><w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/></w:rPr></w:pPr></w:p></w:tc>');
+        }
+        return tcFull;
+      });
+
+      // Chuẩn hóa tách soft break, căn lề trái và khoảng trắng/toán học cho mọi đoạn trong hàng
+      processedRow = normalizeParagraphsInXml(processedRow);
+
+      return processedRow;
+    });
+
+    // Xoá mọi khung ảnh giả lập [...] còn sót lại trong toàn bộ bảng
+    newTblInner = newTblInner.replace(/<w:drawing[\s\S]*?<\/w:drawing>/g, "");
+    newTblInner = newTblInner.replace(/<w:pict[\s\S]*?<\/w:pict>/g, "");
+
+    const newTableXml = targetMatch.fullXml.replace(targetMatch.innerXml, newTblInner);
+    return documentXml.substring(0, targetMatch.startIndex) + newTableXml + documentXml.substring(targetMatch.endIndex);
   }
 
   // Split table into rows
